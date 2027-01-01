@@ -188,6 +188,32 @@ class Arcus(unittest.TestCase):
         self.msg["end"] = root(arc.TARGET)
         self.assertEqual(arc.classify(self.msg)["status"], "UNRESOLVED")
 
+    def test_build_identifier_cannot_attest_a_tagged_mainnet_release(self):
+        changed = self.rules.replace("Non-ALO orders match", "`IOC`, `FOK` and `GTT` orders now match")
+        self.msg.update(mainnet=doc(arc.TARGET, changed), upcoming=b"", begin=root("12abcde"))
+        for after in ("12abcde", "12abced", arc.TARGET):
+            with self.subTest(after=after):
+                self.msg["end"] = root(after)
+                result = arc.classify(self.msg)
+                self.assertEqual(result["status"], "UNRESOLVED")
+                self.assertEqual(result["same_runtime_build"], after == "12abcde")
+                self.assertTrue(result["mainnet_doc_engine_rules"])
+                for key in (
+                    "runtime_and_changelog_match",
+                    "build_to_release_verified",
+                    "live_authorized",
+                    "scorable",
+                    "cancellation_ack_proves_terminal",
+                ):
+                    self.assertFalse(result[key])
+        self.msg["begin"] = root(arc.TARGET)
+        self.assertEqual(arc.classify(self.msg)["status"], "DOCUMENTED_AS_LIVE")
+        self.msg["upcoming"] = f"Planned for `{arc.TARGET}`".encode()
+        self.assertEqual(arc.classify(self.msg)["status"], "UNRESOLVED")
+        self.msg["begin"] = root("other-label")
+        with self.assertRaises(ValueError):
+            arc.classify(self.msg)
+
     def test_stale_or_mixed_docs(self):
         self.msg["mainnet"] = doc(arc.TARGET, self.rules)
         self.assertEqual(arc.classify(self.msg)["status"], "UNRESOLVED")

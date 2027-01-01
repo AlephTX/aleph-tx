@@ -152,6 +152,82 @@ class CalibrationTests(unittest.TestCase):
             self.fail("missing updated held-out baseline")
         self.assertEqual(changed["validation"]["prediction_minus_observed_bp"], 0)
 
+    def test_local_maker_partition_counts_external_needs_without_imputing_fills(self):
+        audit = _audit(_journal())
+        evidence = audit["maker_evidence"]
+        for phase, expected in (("calibration", (3, 0, 3, 2, 2)), ("holdout", (3, 1, 2, 1, 2))):
+            counts = evidence[phase]
+            self.assertEqual(counts["attempts"], 3)
+            self.assertEqual(counts["first_local_blocker"], {})
+            self.assertEqual(
+                counts["remaining_orders_needing_proof"],
+                dict(
+                    dispatch_and_terminal=expected[0],
+                    native_rejection=expected[1],
+                    entry_depth_and_prints=expected[2],
+                    private_fills_and_public_matches=expected[3],
+                    effective_cancellation=expected[4],
+                ),
+            )
+        self.assertEqual(audit["status"], "INCOMPLETE_EVIDENCE")
+        self.assertFalse(audit["fitted"] or audit["live_authorized"])
+
+    def test_maker_blockers_count_once_without_crossing_split(self):
+        rows = _journal()
+        for i, reason in enumerate(
+            (
+                "missing_terminal_order_id",
+                "no_admission_interval",
+                "uncertain_ack",
+                "maker_price_conflict",
+                "fill_without_resting_ack",
+                "non_ms_journal_clock",
+                "unresolved",
+            ),
+            10,
+        ):
+            attempt = _attempt(i, T0 + 100 * i, 2, ack=reason != "fill_without_resting_ack")
+            if reason == "missing_terminal_order_id":
+                attempt[-1]["order_id"] = None
+            elif reason == "no_admission_interval":
+                attempt[-1]["journal_ns"] = attempt[0]["journal_ns"] + 1_000_000
+            elif reason == "uncertain_ack":
+                attempt[1]["status"] = "uncertain"
+            elif reason == "maker_price_conflict":
+                attempt[-1]["avg_price"] = "100.26"
+            elif reason == "non_ms_journal_clock":
+                attempt[0]["journal_ns"] += 1
+                attempt[1]["journal_ns"] += 1
+            elif reason == "unresolved":
+                attempt[-1]["journal_ns"] = SPLIT * 1_000_000
+            rows.extend(attempt)
+            counts = _audit(rows)["maker_evidence"]["calibration"]
+            self.assertEqual(counts["first_local_blocker"][reason], 1)
+            self.assertEqual(counts["remaining_orders_needing_proof"]["dispatch_and_terminal"], 3)
+            self.assertEqual(sum(counts["first_local_blocker"].values()) + 3, counts["attempts"])
+            self.assertNotIn("100.26", json.dumps(counts))
+            self.assertNotIn("pb-", json.dumps(counts))
+
+    def test_repeat_acknowledgements_cannot_promote_a_resting_maker(self):
+        for first, second in (("resting", "resting"), ("uncertain", "resting"), ("resting", "uncertain")):
+            rows = _journal()
+            rows[2]["status"] = first
+            rows.insert(3, dict(rows[2], status=second))
+            audit = _audit(rows)
+            self.assertEqual(audit["errors"], {"repeated_maker_ack": 1})
+            counts = audit["maker_evidence"]["calibration"]
+            self.assertEqual(counts["first_local_blocker"], {"repeated_ack": 1})
+            self.assertEqual(counts["remaining_orders_needing_proof"]["private_fills_and_public_matches"], 1)
+            self.assertIsNone(qc.journal_baseline(audit)["validation"])
+
+    def test_local_maker_label_must_match_the_independent_order_id_contract(self):
+        for oid in (" synthetic ", " " * 8, "x" * 257):
+            rows = _journal()
+            rows[2]["order_id"] = rows[3]["order_id"] = oid
+            audit = _audit(rows)
+            self.assertEqual(audit["maker_evidence"]["calibration"]["first_local_blocker"], {"conflict": 1})
+            self.assertIsNone(qc.journal_baseline(audit)["validation"])
+
     def test_unresolved_recovery_duplicates_and_conflicts_block_validation(self):
         for reason in ("duplicate", "unresolved", "recovery", "invalid_qty", "oid", "tif", "cross_split", "truncated"):
             rows = _journal()

@@ -76,6 +76,9 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, Vec<V>> {
     }
 }
 
+#[path = "ws_state_history.rs"]
+mod history;
+
 #[path = "hl_fill_cache.rs"]
 mod hl_fill_cache;
 
@@ -692,33 +695,6 @@ impl EntropyLighterWsBundle {
         lt.get_active_orders().await.inspect_err(|err| {
             let _ = self.waf_breaker.observe_error(err, now_ms);
         })
-    }
-
-    pub(in crate::runtime::runners) async fn lighter_historical_orders_ws_or_rest(
-        &self,
-        lt: &LighterTrading,
-        cois: &[i64],
-        now_ms: u64,
-    ) -> Result<Vec<crate::exchanges::lighter::trading::recovery::HistoricalOrder>> {
-        if cois.is_empty() {
-            return Ok(Vec::new());
-        }
-        if let Some(ref ws_arc) = self.lighter_ws {
-            let mut ws = ws_arc.lock().await;
-            let _ = ws.drain_events(now_ms);
-            if ws.is_ws_ready() {
-                return Ok(cois
-                    .iter()
-                    .filter_map(|&coi| ws.terminal_historical_order(coi))
-                    .collect());
-            }
-        }
-        self.waf_breaker.ensure_rest_allowed()?;
-        lt.account_orders_by_client_ids(cois)
-            .await
-            .inspect_err(|err| {
-                let _ = self.waf_breaker.observe_error(err, now_ms);
-            })
     }
 
     pub(in crate::runtime::runners) async fn cancel_lighter_orders_ws_or_rest(

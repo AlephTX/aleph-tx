@@ -289,6 +289,25 @@ async fn p0_1_and_p0_2_reconcile_truncation_and_shutdown_drain_clear_inflight_an
     assert!(c.has_active_passive_exit());
     assert!(c.core().in_flight());
 
+    // A resting order is not a full release. Only its actual unfilled
+    // request size can be compared with the original split tranche.
+    let active = c.active_passive_exit.as_ref().unwrap();
+    let requested = active.active.req.qty;
+    assert_eq!(c.pending_rotation_qty(), Some(requested));
+    c.active_passive_exit
+        .as_mut()
+        .unwrap()
+        .active
+        .progress
+        .filled_qty = requested / Decimal::TWO;
+    assert_eq!(c.pending_rotation_qty(), None);
+    c.active_passive_exit
+        .as_mut()
+        .unwrap()
+        .active
+        .progress
+        .filled_qty = Decimal::ZERO;
+
     // P0-2: Async pre-shutdown drain cancels, verifies terminal, journals IntentTerminal, and
     // clears `core.in_flight` so `flatten_for_shutdown_in` succeeds without halting!
     let drained = c
@@ -462,4 +481,205 @@ async fn p0_3_and_p1_1_stale_fast_book_cancels_fail_closed_and_supervised_jump_u
         "supervised hedge jump must refresh open_notional_usd, got {}",
         c2.open_notional_usd()
     );
+}
+
+struct DrainPort {
+    sim: SimVenuePort,
+    fault: &'static str,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl VenuePort for DrainPort {
+    fn spec(&self) -> &VenueMarketSpec {
+        self.sim.spec()
+    }
+    async fn fetch_book(&self, now: u64) -> Result<NormalizedLegBook> {
+        if self.fault == "book" && self.armed.load(std::sync::atomic::Ordering::Relaxed) {
+            anyhow::bail!("synthetic HTTP 429");
+        }
+        self.sim.fetch_book(now).await
+    }
+    async fn fetch_account(
+        &self,
+        now: u64,
+    ) -> Result<crate::runtime::venue_port::VenueAccountState> {
+        self.sim.fetch_account(now).await
+    }
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        self.sim.submit_order(req).await
+    }
+    async fn cancel_all(&self) -> Result<usize> {
+        self.sim.cancel_all().await
+    }
+    async fn cancel_order(&self, id: &str, oid: Option<&str>) -> Result<()> {
+        self.sim.cancel_order(id, oid).await?;
+        if matches!(self.fault, "cancel" | "prior_cancel") {
+            anyhow::bail!("synthetic HTTP 429");
+        }
+        Ok(())
+    }
+    async fn query_order_terminal(
+        &self,
+        id: &str,
+        oid: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        let term = self.sim.query_order_terminal(id, oid).await?;
+        if self.fault == "query" {
+            anyhow::bail!("synthetic HTTP 429");
+        }
+        if self.fault == "contradictory" {
+            let mut bad = term.expect("cancel terminal");
+            bad.client_order_id.push_str("-wrong");
+            bad.reason = Some("synthetic HTTP 429".into());
+            return Ok(Some(bad));
+        }
+        Ok(term)
+    }
+}
+
+#[tokio::test]
+async fn passive_shutdown_latches_shared_fence_before_retry_or_hedge() -> Result<()> {
+    use crate::strategy::pair_basis::ShutdownBudget;
+    for fault in [
+        "expired",
+        "primary",
+        "cancel",
+        "prior_cancel",
+        "contradictory",
+        "query",
+        "hedge",
+        "book",
+        "submit",
+        "reject",
+        "normal",
+    ] {
+        let (template, p, h) = mk_nb_slot("nb_guard", "NVDA", None);
+        let cfg = template.config().clone();
+        let port = |sim| DrainPort {
+            sim,
+            fault,
+            armed: false.into(),
+        };
+        let mut c =
+            PairBasisCoordinator::new(cfg, port(p.clone()), port(h.clone()), 1_000., 20_370, None)?;
+        p.set_position(Decimal::new(2, 1));
+        h.set_position(Decimal::new(-2, 1));
+        c.reconcile_from_venues(T0).await?;
+        p.push_outcome(SimOrderOutcome::RestUntilCanceled {
+            fill_on_cancel_ratio: Decimal::ONE,
+        });
+        p.set_book(test_support::test_book_sz(
+            T0 + 100,
+            "100.10",
+            "50",
+            "100.14",
+            "50",
+        ));
+        h.set_book(test_support::test_book_sz(
+            T0 + 100,
+            "100.00",
+            "50",
+            "100.02",
+            "50",
+        ));
+        c.step_live(
+            &VirtualClock::new(T0 + 150),
+            |_, _, ts| Some(FxQuote::new(1., 1., ts)),
+            |_| None,
+        )
+        .await?;
+        assert!(c.has_active_passive_exit(), "{fault}");
+        c.hedge_port()
+            .armed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if fault == "prior_cancel" {
+            let err = c
+                .step_active_passive_exit_inner(
+                    &|| T0 + 230,
+                    &|| 0,
+                    Some("alo_wait_expired"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("429"));
+            assert!(c.is_halted() && c.has_active_passive_exit());
+            assert_eq!(p.cancel_calls(), 1);
+            assert_eq!(p.terminal_queries(), 0);
+            let mut sibling_budget = ShutdownBudget::for_portfolio(ShutdownBudget::mono_now(), 38);
+            c.inherit_passive_limits(&mut sibling_budget);
+            assert!(sibling_budget.is_rate_limited(VenueKind::Arcus));
+            assert!(!sibling_budget.is_rate_limited(VenueKind::Hyperliquid));
+        }
+        let now = ShutdownBudget::mono_now();
+        let mut budget = ShutdownBudget::for_portfolio(now, 38);
+        match fault {
+            "primary" => budget.rate_limited(VenueKind::Arcus),
+            "hedge" => budget.rate_limited(VenueKind::Hyperliquid),
+            "submit" => h.push_outcome(SimOrderOutcome::SubmitError("synthetic HTTP 429".into())),
+            "reject" => h.push_outcome(SimOrderOutcome::Reject("synthetic HTTP 429".into())),
+            _ => (),
+        }
+        let until = if fault == "expired" {
+            now
+        } else {
+            now + Duration::from_secs(2)
+        };
+        let out = c
+            .drain_active_passive_exit_for_shutdown_in(&|| T0 + 250, until, &mut budget)
+            .await;
+        assert_eq!(
+            p.cancel_calls(),
+            usize::from(!matches!(fault, "expired" | "primary")),
+            "{fault}"
+        );
+        assert_eq!(
+            p.terminal_queries(),
+            usize::from(!matches!(
+                fault,
+                "expired" | "primary" | "prior_cancel" | "cancel"
+            )),
+            "{fault}"
+        );
+        assert_eq!(p.submitted_orders().len(), 1, "{fault}");
+        assert_eq!(
+            h.submitted_orders().len(),
+            usize::from(matches!(fault, "submit" | "reject" | "normal")),
+            "{fault}"
+        );
+        assert_eq!(
+            budget.is_rate_limited(VenueKind::Arcus),
+            matches!(
+                fault,
+                "primary" | "prior_cancel" | "cancel" | "contradictory" | "query"
+            ),
+            "{fault}"
+        );
+        assert_eq!(
+            budget.is_rate_limited(VenueKind::TradeXyz),
+            matches!(fault, "hedge" | "book" | "submit" | "reject"),
+            "{fault}"
+        );
+        if fault == "normal" {
+            assert!(matches!(
+                out?,
+                Some(PairStepOutcome::PairedExecuted { kind: "exit", .. })
+            ));
+            assert!(!c.is_halted() && !c.core().in_flight());
+        } else {
+            assert!(out.is_err() && c.is_halted(), "{fault}");
+            let primary_unknown = matches!(
+                fault,
+                "expired" | "primary" | "prior_cancel" | "cancel" | "contradictory" | "query"
+            );
+            assert_eq!(c.has_active_passive_exit(), primary_unknown, "{fault}");
+            if primary_unknown {
+                assert!(c.core().in_flight());
+            }
+            assert_eq!(h.position(), Decimal::new(-2, 1));
+        }
+    }
+    Ok(())
 }

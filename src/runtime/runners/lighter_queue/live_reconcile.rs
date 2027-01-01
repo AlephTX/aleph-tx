@@ -67,6 +67,52 @@ fn apply_fills(
     Ok(())
 }
 
+/// A terminal status cannot erase a private fill or create fresh quoting
+/// capacity ahead of it. Only a reduce-only IOC may lead the private feed,
+/// because its caller carries the receipt into guarded shutdown reconciliation.
+fn validate_terminal_qty(oms: &LighterQueueOms, coi: i64, qty: f64) -> Result<bool> {
+    let (signed, observed, ioc) = if let Some(ioc) = oms.inflight_ioc().filter(|o| o.coi == coi) {
+        (ioc.qty, ioc.filled_qty, true)
+    } else {
+        let slot = [oms.bid_slot(), oms.ask_slot()]
+            .into_iter()
+            .find(|s| s.coi() == Some(coi));
+        match slot {
+            Some(
+                SideSlot::PlacePending {
+                    qty, filled_qty, ..
+                }
+                | SideSlot::Resting {
+                    qty, filled_qty, ..
+                }
+                | SideSlot::CancelPending {
+                    qty, filled_qty, ..
+                },
+            ) => (*qty, *filled_qty, false),
+            _ => anyhow::bail!("no matching Lighter order for terminal receipt"),
+        }
+    };
+    // Tolerate rounding of the sum of private fills, never a lot-size discrepancy.
+    let eps = 8.0 * f64::EPSILON * signed.abs().max(1.0);
+    ensure!(
+        signed.is_finite()
+            && signed > 0.0
+            && observed.is_finite()
+            && observed >= 0.0
+            && qty.is_finite()
+            && qty >= 0.0
+            && qty <= signed + eps
+            && qty + eps >= observed,
+        "Lighter terminal quantity conflicts with the signed order or private fills"
+    );
+    let caught_up = (qty - observed).abs() <= eps;
+    ensure!(
+        ioc || caught_up,
+        "Lighter maker terminal precedes private fills"
+    );
+    Ok(caught_up)
+}
+
 pub(super) fn resolve_terminal(
     oms: &mut LighterQueueOms,
     journal: &mut SessionJournal<'_>,
@@ -76,59 +122,100 @@ pub(super) fn resolve_terminal(
     status: String,
     (filled_qty, avg_price): (Option<f64>, Option<f64>),
 ) -> Result<()> {
-    let cumulative = oms.on_order_terminal(coi, &status, now_ms);
-    if journal.tracked.remove(&coi).is_none() {
+    if !journal.tracked.contains_key(&coi) {
+        // The post-lookup drain may already have applied the complete fill.
         return Ok(());
     }
-    let qty = filled_qty
-        .unwrap_or_default()
-        .max(cumulative.map_or(0.0, |(q, _)| q));
-    let avg = avg_price.or_else(|| cumulative.and_then(|(_, p)| p));
+    let qty = filled_qty.context("missing Lighter terminal quantity")?;
+    ensure!(
+        status != "filled" || qty > 0.0,
+        "empty Lighter fill receipt"
+    );
+    ensure!(
+        avg_price.is_none_or(|p| p.is_finite() && p > 0.0),
+        "invalid Lighter terminal price"
+    );
+    let caught_up = validate_terminal_qty(oms, coi, qty)?;
+    let journal_ns = journal_ns_from_ms(now_ms)?;
+    let cumulative = oms.on_order_terminal(coi, &status, now_ms);
+    journal.tracked.remove(&coi);
+    // A partial private VWAP is not the VWAP of a larger terminal fill.
+    let avg = avg_price.or_else(|| cumulative.filter(|_| caught_up).and_then(|(_, p)| p));
     journal.outcome(&ExecutionJournalRecord::IntentTerminal {
         client_id: coi.to_string(),
         order_id: order_index.map(|i| i.to_string()),
         status,
         filled_qty: format!("{qty:.8}"),
         avg_price: avg.map(|p| format!("{p:.8}")),
-        journal_ns: journal_ns_from_ms(now_ms)?,
+        journal_ns,
         positions: None,
     });
     Ok(())
 }
 
-pub(super) fn resolve_missing(
-    oms: &mut LighterQueueOms,
-    journal: &mut SessionJournal<'_>,
-    coi: i64,
-    now_ms: u64,
-    reason: &str,
-) -> Result<()> {
-    let cum = oms.on_order_terminal(coi, "not_found_on_venue", now_ms);
-    if journal.tracked.remove(&coi).is_none() {
-        return Ok(());
+pub(super) struct TrackedIntent {
+    created_at_ms: u64,
+    next_lookup_ms: u64,
+}
+
+impl SessionJournal<'_> {
+    pub(super) fn track(&mut self, coi: i64, created_at_ms: u64) {
+        self.tracked.insert(
+            coi,
+            TrackedIntent {
+                created_at_ms,
+                next_lookup_ms: 0,
+            },
+        );
     }
-    let (qty, vwap) = cum.unwrap_or((0.0, None));
-    let client_id = coi.to_string();
-    let journal_ns = journal_ns_from_ms(now_ms)?;
-    let record = if qty > 0.0 {
-        ExecutionJournalRecord::IntentTerminal {
-            client_id,
-            order_id: None,
-            status: "not_found_after_partial".to_owned(),
-            filled_qty: format!("{qty:.8}"),
-            avg_price: vwap.map(|p| format!("{p:.8}")),
-            journal_ns,
-            positions: None,
+
+    async fn lookup(
+        &mut self,
+        api: &dyn QueueVenueApi,
+        coi: i64,
+        now_ms: u64,
+    ) -> Result<OrderLookupStatus> {
+        ensure!(!self.history_limited, "Lighter order history rate limited");
+        match api.lookup_order_status(coi, now_ms).await {
+            Ok(status) => Ok(status),
+            Err(err) => {
+                if super::super::venue::limits::limit_delay(&err).is_some() {
+                    self.history_limited = true;
+                    bail!("Lighter order history rate limited");
+                }
+                Ok(OrderLookupStatus::Unknown)
+            }
         }
-    } else {
-        ExecutionJournalRecord::IntentCancelledLocally {
-            client_id,
-            reason: reason.to_owned(),
-            journal_ns,
+    }
+
+    // A missing order can still appear on a lagging replica. Poll at most once
+    // per second per COI, then enter guarded shutdown with the reservation intact.
+    async fn probe(
+        &mut self,
+        api: &dyn QueueVenueApi,
+        coi: i64,
+        now_ms: u64,
+    ) -> Result<Option<OrderLookupStatus>> {
+        let intent = self
+            .tracked
+            .get_mut(&coi)
+            .context("in-flight Lighter order missing journal tracking")?;
+        if now_ms < intent.next_lookup_ms {
+            return Ok(None);
         }
-    };
-    journal.outcome(&record);
-    Ok(())
+        intent.next_lookup_ms = now_ms.saturating_add(1_000);
+        let stale = now_ms.saturating_sub(intent.created_at_ms) >= INFLIGHT_STALE_RECONCILE_MS;
+        match self.lookup(api, coi, now_ms).await? {
+            OrderLookupStatus::NotFoundOnVenue | OrderLookupStatus::Unknown => {
+                ensure!(
+                    !stale,
+                    "Lighter order outcome still unresolved after reconciliation deadline"
+                );
+                Ok(None)
+            }
+            status => Ok(Some(status)),
+        }
+    }
 }
 
 pub(super) async fn reconcile_inflight_orders(
@@ -144,33 +231,31 @@ pub(super) async fn reconcile_inflight_orders(
             QuoteSide::Bid => oms.bid_slot().clone(),
             QuoteSide::Ask => oms.ask_slot().clone(),
         };
-        let (check_coi, sent_at_ms) = match slot_copy {
+        let check_coi = match slot_copy {
             SideSlot::PlacePending {
                 coi, placed_at_ms, ..
-            } if now_ms.saturating_sub(placed_at_ms) >= INFLIGHT_STALE_RECONCILE_MS => {
-                (Some(coi), placed_at_ms)
-            }
+            } if now_ms.saturating_sub(placed_at_ms) >= INFLIGHT_STALE_RECONCILE_MS => Some(coi),
             SideSlot::CancelPending {
                 coi,
                 cancel_sent_ms,
-                placed_at_ms,
                 ..
-            } if now_ms.saturating_sub(cancel_sent_ms) >= 500 => (Some(coi), placed_at_ms),
-            SideSlot::Resting {
-                coi, placed_at_ms, ..
-            } if priv_snap.ws_ready && !priv_snap.active_orders.iter().any(|o| o.coi == coi) => {
-                (Some(coi), placed_at_ms)
+            } if now_ms.saturating_sub(cancel_sent_ms) >= 500 => Some(coi),
+            SideSlot::Resting { coi, .. }
+                if priv_snap.ws_ready && !priv_snap.active_orders.iter().any(|o| o.coi == coi) =>
+            {
+                Some(coi)
             }
-            _ => (None, 0),
+            _ => None,
         };
-        if let Some(coi) = check_coi {
-            let lookup = api.lookup_order_status(coi, now_ms).await;
-            match lookup {
-                Ok(OrderLookupStatus::Terminal {
+        if let Some(coi) = check_coi
+            && let Some(status) = journal.probe(api, coi, now_ms).await?
+        {
+            match status {
+                OrderLookupStatus::Terminal {
                     status,
                     filled_qty,
                     avg_price,
-                }) => {
+                } => {
                     let post_drain = api.drain_private(now_ms).await;
                     apply_drained_fills(&post_drain, cfg, oms, journal, now_ms)?;
                     resolve_terminal(
@@ -181,19 +266,6 @@ pub(super) async fn reconcile_inflight_orders(
                         now_ms,
                         status,
                         (filled_qty, avg_price),
-                    )?;
-                }
-                Ok(OrderLookupStatus::NotFoundOnVenue)
-                    if now_ms.saturating_sub(sent_at_ms) >= INFLIGHT_STALE_RECONCILE_MS =>
-                {
-                    let post_drain = api.drain_private(now_ms).await;
-                    apply_drained_fills(&post_drain, cfg, oms, journal, now_ms)?;
-                    resolve_missing(
-                        oms,
-                        journal,
-                        coi,
-                        now_ms,
-                        "not_found_on_venue_after_reconcile",
                     )?;
                 }
                 _ => {
@@ -223,52 +295,35 @@ pub(super) async fn reconcile_inflight_orders(
     // Reconcile any tracked in-flight reduce-only IOC past Lighter's taker speedbump.
     if let Some(ioc) = oms.inflight_ioc().cloned()
         && now_ms.saturating_sub(ioc.sent_at_ms) >= 500
+        && let Some(OrderLookupStatus::Terminal {
+            status,
+            filled_qty,
+            avg_price,
+        }) = journal.probe(api, ioc.coi, now_ms).await?
     {
-        match api.lookup_order_status(ioc.coi, now_ms).await {
-            Ok(OrderLookupStatus::Terminal {
-                status,
-                filled_qty,
-                avg_price,
-            }) => {
-                let post_drain = api.drain_private(now_ms).await;
-                let mut fills = ShutdownFills::new(oms);
-                let dust = cfg.arm.dust_tolerance();
-                fills.observe_receipt(oms, ioc.coi, filled_qty, dust);
-                fills.apply(&post_drain, cfg, oms, journal, now_ms)?;
-                resolve_terminal(
-                    oms,
-                    journal,
-                    ioc.coi,
-                    None,
-                    now_ms,
-                    status,
-                    (filled_qty, avg_price),
-                )?;
-                // Persist the terminal outcome once, but never release stale OMS
-                // inventory to the next strategy tick before its fill is accounted.
-                if let (Some(q), Some(tracked)) = (filled_qty, &fills.ioc)
-                    && (!q.is_finite() || (q - tracked.filled_qty).abs() > dust)
-                {
-                    if !q.is_finite() || q < tracked.filled_qty {
-                        fills.maker_delta = None;
-                    }
-                    return Ok(Some(fills));
-                }
+        let post_drain = api.drain_private(now_ms).await;
+        let mut fills = ShutdownFills::new(oms);
+        let dust = cfg.arm.dust_tolerance();
+        fills.observe_receipt(oms, ioc.coi, filled_qty, dust);
+        fills.apply(&post_drain, cfg, oms, journal, now_ms)?;
+        resolve_terminal(
+            oms,
+            journal,
+            ioc.coi,
+            None,
+            now_ms,
+            status,
+            (filled_qty, avg_price),
+        )?;
+        // Persist the terminal outcome once, but never release stale OMS
+        // inventory to the next strategy tick before its fill is accounted.
+        if let (Some(q), Some(tracked)) = (filled_qty, &fills.ioc)
+            && (!q.is_finite() || (q - tracked.filled_qty).abs() > dust)
+        {
+            if !q.is_finite() || q < tracked.filled_qty {
+                fills.maker_delta = None;
             }
-            Ok(OrderLookupStatus::NotFoundOnVenue)
-                if now_ms.saturating_sub(ioc.sent_at_ms) >= INFLIGHT_STALE_RECONCILE_MS =>
-            {
-                let post_drain = api.drain_private(now_ms).await;
-                apply_drained_fills(&post_drain, cfg, oms, journal, now_ms)?;
-                resolve_missing(
-                    oms,
-                    journal,
-                    ioc.coi,
-                    now_ms,
-                    "ioc_not_found_on_venue_after_reconcile",
-                )?;
-            }
-            _ => {}
+            return Ok(Some(fills));
         }
     }
     Ok(None)
@@ -523,7 +578,6 @@ pub(super) async fn shutdown_position(
 
 pub(super) struct ShutdownLookups {
     pub quiet: bool,
-    pub missing: Vec<i64>,
     pub wait_until_ms: u64,
 }
 
@@ -538,18 +592,21 @@ pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
 ) -> Result<ShutdownLookups> {
     let mut checks = ShutdownLookups {
         quiet: true,
-        missing: Vec::new(),
         wait_until_ms: 0,
     };
-    let remaining_cois: Vec<(i64, u64)> = journal.tracked.iter().map(|(&c, &ts)| (c, ts)).collect();
+    let remaining_cois: Vec<(i64, u64)> = journal
+        .tracked
+        .iter()
+        .map(|(&c, intent)| (c, intent.created_at_ms))
+        .collect();
     for (coi, created_at_ms) in remaining_cois {
         let t = clock.now_unix_ms();
-        match api.lookup_order_status(coi, t).await {
-            Ok(OrderLookupStatus::Terminal {
+        match journal.lookup(api, coi, t).await? {
+            OrderLookupStatus::Terminal {
                 status,
                 filled_qty,
                 avg_price,
-            }) => {
+            } => {
                 let post_drain = api.drain_private(t).await;
                 checks.quiet &= quiet_snapshot(&post_drain);
                 // A terminal receipt can precede both the WS fill and the REST
@@ -558,11 +615,11 @@ pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
                 fills.apply(&post_drain, cfg, oms, journal, t)?;
                 resolve_terminal(oms, journal, coi, None, t, status, (filled_qty, avg_price))?;
             }
-            Ok(OrderLookupStatus::NotFoundOnVenue) if verify_missing => {
+            OrderLookupStatus::NotFoundOnVenue if verify_missing => {
                 let deadline = created_at_ms.saturating_add(INFLIGHT_STALE_RECONCILE_MS);
-                if t >= deadline {
-                    checks.missing.push(coi);
-                } else {
+                // Allow a late terminal row to arrive. Repeated absence is
+                // never proof of rejection, even with quiet WS and flat REST.
+                if t < deadline {
                     // One shared wait for all young intents. A second lookup must
                     // start after the deadline, even if this lookup itself was slow.
                     checks.wait_until_ms = checks.wait_until_ms.max(deadline);

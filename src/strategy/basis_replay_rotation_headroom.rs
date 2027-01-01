@@ -135,7 +135,6 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
     leg_b: RotationDecision,
     hurdle: crate::strategy::basis_rotation::PairReleaseHurdle,
     prior_in_flight: &[(usize, f64)],
-    first_settled_sac: Option<f64>,
 ) -> Option<f64> {
     let (inc_idx, chal_idx) = (leg_b.incumbent_slot_idx, leg_b.challenger_slot_idx);
     if sessions[chal_idx].is_open_or_active()
@@ -274,14 +273,14 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
         }
         hurdle.tighten_second_leg_target(
             leg_b,
-            first_settled_sac,
+            None,
             re.executable_notional_usd.min(post_rem),
             re.net_edge_bp,
         )
     } else {
         hurdle.tighten_second_leg_target(
             leg_b,
-            first_settled_sac,
+            None,
             full_score.executable_notional_usd.min(post_rem),
             full_score.net_edge_bp,
         )
@@ -302,7 +301,7 @@ pub(in crate::strategy::basis_replay) fn revalidate_symbol_rotation_plan<
     reval_passive: bool,
     rot_inp: ReplayRotationInputs<'_>,
     sessions: &mut [K],
-    (prior_in_flight, first_settled_sac): (&[(usize, f64)], Option<f64>),
+    prior_in_flight: &[(usize, f64)],
     batch_rot_plan: &mut Option<RotationPlan>,
 ) -> Option<Option<RotationDecision>> {
     let second_leg = batch_rot_plan
@@ -320,7 +319,6 @@ pub(in crate::strategy::basis_replay) fn revalidate_symbol_rotation_plan<
                     leg_b,
                     hurdle,
                     prior_in_flight,
-                    first_settled_sac,
                 )
             })
         {

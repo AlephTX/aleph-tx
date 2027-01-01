@@ -27,8 +27,13 @@ def _packet(seq, ns, kind, endpoint, status=200):
     return dict(received_ns=ns + 1, frame_hex=raw.hex())
 
 
-def sample(*, read=False) -> dict:
+def sample(*, read=False, first_receipt_wait_ms=0) -> dict:
     plan = synthetic()
+    # Keep the first Arcus hedge and later orders behind receipt polling.
+    if first_receipt_wait_ms:
+        for row in plan["trials"]["normal"]["attempts"]:
+            if row["kind"] == "order" and (row["slot"] > 15 or row["slot"] == 15 and row["leg"] == "hedge"):
+                row["offset_ms"] += first_receipt_wait_ms
     actions = plan["trials"]["rate_limit"]["attempts"]
     del actions[-5]["fault"]  # Old exercise used a different venue.
     if read:

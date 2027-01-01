@@ -102,49 +102,129 @@ pub(super) async fn poll_arcus_order_receipt_with_budget(
     ArcusReceiptPollOutcome::Uncertain(reason)
 }
 
+/// The REST history endpoint returns account fills, not a proof of our wire.
+/// Use only constraints actually established at the call site.
+#[derive(Clone, Copy)]
+pub(super) struct FillBinding<'a> {
+    client_id: &'a str,
+    limit: Option<(ArcusSide, Decimal)>,
+    role: Option<&'static str>,
+}
+
+impl<'a> FillBinding<'a> {
+    pub(super) fn submitted(wire: &'a VenueOrderReq) -> Self {
+        Self {
+            client_id: &wire.client_order_id,
+            limit: Some((
+                if wire.is_buy {
+                    ArcusSide::Buy
+                } else {
+                    ArcusSide::Sell
+                },
+                wire.limit_price,
+            )),
+            role: match wire.tif {
+                OrderTimeInForce::Ioc => Some("taker"),
+                OrderTimeInForce::PostOnly => Some("maker"),
+                OrderTimeInForce::Gtc => None,
+            },
+        }
+    }
+
+    pub(super) fn recovered(client_id: &'a str, limit: Option<(ArcusSide, Decimal)>) -> Self {
+        Self {
+            client_id,
+            limit,
+            role: None,
+        }
+    }
+
+    fn accepts(self, row: &ArcusFill) -> bool {
+        row.client_id
+            .as_deref()
+            .is_none_or(|id| id == self.client_id)
+            && self
+                .role
+                .is_none_or(|role| row.role.eq_ignore_ascii_case(role))
+            && self.limit.is_none_or(|(side, px)| {
+                row.side == side
+                    && match side {
+                        ArcusSide::Buy => row.price <= px,
+                        ArcusSide::Sell => row.price >= px,
+                    }
+            })
+    }
+}
+
+struct FillQuery<'a> {
+    market_id: u16,
+    order_id: &'a str,
+    filled_qty: Decimal,
+    binding: Option<FillBinding<'a>>,
+}
+
+enum FillFailure {
+    Unavailable,
+    Conflict,
+}
+
 impl super::ArcusLivePort {
     pub(super) async fn resolve_fill_vwap(
         &self,
         order_id: &str,
         filled_qty: Decimal,
     ) -> Option<Decimal> {
-        if !self.lineage_clear(Some(order_id), None) {
+        self.resolve_bound_fill_vwap(order_id, filled_qty, None)
+            .await
+    }
+
+    pub(super) async fn resolve_bound_fill_vwap(
+        &self,
+        order_id: &str,
+        filled_qty: Decimal,
+        binding: Option<FillBinding<'_>>,
+    ) -> Option<Decimal> {
+        let cid = binding.map(|b| b.client_id);
+        if !self.lineage_clear(Some(order_id), cid) {
             return None;
         }
         if let Some(vwap) = self.resolve_fill_vwap_fast(order_id, filled_qty) {
-            return self.lineage_clear(Some(order_id), None).then_some(vwap);
+            return self.lineage_clear(Some(order_id), cid).then_some(vwap);
         }
-        let price = resolve_fill_vwap(
-            &self.info,
-            &self.account,
-            self.market.market_id,
+        let query = FillQuery {
+            market_id: self.market.market_id,
             order_id,
             filled_qty,
+            binding,
+        };
+        match poll_fill_vwap(
+            &self.info,
+            &self.account,
+            query,
+            &ARCUS_FILL_VWAP_POLL_BACKOFF_MS,
+            ARCUS_FILL_VWAP_TOTAL_BUDGET,
         )
-        .await?;
-        self.lineage_clear(Some(order_id), None).then_some(price)
+        .await
+        {
+            Ok(price) => self.lineage_clear(Some(order_id), cid).then_some(price),
+            Err(FillFailure::Unavailable) => None,
+            Err(FillFailure::Conflict) => {
+                // Missing history and rate limits retain the existing policy.
+                // A contradictory row must also veto later non-VWAP recovery.
+                // An unbound historical query may have asked for an older
+                // cumulative quantity. It cannot invalidate a terminal order.
+                if cid.is_some()
+                    && let Ok(mut blocked) = self.conflicts.lock()
+                {
+                    blocked.record(order_id, cid);
+                }
+                None
+            }
+        }
     }
 }
 
-pub(super) async fn resolve_fill_vwap(
-    info: &ArcusInfo,
-    account: &ArcusAccount,
-    market_id: u16,
-    order_id: &str,
-    filled_qty: Decimal,
-) -> Option<Decimal> {
-    resolve_fill_vwap_with_backoff(
-        info,
-        account,
-        market_id,
-        order_id,
-        filled_qty,
-        &ARCUS_FILL_VWAP_POLL_BACKOFF_MS,
-        ARCUS_FILL_VWAP_TOTAL_BUDGET,
-    )
-    .await
-}
-
+#[cfg(test)]
 pub(super) async fn resolve_fill_vwap_with_backoff(
     info: &ArcusInfo,
     account: &ArcusAccount,
@@ -154,8 +234,32 @@ pub(super) async fn resolve_fill_vwap_with_backoff(
     backoff_ms: &[u64],
     total_budget: Duration,
 ) -> Option<Decimal> {
+    let query = FillQuery {
+        market_id,
+        order_id,
+        filled_qty,
+        binding: None,
+    };
+    poll_fill_vwap(info, account, query, backoff_ms, total_budget)
+        .await
+        .ok()
+}
+
+async fn poll_fill_vwap(
+    info: &ArcusInfo,
+    account: &ArcusAccount,
+    query: FillQuery<'_>,
+    backoff_ms: &[u64],
+    total_budget: Duration,
+) -> Result<Decimal, FillFailure> {
+    let FillQuery {
+        market_id,
+        order_id,
+        filled_qty,
+        binding,
+    } = query;
     if order_id.trim().is_empty() || filled_qty <= Decimal::ZERO || backoff_ms.is_empty() {
-        return None;
+        return Err(FillFailure::Unavailable);
     }
     let deadline = Instant::now() + total_budget;
     let win = HistoryWindow {
@@ -185,24 +289,17 @@ pub(super) async fn resolve_fill_vwap_with_backoff(
             };
         match fetched {
             Ok(fills) => {
-                let Some(snapshot_qty) = observe_arcus_fill_snapshot(
+                let snapshot_qty = observe_arcus_fill_snapshot(
                     &fills,
                     order_id,
                     market_id,
                     filled_qty,
+                    binding,
                     &mut observed,
-                ) else {
-                    reason = "fills_inconsistent";
-                    break;
-                };
+                )?;
                 if snapshot_qty == filled_qty {
-                    if let Some(vwap) =
-                        compute_arcus_order_vwap(&fills, order_id, market_id, filled_qty)
-                    {
-                        return Some(vwap);
-                    }
-                    reason = "fills_inconsistent";
-                    break;
+                    return compute_arcus_order_vwap(&fills, order_id, market_id, filled_qty)
+                        .ok_or(FillFailure::Unavailable);
                 }
                 reason = "fills_incomplete_after_backoff";
             }
@@ -220,7 +317,15 @@ pub(super) async fn resolve_fill_vwap_with_backoff(
         reason,
         "arcus fill VWAP unavailable; preserving fail-closed avg_fill_price=None"
     );
-    None
+    Err(FillFailure::Unavailable)
+}
+
+struct TradeObservation {
+    side: ArcusSide,
+    qty: Decimal,
+    price: Decimal,
+    created_at: u64,
+    role: String,
 }
 
 /// Validates each `/v1/fills` snapshot against the immutable scoped fills already observed in
@@ -232,8 +337,9 @@ fn observe_arcus_fill_snapshot(
     order_id: &str,
     market_id: u16,
     expected_filled: Decimal,
-    observed: &mut HashMap<String, (ArcusSide, Decimal, Decimal)>,
-) -> Option<Decimal> {
+    binding: Option<FillBinding<'_>>,
+    observed: &mut HashMap<String, TradeObservation>,
+) -> Result<Decimal, FillFailure> {
     let mut snapshot = HashSet::new();
     let mut snapshot_qty = Decimal::ZERO;
     for fill in fills
@@ -241,33 +347,55 @@ fn observe_arcus_fill_snapshot(
         .filter(|f| f.order_id == order_id && f.market_id == market_id)
     {
         if fill.trade_id.trim().is_empty()
-            || fill.size <= Decimal::ZERO
             || fill.price <= Decimal::ZERO
+            || fill.size <= Decimal::ZERO
+            || binding.is_some_and(|b| !b.accepts(fill))
         {
-            return None;
+            return Err(FillFailure::Conflict);
         }
-        let evidence = (fill.side, fill.size, fill.price);
         if let Some(prior) = observed.get(&fill.trade_id) {
-            if *prior != evidence {
-                return None;
+            if prior.side != fill.side
+                || prior.qty != fill.size
+                || prior.price != fill.price
+                || prior.created_at != fill.created_at
+                || !prior.role.eq_ignore_ascii_case(&fill.role)
+            {
+                return Err(FillFailure::Conflict);
             }
         } else {
-            observed.insert(fill.trade_id.clone(), evidence);
+            observed.insert(
+                fill.trade_id.clone(),
+                TradeObservation {
+                    side: fill.side,
+                    qty: fill.size,
+                    price: fill.price,
+                    created_at: fill.created_at,
+                    role: fill.role.clone(),
+                },
+            );
         }
         if snapshot.insert(fill.trade_id.as_str()) {
-            snapshot_qty = snapshot_qty.checked_add(fill.size)?;
+            snapshot_qty = snapshot_qty
+                .checked_add(fill.size)
+                .ok_or(FillFailure::Unavailable)?;
         }
     }
 
     let (mut side, mut qty, mut notional) = (None, Decimal::ZERO, Decimal::ZERO);
-    for &(fill_side, size, price) in observed.values() {
+    for row in observed.values() {
+        let (fill_side, size, price) = (row.side, row.qty, row.price);
         if fill_side != *side.get_or_insert(fill_side) {
-            return None;
+            return Err(FillFailure::Conflict);
         }
-        qty = qty.checked_add(size)?;
-        notional = notional.checked_add(size.checked_mul(price)?)?;
+        qty = qty.checked_add(size).ok_or(FillFailure::Unavailable)?;
+        notional = size
+            .checked_mul(price)
+            .and_then(|v| notional.checked_add(v))
+            .ok_or(FillFailure::Unavailable)?;
     }
-    (qty <= expected_filled).then_some(snapshot_qty)
+    (qty <= expected_filled)
+        .then_some(snapshot_qty)
+        .ok_or(FillFailure::Conflict)
 }
 
 fn classify_arcus_http_fetch_err(err: &anyhow::Error) -> (bool, &'static str) {

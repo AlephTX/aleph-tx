@@ -125,7 +125,25 @@ def _identity(path: Path, *, http: bool = False, witness: bool = False) -> tuple
     return pid, uid, boot, meter.runner_epoch_digest(boot, pid, tick)
 
 
-def _listen(path: Path, seconds: int, identity: tuple[int, int, str, str], gid: int) -> dict:
+class _SenderWatch:
+    """A queued packet can outlive a sender. A returning PID is never the original sender."""
+
+    def __init__(self, pid: int, boot: str, epoch: str):
+        self.pid, self.boot, self.epoch = pid, boot, epoch
+        self.gone = False
+
+    def matches(self) -> bool:
+        try:
+            tick = meter._start_ticks(self.pid)
+        except FileNotFoundError:
+            self.gone = True
+            return True
+        return not self.gone and meter.runner_epoch_digest(self.boot, self.pid, tick) == self.epoch
+
+
+def _listen(
+    path: Path, seconds: int, identity: tuple[int, int, str, str], gid: int, *, full_window: bool = False
+) -> dict:
     pid, uid, boot, epoch = identity
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
         listener.setsockopt(socket.SOL_SOCKET, vars(socket)["SO_PASSCRED"], 1)
@@ -135,10 +153,14 @@ def _listen(path: Path, seconds: int, identity: tuple[int, int, str, str], gid: 
             path.chmod(0o600)
             inode = meter.wire._align_socket_group(path, inode, gid)
             path.chmod(0o620)
+            sender = _SenderWatch(pid, boot, epoch)
+            if full_window:
+                require(sender.matches() and not sender.gone)
             start = time.monotonic_ns()
             until = start + seconds * 1_000_000_000
             frames: list[dict] = []
             errors = 0
+            quiet_after_exit = False
             while (now := time.monotonic_ns()) < until:
                 if len(frames) + errors >= MAX_FRAMES:
                     errors += 1
@@ -147,26 +169,23 @@ def _listen(path: Path, seconds: int, identity: tuple[int, int, str, str], gid: 
                 try:
                     frame, mark = _receive(listener, pid, uid, start)
                 except TimeoutError:
-                    try:
-                        current = meter._start_ticks(pid)
-                    except FileNotFoundError:
-                        break
-                    if meter.runner_epoch_digest(boot, pid, current) != epoch:
+                    if not sender.matches():
                         errors += 1
                         break
+                    if sender.gone and not full_window:
+                        break
+                    quiet_after_exit = sender.gone
                     continue
                 except ValueError:
                     errors += 1
+                    if full_window:
+                        break
                     continue
-                try:
-                    current = meter._start_ticks(pid)
-                except FileNotFoundError:
-                    current = None
-                if current is not None and meter.runner_epoch_digest(boot, pid, current) != epoch:
+                if quiet_after_exit or not sender.matches():
                     errors += 1
                     break
                 frames.append(frame)
-                if mark in (2, 3):
+                if not full_window and mark in (2, 3):
                     until = min(until, time.monotonic_ns() + 1_000_000_000)
             finish = time.monotonic_ns()
             if boot != meter._boot_domain():
@@ -186,14 +205,14 @@ def _listen(path: Path, seconds: int, identity: tuple[int, int, str, str], gid: 
                 path.unlink()
 
 
-def collect(path: Path, seconds: int, output: Path) -> dict:
+def collect(path: Path, seconds: int, output: Path, *, full_window: bool = False) -> dict:
     require(sys.platform == "linux" and 1 <= natural(seconds) <= 3600)
     require(path.is_absolute() and path.parent.resolve() == path.parent and path != output)
     directory = path.parent.stat()
     require(directory.st_uid == os.geteuid() and not directory.st_mode & 0o027 and not os.path.lexists(path))
     identity = _identity(path)
     with os.fdopen(meter._open_private(output), "w") as dst:
-        record = _listen(path, seconds, identity, directory.st_gid)
+        record = _listen(path, seconds, identity, directory.st_gid, full_window=full_window)
         dst.write(canonical(record) + "\n")
         dst.flush()
         os.fsync(dst.fileno())
@@ -217,9 +236,14 @@ def main() -> int:
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--full-window",
+        action="store_true",
+        help="Listen through the requested duration after runner exit. Does not prove clean exit.",
+    )
     args = parser.parse_args()
     try:
-        print(canonical(collect(args.socket, args.seconds, args.output)))
+        print(canonical(collect(args.socket, args.seconds, args.output, full_window=args.full_window)))
     except (OSError, LookupError, TypeError, ValueError, meter.subprocess.SubprocessError):
         print('{"status":"capture_failed","live_authorized":false}')
         return 2

@@ -3,6 +3,36 @@ use super::VenueOrderResult;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+/// Single invocation only. This must never be serialized as a recovery request.
+pub struct FencedIoc {
+    pub(crate) wire: super::VenueOrderReq,
+    pub(crate) market: u32,
+    pub(crate) oid: Option<String>,
+    pub(crate) submission: std::ops::RangeInclusive<std::time::Instant>,
+    pub(crate) reported_fill: Decimal,
+    pub(crate) reported_average: Option<Decimal>,
+}
+
+/// A local observation is deliberately unusable as a venue receipt. These
+/// labels convey neither sequence completeness nor permission to write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FencedObservation {
+    Filled,
+    Partial,
+    CanceledZero,
+}
+
+impl FencedObservation {
+    pub(crate) fn label(observed: Option<Self>) -> &'static str {
+        match observed {
+            Some(Self::Filled) => "filled",
+            Some(Self::Partial) => "partial",
+            Some(Self::CanceledZero) => "canceled_zero",
+            None => "unproven",
+        }
+    }
+}
+
 /// Authoritative account state snapshot returned by a [`super::VenuePort`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VenueAccountState {

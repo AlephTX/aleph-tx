@@ -54,21 +54,26 @@ def _receipt(trial, rec):
             frame["frame_hex"] = orders.ORDER.pack(magic, seq, ns, at, kind, slot, leg, 4, 0, 0).hex()
 
 
-def _direct_lookups(trial, rec):
+def _direct_lookups(trial, rec, *, delays_ms=()):
     """The synthetic venue answers a fresh lookup for each direct Arcus fill."""
     _, orders_by_seq = orders._events(rec["orders"])
     runner = trial["streams"][0]
     seq = runner["events"][0]["seq"]
-    rows, mapping, parents = [], {}, {}
+    rows, mapping, parents, terminals = [], {}, {}, {}
     for row in runner["events"]:
         original = row["seq"]
         mapping[original] = row["seq"] = seq
         rows.append(row)
         seq += 1
         if row["kind"] == "order" and row["venue"] == "arcus" and orders_by_seq[original][-1][1] == 5:
-            parents[seq] = row
-            rows.append(dict(ns=row["ns"] + 1, seq=seq, venue="arcus", weight=2, kind="runner"))
-            seq += 1
+            at = row["ns"]
+            for delay in (0, *delays_ms) if not parents else (0,):
+                at += 1 + delay * 1_000_000
+                parents[seq] = row
+                rows.append(dict(ns=at, seq=seq, venue="arcus", weight=2, kind="runner"))
+                seq += 1
+            terminals[original] = at + 1
+            row["terminal_proof_ms"] = (at + 1 - trial["stop_ns"]) // 1_000_000
     runner.update(events=rows, count=len(rows))
     raw = rec["meter"]
     frames = raw["window"]["frames"]
@@ -76,8 +81,8 @@ def _direct_lookups(trial, rec):
         if item["source"] == 0:
             magic, old, ns, kind, cost = wire.FRAME.unpack(bytes.fromhex(item["frame_hex"]))
             item["frame_hex"] = wire.FRAME.pack(magic, mapping[old], ns, kind, cost).hex()
-    for child, parent in parents.items():
-        at = parent["ns"] + 1
+    for child in parents:
+        at = rows[child - rows[0]["seq"]]["ns"]
         frames.append(dict(source=0, **_packet(wire.FRAME.pack(b"AE41", child, at, 4, 2), at)))
     frames.sort(key=lambda f: f["received_ns"])
     raw["diagnostics"]["sources"][0]["last_seq"] += len(parents)
@@ -93,20 +98,24 @@ def _direct_lookups(trial, rec):
     for item in rec["orders"]["frames"]:
         raw = bytes.fromhex(item["frame_hex"])
         if len(raw) == orders.ORDER.size:
-            magic, old, *rest = orders.ORDER.unpack(raw)
-            item["frame_hex"] = orders.ORDER.pack(magic, mapping[old], *rest).hex()
+            magic, old, attempt, ns, code, slot, leg, phase, *parts = orders.ORDER.unpack(raw)
+            if old in terminals and phase == 5:
+                item["received_ns"] = ns = terminals[old]
+            item["frame_hex"] = orders.ORDER.pack(
+                magic, mapping[old], attempt, ns, code, slot, leg, phase, *parts
+            ).hex()
     return parents
 
 
-def bundle(mode="post", *, observed=False):
-    data = sample(read=mode != "post")
+def bundle(mode="post", *, observed=False, delays_ms=()):
+    data = sample(read=mode != "post", first_receipt_wait_ms=sum(delays_ms))
     data["schema"] = chain.SCHEMA_V2
     data["capture"]["origin"] = "observed" if observed else "exercise"
     for name, rec in data["records"].items():
         trial = data["capture"]["trials"][name]
         if mode == "receipt" and name == "rate_limit":
             _receipt(trial, rec)
-        parents = _direct_lookups(trial, rec)
+        parents = _direct_lookups(trial, rec, delays_ms=delays_ms if name == "normal" else ())
         side, start = rec["orders"], trial["stop_ns"]
         first, second = [], []
         for row in trial["streams"][0]["events"]:
@@ -121,11 +130,12 @@ def bundle(mode="post", *, observed=False):
             if mode == "receipt" and row.get("fault") == "rate_limit":
                 endpoint, parent, scope, slot, leg = 2, seq - 1, 2, 37, 0
             if seq in parents:
-                endpoint, parent, scope, slot, leg = 2, seq - 1, 2, parents[seq]["slot"], 0
+                endpoint, parent, scope, slot, leg = 2, parents[seq]["seq"], 2, parents[seq]["slot"], 0
             status = 429 if row.get("fault") == "rate_limit" else 200
             first.append(_packet(http.HEADER.pack(b"AE46", seq, ns, ns + 1, kind, endpoint, status), ns + 7))
-            stamp = witness.HEADER.pack(b"AE47", seq, ns, ns + 1, parent, kind, method, endpoint,
-                                        scope, slot, leg, status)
+            stamp = witness.HEADER.pack(
+                b"AE47", seq, ns, ns + 1, parent, kind, method, endpoint, scope, slot, leg, status
+            )
             second.append(_packet(stamp, ns + 9))
         rec["http"] = dict(side, start_ns=start - 30, frames=first, schema=http.SCHEMA)
         rec["witness"] = dict(side, start_ns=start - 20, frames=second, schema=witness.SCHEMA)
@@ -133,8 +143,11 @@ def bundle(mode="post", *, observed=False):
 
 
 def _limited(data):
-    return next(f for f in data["records"]["rate_limit"]["witness"]["frames"]
-                if witness.HEADER.unpack(bytes.fromhex(f["frame_hex"]))[-1] == 429)
+    return next(
+        f
+        for f in data["records"]["rate_limit"]["witness"]["frames"]
+        if witness.HEADER.unpack(bytes.fromhex(f["frame_hex"]))[-1] == 429
+    )
 
 
 def _change(frame, **changes):
@@ -191,6 +204,72 @@ class WitnessTests(unittest.TestCase):
             self.assertIn("unverified_direct_arcus_terminal", result["coverage_gaps"]["normal"])
             self.assertEqual(result["witness_diagnostics"]["normal"]["direct_fills_without_receipt"], 1)
             self.assertNotIn("normal", result["consistent_cases"])
+
+    def test_matching_headers_cannot_prove_overlapping_receipts_for_one_placement(self):
+        data = bundle(observed=True, delays_ms=(35,))
+        rec = data["records"]["normal"]
+        first, second = list(witness.replay(rec["witness"]).values())[1:3]
+        self.assertEqual(first.parent_seq, second.parent_seq)
+        _both(rec, 1, status=404, observed_ns=second.attempt_ns + 1)
+        for side in ("witness", "http"):
+            rec[side]["frames"][1]["received_ns"] = second.attempt_ns + 2
+        result = chain.audit(data)
+        self.assertNotIn("normal", result["consistent_cases"])
+        self.assertIn("inconsistent_http_witness", result["coverage_gaps"]["normal"])
+        # A delayed receiver may observe a valid retry before its predecessor.
+        _both(rec, 1, observed_ns=first.observed_ns)
+        for side in ("witness", "http"):
+            frames = rec[side]["frames"]
+            frames[1]["received_ns"] = frames[2]["received_ns"]
+            frames[1], frames[2] = frames[2], frames[1]
+        result = chain.audit(data)
+        self.assertIn("normal", result["consistent_cases"], result["coverage_gaps"]["normal"])
+        self.assertFalse(result["live_authorized"])
+
+    def test_direct_receipt_cannot_resume_after_terminal_client_error(self):
+        base = bundle(observed=True, delays_ms=(35,))
+        for status in (400, 401, 403, 404, 408, 409, 422, 499, 500):
+            with self.subTest(status=status):
+                data = copy.deepcopy(base)
+                rec = data["records"]["normal"]
+                first, second = list(witness.replay(rec["witness"]).values())[1:3]
+                self.assertEqual(first.parent_seq, second.parent_seq)
+                _both(rec, 1, status=status)
+                result = chain.audit(data)
+                if status in (404, 408, 500):
+                    self.assertIn("normal", result["consistent_cases"])
+                else:
+                    self.assertNotIn("normal", result["consistent_cases"])
+                    self.assertIn("inconsistent_http_witness", result["coverage_gaps"]["normal"])
+                self.assertFalse(result["live_authorized"])
+
+    def test_direct_poll_budget_is_per_placement(self):
+        for count in (6, 7):
+            with self.subTest(count=count):
+                data = bundle(observed=True, delays_ms=(35, 75, 150, 300, 500, 500)[: count - 1])
+                rec = data["records"]["normal"]
+                events = list(witness.replay(rec["witness"]).values())
+                for i in range(1, count):
+                    self.assertEqual(events[i].parent_seq, events[count].parent_seq)
+                    _both(rec, i, status=404)
+                result = chain.audit(data)
+                self.assertEqual("normal" in result["consistent_cases"], count == 6)
+                if count > 6:
+                    self.assertIn("inconsistent_http_witness", result["coverage_gaps"]["normal"])
+                self.assertFalse(result["live_authorized"])
+
+    def test_direct_receipt_backoff_starts_after_the_previous_header(self):
+        for index in range(5):
+            with self.subTest(index=index):
+                delays = [35, 75, 150, 300, 500]
+                delays[index] -= 1
+                data = bundle(observed=True, delays_ms=delays)
+                for i in range(1, 6):
+                    _both(data["records"]["normal"], i, status=404)
+                result = chain.audit(data)
+                self.assertNotIn("normal", result["consistent_cases"])
+                self.assertIn("inconsistent_http_witness", result["coverage_gaps"]["normal"])
+                self.assertFalse(result["live_authorized"])
 
     def test_ae47_cannot_cure_independent_account_and_exit_gaps(self):
         seed = bundle(observed=True)
@@ -264,9 +343,18 @@ class WitnessTests(unittest.TestCase):
         for mode in ("post", "receipt"):
             seed = bundle(mode)
             for change in (
-                dict(parent_seq=1), dict(method=3), dict(method=2 if mode == "receipt" else 1),
-                dict(endpoint=5), dict(kind=5), dict(slot=36), dict(leg=1), dict(scope=0),
-                dict(seq=1), dict(attempt_ns=1), dict(observed_ns=1), dict(status=200),
+                dict(parent_seq=1),
+                dict(method=3),
+                dict(method=2 if mode == "receipt" else 1),
+                dict(endpoint=5),
+                dict(kind=5),
+                dict(slot=36),
+                dict(leg=1),
+                dict(scope=0),
+                dict(seq=1),
+                dict(attempt_ns=1),
+                dict(observed_ns=1),
+                dict(status=200),
             ):
                 with self.subTest(mode=mode, change=change):
                     data = copy.deepcopy(seed)
@@ -281,8 +369,22 @@ class WitnessTests(unittest.TestCase):
 
     def test_mismatches_even_with_identical_public_fields(self):
         seed = bundle()
-        for mode in ("epoch", "boot", "clock", "transport", "loss", "both_lost", "http_missing",
-                     "duplicate", "future", "other_schema", "other_magic", "replayed", "stale", "short"):
+        for mode in (
+            "epoch",
+            "boot",
+            "clock",
+            "transport",
+            "loss",
+            "both_lost",
+            "http_missing",
+            "duplicate",
+            "future",
+            "other_schema",
+            "other_magic",
+            "replayed",
+            "stale",
+            "short",
+        ):
             with self.subTest(mode=mode):
                 data = copy.deepcopy(seed)
                 rec = data["records"]["normal"]
@@ -348,8 +450,11 @@ class WitnessTests(unittest.TestCase):
             row = witness._receive(sender, 12, 34, 1)
             self.assertEqual(row["received_ns"], 10**15)
             for pid, uid, control, flags, msg in (
-                (12, 34, [], 0, frame), (11, 34, cred, 0, frame), (12, 35, cred, 0, frame),
-                (12, 34, cred, 1, frame), (12, 34, cred, 0, frame[:-1]),
+                (12, 34, [], 0, frame),
+                (11, 34, cred, 0, frame),
+                (12, 35, cred, 0, frame),
+                (12, 34, cred, 1, frame),
+                (12, 34, cred, 0, frame[:-1]),
             ):
                 sender.recvmsg.return_value = msg, control, flags, None
                 with self.assertRaises(ValueError):
@@ -392,9 +497,13 @@ class WitnessTests(unittest.TestCase):
     def test_identity_rejects_aliased_or_missing_channels(self):
         runner = orders.meter.UNITS[0]
         roster = {runner: ("test", 1, "synthetic")}
-        env = dict(ALEPH_E4_SOCKET="/synthetic/rest", ALEPH_E4_BOUNDARY_SOCKET="/synthetic/boundary",
-                   ALEPH_E4_ORDER_SOCKET="/synthetic/orders", ALEPH_E4_HTTP_SOCKET="/synthetic/http",
-                   ALEPH_E4_WITNESS_SOCKET="/synthetic/witness")
+        env = dict(
+            ALEPH_E4_SOCKET="/synthetic/rest",
+            ALEPH_E4_BOUNDARY_SOCKET="/synthetic/boundary",
+            ALEPH_E4_ORDER_SOCKET="/synthetic/orders",
+            ALEPH_E4_HTTP_SOCKET="/synthetic/http",
+            ALEPH_E4_WITNESS_SOCKET="/synthetic/witness",
+        )
         target = Path(env["ALEPH_E4_WITNESS_SOCKET"])
         with (
             patch.object(orders.meter.wire, "inventory", return_value=roster),

@@ -25,6 +25,12 @@ impl<'a, K: PortfolioKernel<'a>> PortfolioKernel<'a> for EmptyTolerantKernel<'a,
     fn refuse(&mut self, burst: SyntheticRateLimitBurst) {
         self.inner.refuse(burst);
     }
+    fn balanced_primary(&self) -> Option<Decimal> {
+        self.inner.balanced_primary()
+    }
+    fn pending_rotation_qty(&self) -> Option<Decimal> {
+        self.inner.pending_rotation_qty()
+    }
     fn is_open_or_active(&self) -> bool {
         self.inner.is_open_or_active()
     }

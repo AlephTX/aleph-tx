@@ -327,6 +327,20 @@ class JoinTests(unittest.TestCase):
         rebind(inputs[2], 1)
         self.blocked(inputs)
 
+    def test_queue_replay_rejects_iterable_non_pair_depth(self):
+        # Object keys and characters both unpack into plausible price/size
+        # values. Even a recomputed window digest cannot make them levels.
+        for side, level in (("bids", {"10": "ignored", "2": "ignored"}), ("asks", {"11": "x", "1": "x"})):
+            with self.subTest(side=side):
+                inputs = fixture()
+                inputs[2]["windows"][1]["events"][1]["book"][side][0] = level
+                rebind(inputs[2], 1)
+                self.blocked(inputs)
+        inputs = fixture()
+        inputs[2]["windows"][0]["events"][0]["book"]["bids"][1] = "91"
+        rebind(inputs[2])
+        self.blocked(inputs)
+
     def test_boundary_gap_clock_and_reordered_market_stream(self):
         for fault in (
             "entry",
@@ -393,6 +407,35 @@ class JoinTests(unittest.TestCase):
                 if fault != "replaced":
                     rebind(data)
                 self.blocked(inputs)
+
+    def test_resting_past_horizon_cannot_overlap_next_market_order(self):
+        for offset in (0, 1, 25):
+            with self.subTest(offset=offset):
+                inputs = fixture()
+                journals, _, data = inputs
+                prior, following = data["orders"][:2]
+                end = following["arrival_ms"] + offset
+                prior.update(cancel_ms=end, terminal_ms=end, terminal_ns=(end + 5) * MS, observed_ms=end + 2)
+                journals[0][3]["journal_ns"] = prior["terminal_ns"]
+                journals[0].sort(key=lambda row: row["journal_ns"])
+                self.assertEqual(score(inputs)["gaps"], ["overlapping_market_orders"])
+                self.blocked(inputs)
+
+    def test_only_the_selected_entry_image_must_postdate_the_previous_terminal(self):
+        inputs = fixture()
+        data = inputs[2]
+        previous = data["orders"][0]["terminal_ms"]
+        window = data["windows"][1]
+        entry = window["events"][0]
+        entry["book"]["source_ms"] = previous
+        rebind(data, 1)
+        self.assertEqual(score(inputs)["gaps"], ["overlapping_market_orders"])
+        # A subsequent, unambiguous image supersedes the stale pre-entry view.
+        window["events"].insert(1, book(2, entry["available_ms"], "2"))
+        for seq, event in enumerate(window["events"], 1):
+            event["seq"] = seq
+        rebind(data, 1)
+        self.assertEqual(score(inputs)["status"], "FROZEN_DIAGNOSTICS_ONLY")
 
     def test_measured_cancel_caps_horizon_but_completed_order_does_not(self):
         inputs = fixture()

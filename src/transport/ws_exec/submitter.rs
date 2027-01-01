@@ -4,6 +4,7 @@ impl<Op> Clone for WsExecSubmitter<Op> {
     fn clone(&self) -> Self {
         Self {
             cmd_tx: self.cmd_tx.clone(),
+            fence: Arc::clone(&self.fence),
             metrics: Arc::clone(&self.metrics),
         }
     }
@@ -18,14 +19,18 @@ impl<Op: Send + 'static> WsExecSubmitter<Op> {
     pub(crate) async fn submit_tagged(
         &self,
         op: Op,
-        mut trace: [u64; 7],
+        trace: [u64; 7],
         tag: Option<String>,
     ) -> Result<()> {
-        trace[LatencyTrace::STAGE_ENQUEUE] = now_unix_ns();
-        self.cmd_tx
-            .send(TransportCmd::Submit { op, trace, tag })
+        let ticket = self.fence.ticket();
+        let requested = Instant::now();
+        let permit = self
+            .cmd_tx
+            .reserve()
             .await
-            .map_err(|_| anyhow!("WS execution transport closed"))
+            .map_err(|_| anyhow!("WS execution transport closed"))?;
+        Self::publish(permit, ticket, requested, op, trace, tag);
+        Ok(())
     }
 
     pub fn try_submit(&self, op: Op, trace: [u64; 7]) -> Result<()> {
@@ -42,16 +47,38 @@ impl<Op: Send + 'static> WsExecSubmitter<Op> {
     pub(crate) fn try_submit_tagged(
         &self,
         op: Op,
-        mut trace: [u64; 7],
+        trace: [u64; 7],
         tag: Option<String>,
     ) -> std::result::Result<(), Op> {
+        let ticket = self.fence.ticket();
+        let requested = Instant::now();
+        let Ok(permit) = self.cmd_tx.try_reserve() else {
+            return Err(op);
+        };
+        Self::publish(permit, ticket, requested, op, trace, tag);
+        Ok(())
+    }
+
+    fn publish(
+        permit: mpsc::Permit<'_, TransportCmd<Op>>,
+        ticket: u64,
+        requested: Instant,
+        op: Op,
+        mut trace: [u64; 7],
+        tag: Option<String>,
+    ) {
+        let submission = Submission {
+            ticket,
+            requested,
+            enqueued: Instant::now(),
+        };
         trace[LatencyTrace::STAGE_ENQUEUE] = now_unix_ns();
-        self.cmd_tx
-            .try_send(TransportCmd::Submit { op, trace, tag })
-            .map_err(|err| match err.into_inner() {
-                TransportCmd::Submit { op, .. } => op,
-                _ => unreachable!("try_send returns the command it was given"),
-            })
+        permit.send(TransportCmd::Submit {
+            op,
+            trace,
+            tag,
+            submission,
+        });
     }
 
     /// Ask the worker to drop any queued, never-written place for `client_id`.

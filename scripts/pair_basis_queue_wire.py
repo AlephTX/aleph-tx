@@ -63,6 +63,20 @@ def _order_fields(payload, arcus):
     return wire, oid, market, _side(raw["side"], arcus), price, qty, remaining, created, at, status
 
 
+def _private_binding(row, market, *, fill):
+    fields = "venue scope raw"
+    if row["venue"] == "arcus":
+        if fill:
+            fields += " matches"
+        for name in ("native_seq", "batch_seq"):
+            if name in row:
+                fields += " " + name
+        if "market_sha256" in row:
+            fields += " market_sha256"
+            require(row["market_sha256"] == hashlib.sha256(market.encode()).hexdigest())
+    _fields(row, fields)
+
+
 class Lifecycle:
     """Bind an independently observed dispatch to a venue-native admission and terminal."""
 
@@ -80,9 +94,14 @@ class Lifecycle:
         self.totals = defaultdict(Decimal)
         self.checkpoints = defaultdict(set)
         self.arcus_market_ids = {}
+        self.arcus_market_names = {}
         self.arcus_fills = set()
         self.prints = {}
         self.used = set()
+
+    def bind_arcus_market(self, name, mid):
+        require(self.arcus_market_ids.setdefault(name, mid) == mid < 2**16)
+        require(self.arcus_market_names.setdefault(mid, name) == name)
 
     def dispatch(self, now: int, row: dict):
         _fields(row, "client_id symbol primary_scope hedge_scope venue market market_id side qty price reduce_only tif")
@@ -95,7 +114,7 @@ class Lifecycle:
         arcus = row["venue"] == "arcus"
         if arcus:
             mid = natural(row["market_id"], zero=True)
-            require(self.arcus_market_ids.setdefault(label(row["market"]), mid) == mid < 2**16)
+            self.bind_arcus_market(label(row["market"]), mid)
         wire = cid if arcus else "0x" + hashlib.sha256(cid.encode()).hexdigest()[:32]
         key = row["venue"], scope, wire
         start, _ = self.stamps[cid]
@@ -104,12 +123,12 @@ class Lifecycle:
         self.sent[key] = now, {k: v for k, v in row.items() if k not in ("reduce_only", "tif")}
 
     def order(self, now: int, row: dict):
-        _fields(row, "venue scope raw")
         venue, scope = row["venue"], row["scope"]
         arcus = venue == "arcus"
         wire, oid, market, side, px, qty, rem, created, at, status = _order_fields(row["raw"], arcus)
         key = venue, scope, wire
         sent, req = self.sent[key]
+        _private_binding(row, req["market"], fill=False)
         cid = req["client_id"]
         require(cid not in self.terminal and sent <= created // 1000 <= at // 1000 <= now)
         require(req["market_id" if arcus else "market"] == market and req["side"] == side)
@@ -160,7 +179,7 @@ class Lifecycle:
             _fields(raw, "tradeId marketId marketDisplayName timestamp side price size")
             require(label(raw["marketDisplayName"]) == market)
             mid = natural(raw["marketId"], zero=True)
-            require(self.arcus_market_ids.get(market, mid) == mid < 2**16)
+            self.bind_arcus_market(market, mid)
             tid, at = label(raw["tradeId"]), natural(raw["timestamp"])
             px, qty = raw["price"], raw["size"]
         else:
@@ -175,13 +194,16 @@ class Lifecycle:
         self.prints[key] = mid, at, side, _decimal(px), _decimal(qty), now
         return dict(kind="trade", trade_id=tid, source_ms=at // 1000, aggressor=side, px=px, qty=qty), at
 
-    def fill(self, now: int, row: dict):
+    def fill(self, now: int, row: dict, slots: dict):
         """Do not use coincident price or millisecond volume as the proof of a private match."""
         venue, scope, raw = row["venue"], row["scope"], row["raw"]
         arcus = venue == "arcus"
         if arcus:
-            _fields(row, "venue scope raw matches")
-            _fields(raw, "tradeId orderId clientId marketId side size price role createdAt")
+            fields = "tradeId orderId clientId marketId side size price role createdAt"
+            for name in ("originalSize", "remainingSize"):
+                if name in raw:
+                    fields += " " + name
+            _fields(raw, fields)
             require(raw["role"] == "MAKER")
             oid, fid = label(raw["orderId"]), label(raw["tradeId"])
             at, px, qty = natural(raw["createdAt"]), raw["price"], raw["size"]
@@ -190,7 +212,6 @@ class Lifecycle:
             matches = row["matches"]
             require(isinstance(matches, list) and matches)
         else:
-            _fields(row, "venue scope raw")
             _fields(raw, "tid time oid cloid coin side px sz crossed")
             require(raw["crossed"] is False)
             oid, fid = str(natural(raw["oid"])), str(natural(raw["tid"]))
@@ -198,6 +219,7 @@ class Lifecycle:
             matches = [fid]
         wire, cid = self.owners[venue, scope, oid]
         order = self.terminal[cid]
+        _private_binding(row, order["market"], fill=True)
         require(order["admission"] == "resting" and wire == (raw["clientId"] if arcus else label(raw["cloid"]).lower()))
         market, side = order["market"], _side(raw["side"], arcus)
         if arcus:
@@ -206,17 +228,33 @@ class Lifecycle:
             require(raw["coin"] == market)
         require(self.last_fill[cid] <= at <= self.term_us[cid])
         self.last_fill[cid] = at
+        # Matches can arrive beyond the replay tail. An on-grid fill total
+        # cannot establish that each constituent public print was on-grid.
+        identity = ORDER.fullmatch(cid)
+        require(identity is not None)
+        leg = "primary" if identity and identity[4] == "p" else "hedge"
+        step = _decimal(slots[order["symbol"]][leg]["step"])
+        require(step > 0)
         total = 0
         for match in matches:
             key = (venue, market, label(match))
             mid, stamp, aggressor, price, size, available = self.prints[key]
             require(key not in self.used and stamp == at and aggressor != side and price == _decimal(px))
+            require(size % step == 0)
             require(available < (self.split if order["arrival_ms"] < self.split else self.end))
             if arcus:
                 require(mid == order["market_id"])
             total += size
             self.used.add(key)
         require(total == _decimal(qty))
+        if arcus:
+            # Arrival order is the attested channel order. Never reorder
+            # same-time fills to manufacture a consistent remaining balance.
+            original = _decimal(order["qty"])
+            if "originalSize" in raw:
+                require(_decimal(raw["originalSize"]) == original)
+            if "remainingSize" in raw:
+                require(_decimal(raw["remainingSize"]) == original - self.totals[cid] - total)
         self.totals[cid] += total
         self.checkpoints[cid].add((at, self.totals[cid]))
         return dict(

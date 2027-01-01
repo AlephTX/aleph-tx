@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import zlib
+from collections import deque
 from hashlib import sha256
 from pathlib import Path
 from unittest import mock
@@ -122,6 +123,7 @@ class FlywheelSyncTests(unittest.TestCase):
         seen_cmds: list[list[str]] = []
 
         def fake_runner(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess:
+            self.assertGreater(_kwargs.get("timeout", 0), 0)
             seen_cmds.append(cmd)
             rclone_idx = cmd.index("rclone")
             sub = cmd[rclone_idx + 1]
@@ -301,6 +303,7 @@ class FlywheelSyncTests(unittest.TestCase):
 
         def fake_runner(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess:
             sep = cmd.index("--")
+            self.assertGreater(_kwargs.get("timeout", 0), 0)
             uploaded.append((cmd[sep + 1], cmd[sep + 2]))
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -703,6 +706,7 @@ class FlywheelSyncTests(unittest.TestCase):
         observed = []
 
         def runner(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess:
+            self.assertGreater(_kwargs.get("timeout", 0), 0)
             action = cmd[1]
             target = cmd[-1]
             stage = json.loads(stage_path.read_bytes())
@@ -803,6 +807,153 @@ class FlywheelSyncTests(unittest.TestCase):
         self.assertEqual(observer.advance.call_args_list, [mock.call(6), mock.call(12)])
         self.assertEqual(result.stdout, "sha256 fixture\n")
         self.assertNotIn("private example URL", result.stderr)
+
+    def test_rclone_expired_during_setup_does_not_spawn_a_process(self) -> None:
+        with (
+            mock.patch("flywheel_sync.subprocess.Popen") as spawn,
+            mock.patch("flywheel_sync.time.monotonic", side_effect=[1.0, 3.0]),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            flywheel_sync._run_rclone_with_progress(["rclone", "copyto"], mock.Mock(), timeout=1)
+        spawn.assert_not_called()
+
+    def test_rclone_timeout_handles_a_silent_partial_and_closed_stderr(self) -> None:
+        for writer in ("pass", "os.write(2, b'unfinished')", "os.close(2)"):
+            with self.subTest(writer=writer):
+                cmd = [sys.executable, "-c", f"import os,time; {writer}; time.sleep(2)"]
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    flywheel_sync._run_rclone_with_progress(cmd, mock.Mock(), timeout=0.15)
+
+    def test_rclone_stall_budget_requires_byte_progress_and_caps_the_entire_command(self) -> None:
+        # Each poll consumes 100 seconds on a synthetic monotonic clock.
+        # A duplicate counter and a diagnostic cannot reset the stall deadline.
+        frames = [
+            b'{"stats":{"bytes":1}}\n',
+            b'{"stats":{"bytes":1}}\n',
+            b"HTTP 429\n" + b"no progress\n" * 20,
+            b'{"stats":{"bytes":2}}\n',
+            b"partial",
+        ]
+        for deadline, expected in [(2_000, [600, 600, 500, 400, 600, 500]), (550, [550, 450, 350, 250, 150, 50])]:
+            with (
+                self.subTest(deadline=deadline),
+                mock.patch("flywheel_sync.selectors.DefaultSelector") as selector,
+                mock.patch("flywheel_sync.time.monotonic", side_effect=[0, 0, 100, 100, 200, 300, 400, 400, 500]),
+                mock.patch("flywheel_sync.os.read", side_effect=frames),
+            ):
+                poll = selector.return_value.__enter__.return_value.select
+                poll.side_effect = [[True]] * len(frames) + [[]]
+                errors = deque(maxlen=16)
+                with self.assertRaises(TimeoutError):
+                    flywheel_sync._read_rclone_progress(mock.Mock(), mock.Mock(), errors, deadline)
+                self.assertEqual([call.args[0] for call in poll.call_args_list], expected)
+                self.assertEqual(list(errors), ["HTTP 429"])
+
+    def test_rclone_timeout_preserves_rate_limit_and_redacts_the_command(self) -> None:
+        def limited(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, 1, stderr=b"HTTP 429 synthetic marker")
+
+        run = flywheel_sync._drive_rclone_runner(limited)
+        with self.assertRaises(flywheel_sync.DriveHandoffError) as caught:
+            run(["rclone", "copyto", "--", "file", "drive:synthetic"], timeout=1)
+        self.assertEqual(str(caught.exception), "rate_limit")
+
+    def test_rclone_stat_and_large_download_get_independent_budgets(self) -> None:
+        size, digest = 240_000_000, "d" * 64
+        budgets = {}
+
+        def runner(cmd, **kwargs):
+            budgets[cmd[1]] = kwargs.get("timeout", 0)
+            value = json.dumps({"Size": size}) if cmd[1] == "lsjson" else digest
+            return subprocess.CompletedProcess(cmd, 0, stdout=value)
+
+        flywheel_sync._verify_remote_rclone_object(
+            "drive:test",
+            expected_sha256=digest,
+            expected_bytes=size,
+            download_bwlimit="3M",
+            which=lambda _: None,
+            runner=runner,
+        )
+        self.assertGreater(budgets["lsjson"], 0)
+        self.assertGreater(budgets["hashsum"], budgets["lsjson"])
+        self.assertEqual(budgets["hashsum"], flywheel_sync._rclone_timeout(size))
+
+    def test_drive_timeout_retains_pending_archive_but_releases_the_lane(self) -> None:
+        root = self.root / "captures"
+        lane = root / "rwa"
+        lane.mkdir(parents=True)
+        first, second = [
+            self._write_complete_tokyo_capture(lane, f"tokyo-rwa-20261205T120000Z-w{i}.ndjson.gz") for i in (45, 46)
+        ]
+        store = {}
+        failed = set()
+
+        def runner(cmd, **kwargs):
+            target = cmd[-1]
+            if cmd[1] == "copyto":
+                store[target] = Path(cmd[-2]).read_bytes()
+                out = ""
+            elif cmd[1] == "lsjson":
+                out = json.dumps({"Size": len(store[target])})
+            else:
+                if target.endswith(first.name) and not failed:
+                    failed.add(target)
+                    raise subprocess.TimeoutExpired(cmd, 1, stderr=b"synthetic marker")
+                out = sha256(store[target]).hexdigest()
+            return subprocess.CompletedProcess(cmd, 0, stdout=out)
+
+        def ship():
+            return ship_public_bronze(
+                root,
+                collector_region="tokyo",
+                split_role="selection_dev",
+                remote_dir="drive:",
+                drive_handoff=True,
+                evict_after_verify=True,
+                min_evict_age_secs=0,
+                which=lambda _: None,
+                runner=runner,
+            )
+
+        with mock.patch("sys.stderr") as stderr:
+            result = ship()
+        self.assertEqual(result["upload_failure_count"], 1)
+        self.assertEqual(result["pending_backup_count"], 1)
+        self.assertEqual(result["evicted"], [second.name])
+        self.assertTrue(first.exists())
+        for suffix in (".drive-ready.json", ".drive-complete.json", ".upload_receipt.json", ".evicted.json"):
+            self.assertFalse(first.with_name(first.name + suffix).exists())
+        errors = "".join(str(call.args[0]) for call in stderr.write.call_args_list)
+        self.assertIn('"reason": "timeout"', errors)
+        self.assertNotIn("synthetic marker", errors)
+        self.assertEqual(json.loads((root / ".flywheel_progress.json").read_bytes())["phase"], "idle")
+        self.assertEqual(ship()["evicted"], [first.name])
+
+    def test_remote_verification_rejects_ambiguous_hash_or_malformed_size(self) -> None:
+        digest = "a" * 64
+        for size, response in (
+            (True, digest),
+            (1.5, digest),
+            ("1", digest),
+            (1, f"{digest}  test\n{'b' * 64}  different"),
+            (1, f"{digest}  test\n{digest}  test"),
+        ):
+            with self.subTest(size=size, response=response):
+                runner = mock.Mock(
+                    side_effect=[
+                        subprocess.CompletedProcess([], 0, stdout=json.dumps({"Size": size})),
+                        subprocess.CompletedProcess([], 0, stdout=response),
+                    ]
+                )
+                with self.assertRaises(ValueError):
+                    flywheel_sync._verify_remote_rclone_object(
+                        "drive:test",
+                        expected_sha256=digest,
+                        expected_bytes=1,
+                        which=lambda _: None,
+                        runner=runner,
+                    )
 
     def test_rolling_lane_reports_seal_progress_and_clears_active_record(self) -> None:
         lane = self.root / "bulk"

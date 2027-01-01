@@ -16,11 +16,11 @@ if sys.flags.isolated and not __package__:
 if __package__:
     from .pair_basis_e4_watch import LIMIT, MAX_BYTES, _snapshot
     from .pair_basis_evidence import _unique, canonical, natural, require
-    from .pair_basis_queue_calibration import audit_journals, journal_baseline
+    from .pair_basis_queue_calibration import audit_slot_sensitivity
 else:
     from pair_basis_e4_watch import LIMIT, MAX_BYTES, _snapshot
     from pair_basis_evidence import _unique, canonical, natural, require
-    from pair_basis_queue_calibration import audit_journals, journal_baseline
+    from pair_basis_queue_calibration import audit_slot_sensitivity
 
 
 def sample(
@@ -60,9 +60,15 @@ def sample(
             first = json.loads(lines[0], object_pairs_hook=_unique)
             require(first["event"] == "session_start" and first["symbol"] == name)
             require(all(len(line) <= LIMIT for line in lines))
-            if joined_inputs:
-                snapshots.append((name, key, len(content), hashlib.sha256(content).digest()))
+            snapshots.append((name, key, len(content), hashlib.sha256(content).digest()))
             yield lines
+
+    def recheck_journals():
+        require(len(snapshots) == 38)
+        for name, key, size, sha in snapshots:
+            after, content = _snapshot(directory / (name + ".journal.jsonl"), size)
+            require(after == key and len(content) == size and hashlib.sha256(content).digest() == sha)
+        require(_snapshot(portfolio, LIMIT) == config)
 
     if joined_inputs:
         if __package__:
@@ -81,27 +87,27 @@ def sample(
             streams(), settings, data, start_ms=start_ms, split_ms=split_ms, end_ms=end_ms, sources=sources
         )
         if joined["status"] == "FROZEN_DIAGNOSTICS_ONLY":
-            require(len(snapshots) == 38)
-            for name, key, size, sha in snapshots:
-                after, content = _snapshot(directory / (name + ".journal.jsonl"), size)
-                require(after == key and len(content) == size and hashlib.sha256(content).digest() == sha)
-            require(_snapshot(portfolio, LIMIT) == config)
+            recheck_journals()
             if sources is not None:
                 sources.recheck()
             elif evidence is not None:
                 require(_snapshot(evidence, MAX_BYTES) == source)
         return joined
 
-    report = audit_journals(streams(), start_ms=start_ms, split_ms=split_ms, end_ms=end_ms)
-    require(_snapshot(portfolio, LIMIT) == config)
+    report, baseline, sensitivity = audit_slot_sensitivity(
+        streams(), start_ms=start_ms, split_ms=split_ms, end_ms=end_ms
+    )
+    recheck_journals()
     return dict(
         schema="pair_basis_queue_sample_v1",
         live_authorized=False,
         files=report["files"],
         errors=report["errors"],
         gaps=report["gaps"],
+        maker_evidence=report["maker_evidence"],
         phases={k: v["post_only_exit"] for k, v in report["phases"].items()},
-        baseline=journal_baseline(report),
+        baseline=baseline,
+        leave_one_slot_out=sensitivity,
     )
 
 

@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod conflicts;
 mod consistency;
 
 // Only the scanner's raw byte forwarding is under test here. The application
@@ -709,58 +710,6 @@ fn legacy_lighter_ack_tx_hash_and_shutdown_coi_are_different_id_domains() {
     drop(j);
     assert!(ExecutionJournal::check_clean_restart(&path).is_ok());
     cleanup(&path);
-}
-
-#[test]
-fn conflicting_order_ids_cannot_be_cleared_by_terminal_or_local_cancel() {
-    use ExecutionJournalRecord as R;
-    let ack = |oid: &str| R::IntentAccepted202 {
-        client_id: "same".into(),
-        order_id: Some(oid.into()),
-        journal_ns: JournalNs(3),
-        http_status: Some(202),
-        status: None,
-    };
-    for last in [
-        terminal("same"),
-        R::IntentCancelledLocally {
-            client_id: "same".into(),
-            reason: "synthetic".into(),
-            journal_ns: JournalNs(4),
-        },
-    ] {
-        let path = temp_journal_path("conflicting_acks");
-        let mut j = ExecutionJournal::open_and_check_restart(&path).unwrap();
-        j.write_session_start("synthetic", "fixture", "slot", JournalNs(1))
-            .unwrap();
-        for record in [pending("same"), ack("one"), ack("other"), last] {
-            j.append(&record).unwrap();
-        }
-        assert!(j.is_unresolved("same"));
-        assert!(j.write_clean_shutdown(JournalNs(5)).is_err());
-        drop(j);
-        // A legacy writer may already have marked this session clean.
-        let mut clean = serde_json::to_vec(&R::CleanShutdown {
-            session_epoch: 1,
-            journal_ns: JournalNs(5),
-        })
-        .unwrap();
-        clean.push(b'\n');
-        append_raw(&path, &clean);
-        assert!(ExecutionJournal::check_clean_restart(&path).is_err());
-        let snapshot = RecoveryJournal::inspect_recovery(&path).unwrap();
-        assert!(snapshot.last_record_is_clean_shutdown);
-        assert!(snapshot.unresolved["same"].conflicting);
-        assert!(
-            ExecutionJournal::record_reconciled_recovery(
-                &path,
-                &synthetic_proof(&["same"]),
-                JournalNs(6)
-            )
-            .is_err()
-        );
-        cleanup(&path);
-    }
 }
 
 #[test]

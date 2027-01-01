@@ -388,6 +388,10 @@ pub struct WsExecMetrics {
     pub lane0_queued: AtomicUsize,
     pub lane1_queued: AtomicUsize,
     pub frames_sent: AtomicU64,
+    pub lane0_dispatch: WsDispatchMetrics,
+    pub lane1_dispatch: WsDispatchMetrics,
+    /// A task exit bypassed the final barrier. This worker cannot recover.
+    pub worker_aborted: AtomicBool,
     pub coalesced_locally: AtomicU64,
     pub connection_epoch: AtomicU64,
     pub stream_lost_count: AtomicU64,
@@ -404,7 +408,7 @@ pub struct WsExecMetrics {
     pub liveness_timeouts: AtomicU64,
     /// Events dropped because the consumer fell behind by more than the outbox capacity.
     pub events_dropped: AtomicU64,
-    /// Sticky flag: at least one event was dropped. Clear with [`Self::take_event_overflow`]
+    /// Sticky flag: an event was dropped or the worker exited abnormally. Clear with [`Self::take_event_overflow`]
     /// only after reconciling every open order.
     pub event_overflow: AtomicBool,
 }
@@ -431,6 +435,7 @@ pub enum EvictOutcome {
 
 enum TransportCmd<Op> {
     Submit {
+        submission: Submission,
         tag: Option<String>,
         op: Op,
         trace: [u64; 7],
@@ -444,6 +449,7 @@ enum TransportCmd<Op> {
 }
 
 struct QueuedOp<Op> {
+    receipt: WorkerReceipt,
     tag: Option<String>,
     op: Op,
     trace: [u64; 7],
@@ -466,11 +472,15 @@ struct QueueLimits {
 /// Holding a clone keeps the command channel open; the worker still stops on
 /// [`WsExecutionTransport::shutdown`] or when the owning handle is dropped.
 pub struct WsExecSubmitter<Op> {
+    fence: Arc<AdmissionFence>,
     cmd_tx: mpsc::Sender<TransportCmd<Op>>,
     metrics: Arc<WsExecMetrics>,
 }
 
+mod admission;
 mod submitter;
+pub use admission::WsDispatchMetrics;
+use admission::{AdmissionFence, Submission, WorkerGuard, WorkerReceipt};
 
 /// Handle to submit prioritized WS execution operations and inspect transport metrics.
 pub struct WsExecutionTransport<Op> {
@@ -519,18 +529,28 @@ impl<Op: Send + 'static> WsExecutionTransport<Op> {
         let (cmd_tx, cmd_rx) = mpsc::channel(cfg.command_channel_capacity.max(1));
         let (event_tx, event_rx) = mpsc::channel(cfg.event_channel_capacity.max(1));
         let metrics = Arc::new(WsExecMetrics::default());
-        let metrics_clone = Arc::clone(&metrics);
-        let worker = tokio::spawn(run_transport_loop(
+        let fence = Arc::new(AdmissionFence::default());
+        let guard = WorkerGuard::new(Arc::clone(&metrics), event_tx.clone());
+        let task = run_transport_loop(
             cfg,
             codec,
             driver,
             cmd_rx,
             event_tx,
-            metrics_clone,
-        ));
+            Arc::clone(&metrics),
+            Arc::clone(&fence),
+        );
+        let worker = tokio::spawn(async move {
+            task.await;
+            guard.disarm();
+        });
         Ok((
             Self {
-                submitter: WsExecSubmitter { cmd_tx, metrics },
+                submitter: WsExecSubmitter {
+                    cmd_tx,
+                    metrics,
+                    fence,
+                },
                 worker: Some(worker),
             },
             event_rx,
@@ -593,9 +613,7 @@ struct TransportState<Op> {
     next_id: u64,
     epoch: u64,
     shutdown: bool,
-    /// Set by a failure barrier, cleared on `Connected`: new submissions fail as unsent so
-    /// nothing queued against a lost session is written to the next one.
-    reject_until_connected: bool,
+    fence: Arc<AdmissionFence>,
     /// Events the consumer has not accepted yet (see [`WsExecEvent`] delivery contract).
     outbox: VecDeque<WsExecEvent>,
     outbox_capacity: usize,
@@ -610,6 +628,7 @@ impl<Op: Send + 'static> TransportState<Op> {
         queue_limits: QueueLimits,
         event_tx: mpsc::Sender<WsExecEvent>,
         metrics: Arc<WsExecMetrics>,
+        fence: Arc<AdmissionFence>,
     ) -> Self {
         Self {
             lane0: VecDeque::with_capacity(queue_limits.lane0.min(1_024)),
@@ -621,7 +640,7 @@ impl<Op: Send + 'static> TransportState<Op> {
             next_id: 1,
             epoch: 0,
             shutdown: false,
-            reject_until_connected: false,
+            fence,
             outbox: VecDeque::new(),
             outbox_capacity: outbox_capacity.max(1),
             event_tx,
@@ -738,78 +757,6 @@ impl<Op: Send + 'static> TransportState<Op> {
             outcome: PostOutcome::TransmissionFailed { message },
             trace,
         });
-    }
-
-    fn handle_cmd<C: WsPostCodec<Op>>(&mut self, codec: &C, cmd: TransportCmd<Op>) {
-        match cmd {
-            TransportCmd::Submit { op, trace, tag } => {
-                if self.reject_until_connected {
-                    let cid = tag.or_else(|| codec.client_id_of(&op).map(str::to_owned));
-                    self.fail_unsent(cid, trace, "unsent: WS execution disconnected".to_owned());
-                } else {
-                    self.enqueue_with_coalescing(codec, op, trace, tag);
-                }
-            }
-            TransportCmd::Evict { client_id, reply } => {
-                let evicted = self.evict_unsent_place(codec, &client_id);
-                let _ = reply.send(evicted);
-            }
-            TransportCmd::Shutdown => self.shutdown = true,
-        }
-    }
-
-    fn enqueue_with_coalescing<C: WsPostCodec<Op>>(
-        &mut self,
-        codec: &C,
-        op: Op,
-        trace: [u64; 7],
-        tag: Option<String>,
-    ) {
-        if let Some(cancel_cid) = codec.is_cancel_for(&op) {
-            let pos = self
-                .lane1
-                .iter()
-                .position(|q| codec.is_place_for(&q.op, cancel_cid));
-            if let Some(pos) = pos {
-                let evicted = self.lane1.remove(pos).expect("position exists");
-                // Also drop any unsent modify for the same never-sent client_id if queued behind it.
-                self.remove_coalesced_followers(codec, cancel_cid);
-                self.metrics
-                    .coalesced_locally
-                    .fetch_add(1, Ordering::Relaxed);
-                self.sync_queue_metrics();
-                if let Some(place_tag) = evicted.tag {
-                    self.emit(WsExecEvent::CancelledLocally {
-                        client_id: place_tag,
-                        trace: evicted.trace,
-                    });
-                }
-                let client_id = tag.unwrap_or_else(|| cancel_cid.to_owned());
-                self.emit(WsExecEvent::CancelledLocally { client_id, trace });
-                return;
-            }
-        }
-        // Each lane has its own cap, so a full Lane 1 never refuses a Lane-0 cancel. Overflow
-        // is failed as unsent (never silently dropped) so the caller keeps the risk.
-        let lane = codec.lane_of(&op);
-        let (queue, cap) = match lane {
-            PriorityLane::Lane0High => (&mut self.lane0, self.queue_limits.lane0),
-            PriorityLane::Lane1Normal => (&mut self.lane1, self.queue_limits.lane1),
-        };
-        if queue.len() >= cap {
-            self.metrics
-                .lane_queue_overflow
-                .fetch_add(1, Ordering::Relaxed);
-            let cid = tag.or_else(|| codec.client_id_of(&op).map(str::to_owned));
-            let message = match lane {
-                PriorityLane::Lane0High => "unsent: Lane-0 queue full",
-                PriorityLane::Lane1Normal => "unsent: Lane-1 queue full",
-            };
-            self.fail_unsent(cid, trace, message.to_owned());
-            return;
-        }
-        queue.push_back(QueuedOp { op, trace, tag });
-        self.sync_queue_metrics();
     }
 
     /// Remove a queued, never-written place for `client_id` (either lane) plus any queued
@@ -934,6 +881,7 @@ impl<Op: Send + 'static> TransportState<Op> {
                 PriorityLane::Lane1Normal => self.lane1.pop_front(),
             }
             .expect("lane checked non-empty");
+            let dispatch = Instant::now();
             item.trace[LatencyTrace::STAGE_DEQUEUE] = now_unix_ns();
             let client_id = item
                 .tag
@@ -983,7 +931,10 @@ impl<Op: Send + 'static> TransportState<Op> {
                 }
             }
             let written_at = std::time::Instant::now();
+            let completed = Instant::now();
             item.trace[LatencyTrace::STAGE_WRITE] = now_unix_ns();
+            item.receipt
+                .record(&self.metrics, lane, dispatch, completed);
             if let Some(entry) = self.in_flight.get_mut(&id) {
                 entry.trace = item.trace;
             }
@@ -1080,7 +1031,7 @@ impl<Op: Send + 'static> TransportState<Op> {
         }
         loop {
             match cmd_rx.try_recv() {
-                Ok(TransportCmd::Submit { op, trace, tag }) => {
+                Ok(TransportCmd::Submit { op, trace, tag, .. }) => {
                     let client_id = tag.or_else(|| codec.client_id_of(&op).map(str::to_owned));
                     self.fail_unsent(client_id, trace, unsent.clone());
                 }
@@ -1102,8 +1053,8 @@ impl<Op: Send + 'static> TransportState<Op> {
         cmd_rx: &mut mpsc::Receiver<TransportCmd<Op>>,
         reason: String,
     ) {
+        self.fence.disconnect();
         self.fail_all_pending(codec, cmd_rx, &reason);
-        self.reject_until_connected = true;
         self.metrics
             .connect_failures
             .fetch_add(1, Ordering::Relaxed);
@@ -1121,8 +1072,8 @@ impl<Op: Send + 'static> TransportState<Op> {
         cmd_rx: &mut mpsc::Receiver<TransportCmd<Op>>,
         reason: String,
     ) {
+        self.fence.disconnect();
         self.fail_all_pending(codec, cmd_rx, &reason);
-        self.reject_until_connected = true;
         self.metrics
             .stream_lost_count
             .fetch_add(1, Ordering::Relaxed);
@@ -1193,6 +1144,7 @@ async fn run_transport_loop<Op, C, D>(
     mut cmd_rx: mpsc::Receiver<TransportCmd<Op>>,
     event_tx: mpsc::Sender<WsExecEvent>,
     metrics: Arc<WsExecMetrics>,
+    fence: Arc<AdmissionFence>,
 ) where
     Op: Send + 'static,
     C: WsPostCodec<Op>,
@@ -1207,6 +1159,7 @@ async fn run_transport_loop<Op, C, D>(
         },
         event_tx,
         Arc::clone(&metrics),
+        fence,
     );
     let lane0_reserve = cfg
         .lane0_reserved_in_flight
@@ -1281,7 +1234,7 @@ async fn run_transport_loop<Op, C, D>(
 
         state.epoch = state.epoch.saturating_add(1);
         state.next_id = 1; // Strictly reset per-connection numeric `id` to 1.
-        state.reject_until_connected = false;
+        state.fence.connected();
         metrics
             .connection_epoch
             .store(state.epoch, Ordering::Relaxed);
@@ -1494,8 +1447,15 @@ async fn run_transport_loop<Op, C, D>(
     }
 
     // Nothing accepted may vanish silently: fail whatever is left and refuse new commands.
+    state.fence.disconnect();
     cmd_rx.close();
     state.fail_all_pending(&codec, &mut cmd_rx, "transport stopped");
+    // A producer can be preempted between reserve and send. Closing the
+    // channel refuses *new* permits, but an existing permit can still send.
+    // Only recv(None) proves that no accepted submission can still arrive.
+    while let Some(cmd) = cmd_rx.recv().await {
+        state.handle_cmd(&codec, cmd);
+    }
     state.flush_outbox_before_exit().await;
 }
 

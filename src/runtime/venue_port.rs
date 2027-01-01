@@ -2,10 +2,8 @@
 
 #[path = "venue_port_adapters.rs"]
 pub mod adapters;
-
 #[path = "venue_port_backoff.rs"]
 mod backoff;
-
 #[path = "venue_port_live.rs"]
 pub mod live;
 
@@ -30,6 +28,9 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Instant};
+
+/// Exact local classification shared by the Arcus adapter and the durable journal.
+pub(crate) const ARCUS_LINEAGE_CONFLICT: &str = "arcus_order_lineage_conflict";
 
 /// Only a fixed category or validated numeric HTTP status may cross the private
 /// account boundary. Exchange errors can contain credentials, account URLs or bodies.
@@ -509,7 +510,8 @@ pub struct VenueOrderResult {
 #[path = "venue_port_evidence.rs"]
 mod evidence;
 pub use evidence::{
-    RecoveryLookup, ShutdownObservationWindow, ShutdownOrderPool, VenueAccountState,
+    FencedIoc, FencedObservation, RecoveryLookup, ShutdownObservationWindow, ShutdownOrderPool,
+    VenueAccountState,
 };
 
 /// Called synchronously after local validation, before a venue may transmit.
@@ -665,6 +667,11 @@ pub trait VenuePort: Send + Sync {
         self.try_read_fast_book(now_ms)
     }
 
+    /// Local snapshot only. No I/O, blocking, reconciliation or retry.
+    fn observe_fenced_ioc(&self, _: &FencedIoc) -> Option<FencedObservation> {
+        None
+    }
+
     /// True when a healthy non-blocking private event stream backs [`Self::try_poll_order_terminal_fast`].
     fn has_fast_terminal_feed(&self) -> bool {
         false
@@ -742,6 +749,11 @@ pub trait VenuePort: Send + Sync {
     /// passive (`PostOnly`) orders.
     fn supports_passive_dms(&self) -> bool {
         false
+    }
+
+    /// Local lease check only. Unknown state must retain the disarm gate.
+    fn passive_dms_may_be_armed(&self) -> bool {
+        self.supports_passive_dms()
     }
 
     /// Arm or renew the account-level passive DMS lease before submitting a resting passive order.

@@ -423,3 +423,53 @@ async fn post_outcome_has_venue_ack_and_deferred_cancel_tag_clearance() {
         Some(DualExecEvent::CancelledLocally { client_id, .. }) if client_id == cancel_tag
     ));
 }
+
+#[tokio::test]
+async fn worker_abort_reopens_each_reconciled_market_even_with_a_sticky_overflow() {
+    let clock = VirtualClock::new(1_800_000_000_000);
+    let (driver, _conns) = crate::transport::ws_exec::test_support::fake_driver();
+    let ws = WsExecutionTransport::spawn_with_driver(
+        WsExecutionConfig::new("ws://fake"),
+        TestLiveWsCodec,
+        driver,
+    )
+    .unwrap();
+    let metrics = ws.0.submitter().metrics_arc();
+    let mut gw = LiveVenueGateway::new(
+        VenueId::ARCUS,
+        clock.clone(),
+        DualExecConfig::new(TransportMode::WsPreferred),
+        Some(ws),
+        Arc::new(MockBackend::new(vec![])),
+    )
+    .unwrap();
+
+    let snapshot = |market_id| ReconcileSnapshot {
+        venue_id: VenueId::ARCUS,
+        market_id,
+        open_orders: vec![],
+        observed_unix_ns: clock.now_unix_ns(),
+        fill_watermark_unix_ns: clock.now_unix_ns(),
+    };
+    let markets = [VenueMarketId(15), VenueMarketId(16)];
+    metrics.event_overflow.store(true, Ordering::Release);
+    metrics.events_dropped.store(1, Ordering::Release);
+    gw.sync_transport_overflow();
+    let prior = snapshot(markets[0]);
+    for market in markets {
+        gw.apply_snapshot(market, &snapshot(market)).unwrap();
+        assert_eq!(gw.market_overflow_gap(market), None);
+    }
+    clock.advance_ms(1);
+    metrics.worker_aborted.store(true, Ordering::Release);
+    gw.sync_transport_overflow();
+    assert!(gw.apply_snapshot(markets[0], &prior).is_err());
+    for market in markets {
+        assert_eq!(gw.market_overflow_gap(market), Some(clock.now_unix_ns()));
+        gw.apply_snapshot(market, &snapshot(market)).unwrap();
+        gw.sync_transport_overflow();
+        assert_eq!(gw.market_overflow_gap(market), None);
+    }
+    assert_eq!(metrics.events_dropped.load(Ordering::Acquire), 1);
+    gw.shutdown().await;
+}

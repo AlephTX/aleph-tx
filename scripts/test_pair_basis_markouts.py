@@ -121,6 +121,51 @@ class MarkoutTests(unittest.TestCase):
         self.assertEqual(two["paired"]["past_cutoff_after_zero"], 4)
         self.assertIsNone(two["paired"]["net_bp"])
 
+    def test_long_horizons_are_inclusive_and_do_not_reprice_the_short_window(self):
+        cutoff = NOW + 256_000
+        marks = FillMarkouts(100, 100, D(30), cutoff_ms=cutoff)
+        slot = Slot.parse("s0", tape()["slots"]["s0"], NOW)
+        slot.refresh(NOW, pair(NOW, h_bid="99", h_ask="101"))
+        marks.record(NOW, slot, HEDGE, D(1), D(-100), D("0.01"), maker=True)
+        marks.record(NOW + 1, slot, HEDGE, D(-1), D(100), D("0.01"), maker=True)
+
+        def rows():
+            return marks.report()["groups"]["hedge_maker"]["horizons"]
+
+        def quote(seconds, mid):
+            at = NOW + seconds * 1000
+            marks.settle_through(at - 1)
+            slot.refresh(at, pair(at, h_bid=str(mid - 1), h_ask=str(mid + 1)))
+            marks.settle_through(min(at + 1, cutoff))
+
+        for seconds in (1, 2, 4, 8, 16):
+            quote(seconds, 100)
+        short = rows()[:6]
+        for seconds in (32, 64, 128, 256):
+            quote(seconds, 98)
+        result = rows()
+        self.assertEqual(result[:6], short)
+        self.assertEqual([r["horizon_ms"] for r in result], [0] + [1000 << i for i in range(9)])
+        for row in result[6:-1]:
+            self.assertEqual(row["matched"], 2)
+            self.assertEqual(row["by_side"]["buy"]["drift_usd"], -2)
+            self.assertEqual(row["by_side"]["sell"]["drift_usd"], 2)
+        last = result[-1]
+        self.assertEqual((last["matched"], last["past_cutoff"], last["invalid_mark"]), (1, 1, 0))
+        self.assertEqual(last["paired"]["net_usd"], D("-2.01"))
+        self.assertEqual(last["by_side"]["sell"]["past_cutoff_after_zero"], 1)
+        self.assertFalse(any(marks.pending.values()))
+
+    def test_missing_late_marks_never_carry_short_prices_or_charge_fees(self):
+        marks = FillMarkouts(100, 100, D(30))
+        slot = Slot.parse("s0", tape()["slots"]["s0"], NOW)
+        slot.refresh(NOW, pair(NOW, h_bid="99", h_ask="101"))
+        marks.record(NOW, slot, HEDGE, D(1), D(-100), D("0.01"), maker=False)
+        marks.settle_through(NOW + 256_000)
+        last = marks.report()["groups"]["hedge_ioc"]["horizons"][-1]
+        self.assertEqual((last["horizon_ms"], last["invalid_mark"], last["fees_usd"]), (256_000, 1, 0))
+        self.assertIsNone(last["paired"]["net_bp"])
+
     def test_fill_fx_and_mark_fx_are_independent_and_invalid_leg_is_local(self):
         data = tape()
         data["frames"][15]["books"]["s0"][1]["fx_usd"] = "0.999"

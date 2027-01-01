@@ -69,6 +69,7 @@ class IntakeTests(unittest.TestCase):
         observed = self.read()
         self.assertEqual(observed["status"], "INCOMPLETE_EVIDENCE")
         self.assertTrue(observed["placement_fenced"])
+        self.assertTrue(observed["portfolio_deadline_unreachable"])
         self.assertGreater(observed["gaps_by_case"]["rate_limit"], 0)
         self.assertEqual(observed["gaps_by_case"]["normal"], 0)
 

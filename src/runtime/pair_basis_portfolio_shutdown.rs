@@ -8,6 +8,7 @@ mod fenced_observation;
 use crate::strategy::pair_basis::{ShutdownBudget, SweepFences};
 use futures::future::{BoxFuture, join_all};
 use rust_decimal::prelude::ToPrimitive;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 type LegResults<T> = (anyhow::Result<T>, anyhow::Result<T>);
 type OptionalLegResults<T> = (Option<anyhow::Result<T>>, Option<anyhow::Result<T>>);
@@ -15,6 +16,28 @@ type OptionalLegResults<T> = (Option<anyhow::Result<T>>, Option<anyhow::Result<T
 /// Cap the initial pre-flatten sweep so one hung venue cannot exhaust the 30s
 /// write window and starve unrelated healthy venues of flatten time.
 const INITIAL_SWEEP_CAP: Duration = Duration::from_secs(10);
+
+/// A transient rollback anywhere in a sweep breaks the ordering of the
+/// evidence, even if the clock catches up before the final account check.
+/// Preserve the actual samples and retain the fault through every retry.
+#[derive(Default)]
+struct SweepClock {
+    high: AtomicU64,
+    regressed: AtomicBool,
+}
+
+impl SweepClock {
+    fn sample(&self, at: u64) -> u64 {
+        if at < self.high.fetch_max(at, Ordering::Relaxed) {
+            self.regressed.store(true, Ordering::Relaxed);
+        }
+        at
+    }
+
+    fn regressed(&self) -> bool {
+        self.regressed.load(Ordering::Relaxed)
+    }
+}
 
 /// One serial lane per venue. Never let a stalled request occupy the lanes
 /// of unrelated venues, and never fan out all slots against the same endpoint.
@@ -226,8 +249,10 @@ fn verified_pair<T>((original, retry): (LegResults<T>, OptionalLegResults<T>)) -
 pub(in crate::runtime) async fn verify_single_after_shutdown<P: VenuePort, H: VenuePort>(
     coord: &mut PairBasisCoordinator<P, H>,
     now_ms: impl Fn() -> u64,
-    budget: &ShutdownBudget,
+    budget: &mut ShutdownBudget,
 ) -> anyhow::Result<()> {
+    let clock = SweepClock::default();
+    let now_ms = || clock.sample(now_ms());
     let (cancels, accounts, window) = stop_sweep_selected(
         std::slice::from_ref(coord),
         &now_ms,
@@ -249,12 +274,23 @@ pub(in crate::runtime) async fn verify_single_after_shutdown<P: VenuePort, H: Ve
     let Some((cancel, account)) = cancels.into_iter().zip(accounts).next() else {
         anyhow::bail!("missing shutdown verification round")
     };
-    coord.finalize_shutdown_round(
-        window.account_start_ms,
-        now_ms(),
-        unwrap_leg_pair(cancel),
-        unwrap_leg_pair(account),
+    let cancels = unwrap_leg_pair(cancel);
+    let accounts = unwrap_leg_pair(account);
+    let start = window.account_start_ms;
+    let checked_at = now_ms();
+    let flat = coord
+        .shutdown_round_failures(start, checked_at, &cancels, &accounts)
+        .is_empty();
+    let (at, failure) = finish_protection(
+        std::slice::from_ref(coord),
+        budget,
+        flat,
+        checked_at,
+        &clock,
+        &now_ms,
     )
+    .await;
+    coord.finalize_shutdown_with_cleanup(start, at, cancels, accounts, failure)
 }
 
 /// Synthetic stop without pre-existing cooldowns.
@@ -289,6 +325,7 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_since<P: VenuePort, 
         start,
         telemetry,
         false,
+        coords.len(),
     )
     .await
 }
@@ -300,6 +337,7 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
     start: Instant,
     telemetry: Option<&PortfolioTelemetry>,
     observe_e4_stop: bool,
+    expected_slots: usize,
 ) -> (Vec<PortfolioLiveSlotReport>, Vec<String>) {
     let mut budget =
         crate::strategy::pair_basis::ShutdownBudget::for_portfolio(start, coords.len());
@@ -310,20 +348,7 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
     } else {
         budget.write_until
     };
-    for c in coords.iter_mut() {
-        if c.has_active_passive_exit()
-            && let Err(err) = c
-                .drain_active_passive_exit_for_shutdown(&now_ms, initial_sweep_until)
-                .await
-        {
-            tracing::warn!(
-                pair_id = %c.config().pair_id,
-                error = %err,
-                "pair_basis passive exit pre-shutdown drain failed; proceeding fail-closed"
-            );
-        }
-    }
-    // Latch cooldowns *before* the initial cancel pass. A slow unrelated
+    // Latch cooldowns *before* even the passive cancel pass. A slow unrelated
     // venue must not let a previously active fence expire during that pass.
     if let Some(telemetry) = telemetry {
         let now = now_ms();
@@ -335,6 +360,30 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
             }
         }
     }
+    // A later slot can have seen the last pre-stop throttle. Inherit
+    // every slot's fence before touching the first resting order.
+    for c in coords.iter() {
+        c.inherit_passive_limits(&mut budget);
+    }
+    for c in coords.iter_mut() {
+        if c.has_active_passive_exit()
+            && let Err(err) = c
+                .drain_active_passive_exit_for_shutdown_in(
+                    &now_ms,
+                    initial_sweep_until,
+                    &mut budget,
+                )
+                .await
+        {
+            tracing::warn!(
+                pair_id = %c.config().pair_id,
+                error = %err,
+                "pair_basis passive exit pre-shutdown drain failed; proceeding fail-closed"
+            );
+        }
+    }
+    let clock = SweepClock::default();
+    let now_ms = || clock.sample(now_ms());
     let (cancels, accts, acct_fence, round_ms) = stop_sweep(
         coords,
         &now_ms,
@@ -384,13 +433,17 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
         key(a).cmp(&key(b))
     });
     for idx in flatten_order {
+        let at = now_ms();
+        if clock.regressed() {
+            break;
+        }
         let c = &mut coords[idx];
         budget.set_e4_slot(idx);
         let (dispatched, res) = c
             .flatten_prepared_round(
                 Some(acct_fence),
                 round_ms,
-                now_ms(),
+                at,
                 &cancels[idx],
                 &accts[idx],
                 &mut budget,
@@ -487,10 +540,35 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
     } else {
         (cancels, accts)
     };
+    // Do not persist CleanShutdown until all required account-level writes
+    // are known to have succeeded. No journal can retroactively undo a clean
+    // tail if the task dies while disarming a lease.
     let mut unverified_errs = Vec::new();
+    let checked_at = now_ms();
+    let (at, cleanup_failure) = if coords.len() != expected_slots
+        || verify_cancels.len() != expected_slots
+        || verify_accts.len() != expected_slots
+    {
+        unverified_errs.push("shutdown roster mismatch".to_owned());
+        (checked_at, Some("shutdown_roster_mismatch"))
+    } else {
+        let flat = coords.iter().zip(&verify_cancels).zip(&verify_accts).all(
+            |((c, cancels), accounts)| {
+                c.shutdown_round_failures(final_ms, checked_at, cancels, accounts)
+                    .is_empty()
+            },
+        );
+        finish_protection(coords, &mut budget, flat, checked_at, &clock, &now_ms).await
+    };
     let mut slot_reports = Vec::with_capacity(coords.len());
     for ((c, slot_cancels), slot_accts) in coords.iter_mut().zip(verify_cancels).zip(verify_accts) {
-        let res = c.finalize_shutdown_round(final_ms, now_ms(), slot_cancels, slot_accts);
+        let res = c.finalize_shutdown_with_cleanup(
+            final_ms,
+            at,
+            slot_cancels,
+            slot_accts,
+            cleanup_failure,
+        );
         if let Err(err) = &res {
             unverified_errs.push(format!("{}: {err}", c.config().pair_id));
         }
@@ -505,27 +583,72 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
     (slot_reports, unverified_errs)
 }
 
-pub(in super::super) async fn disarm_passive_dms_if_clean<P: VenuePort, H: VenuePort>(
+async fn finish_protection<P: VenuePort, H: VenuePort>(
     coords: &[PairBasisCoordinator<P, H>],
-    all_clean: bool,
-) {
-    if !all_clean {
-        return;
+    budget: &mut ShutdownBudget,
+    flat: bool,
+    checked_at: u64,
+    clock: &SweepClock,
+    now_ms: &impl Fn() -> u64,
+) -> (u64, Option<&'static str>) {
+    // A later wall-clock sample must not turn a failed check into a clean
+    // shutdown after that failure caused the disarm to be skipped.
+    if clock.regressed() {
+        return (checked_at, Some("shutdown_clock_regression"));
     }
+    if !flat {
+        return (checked_at, None);
+    }
+    let released = disarm_passive_dms(coords, budget).await;
+    let at = now_ms();
+    let failure = if !released {
+        Some("passive_dms_disarm_unverified")
+    } else if at < checked_at {
+        Some("shutdown_clock_regression")
+    } else {
+        None
+    };
+    (at, failure)
+}
+
+// The DMS is account-wide. A failed disarm keeps the registry entry, so
+// another market on the same account would otherwise send the same write.
+pub(in super::super) async fn disarm_passive_dms<P: VenuePort, H: VenuePort>(
+    coords: &[PairBasisCoordinator<P, H>],
+    budget: &mut ShutdownBudget,
+) -> bool {
+    let mut verified = true;
     for c in coords {
         for port in [
             c.primary_port() as &dyn VenuePort,
             c.hedge_port() as &dyn VenuePort,
         ] {
-            if port.supports_passive_dms()
-                && let Err(err) = port.disarm_passive_dms_after_clean_shutdown(true).await
-            {
+            if !port.passive_dms_may_be_armed() {
+                continue;
+            }
+            let venue = port.spec().venue;
+            if budget.is_rate_limited(venue) {
+                verified = false;
+                continue;
+            }
+            let deadline = budget.write_until;
+            if ShutdownBudget::mono_now() >= deadline {
+                return false;
+            }
+            let reply = tokio::time::timeout_at(
+                deadline.into(),
+                port.disarm_passive_dms_after_clean_shutdown(true),
+            )
+            .await;
+            if !matches!(reply, Ok(Ok(()))) || ShutdownBudget::mono_now() >= deadline {
+                verified = false;
+                budget.rate_limited(venue);
                 tracing::warn!(
-                    venue = port.spec().venue.as_str(),
-                    error = %err,
-                    "passive DMS disarm failed after clean shutdown"
+                    venue = venue.as_str(),
+                    "passive DMS disarm unverified, further writes fenced"
                 );
             }
         }
     }
+    verified
 }

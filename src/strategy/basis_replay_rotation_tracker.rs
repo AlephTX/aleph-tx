@@ -177,34 +177,19 @@ impl ReplayRotationTracker {
         &self,
         plan: Option<&RotationPlan>,
         sym_idx: usize,
-    ) -> (Vec<(usize, f64)>, Option<f64>) {
-        let Some(p) = plan.filter(|p| p.first_leg_fired) else {
-            return (Vec::new(), None);
+    ) -> Vec<(usize, f64)> {
+        let Some(leg_b) = plan
+            .filter(|p| p.first_leg_fired)
+            .and_then(|p| p.leg_for_slot(sym_idx))
+        else {
+            return Vec::new();
         };
-        let Some(leg_b) = p.leg_for_slot(sym_idx) else {
-            return (Vec::new(), None);
-        };
-        let chal_idx = leg_b.challenger_slot_idx;
-        let prior_in_flight: Vec<(usize, f64)> = self
-            .pending_in_flight
+        // Replay attribution records planned sacrifice, never an execution price.
+        self.pending_in_flight
             .iter()
-            .filter(|(_, pend)| pend.dec.challenger_slot_idx == chal_idx)
+            .filter(|(_, pend)| pend.dec.challenger_slot_idx == leg_b.challenger_slot_idx)
             .map(|(&inc, pend)| (inc, pend.planned_frac))
-            .collect();
-        let first_settled_sac = p
-            .release_hurdle
-            .and_then(|h| h.first_slot_for_second(sym_idx))
-            .filter(|first_slot| !self.pending_in_flight.contains_key(first_slot))
-            .and_then(|first_slot| {
-                self.active_captures
-                    .iter()
-                    .rev()
-                    .find(|c| {
-                        c.incumbent_slot_idx == first_slot && c.challenger_slot_idx == chal_idx
-                    })
-                    .map(|c| c.realized_sacrifice_bps)
-            });
-        (prior_in_flight, first_settled_sac)
+            .collect()
     }
 
     fn expire_stale_active_captures(&mut self, now_ms: u64) {

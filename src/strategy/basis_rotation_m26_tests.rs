@@ -203,6 +203,39 @@ fn m26_a_single_incumbent_has_strict_priority_and_max_1_disables_pair_fallback()
         .expect("settled Leg 1 at 5 bp must still fund Leg 2 at 16 bp with tightened target");
     assert!((t_settled - (-5.0)).abs() < 1e-9);
     assert!(t_settled > leg_b.target_exit_bp);
+    // Only the exact first tranche of this plan may free unused slippage.
+    let qty = Decimal::ONE;
+    for edge in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+        let pending = plan2
+            .clone()
+            .after_dispatch(0, qty, Some((qty, edge)))
+            .unwrap();
+        assert!(pending.first_sacrifice_bps.is_none());
+        assert!(
+            hurdle
+                .tighten_second_leg_target(leg_b, pending.first_sacrifice_bps, 150.0, 16.0)
+                .is_none()
+        );
+    }
+    let confirmed = plan2
+        .clone()
+        .after_dispatch(0, qty, Some((qty, Some(-1.0))))
+        .unwrap();
+    assert_eq!(confirmed.first_sacrifice_bps, Some(5.0));
+    assert_eq!(
+        hurdle.tighten_second_leg_target(leg_b, confirmed.first_sacrifice_bps, 150.0, 16.0),
+        Some(t_settled)
+    );
+    for actual in [Decimal::ZERO, Decimal::new(1, 1), Decimal::TWO] {
+        assert!(
+            plan2
+                .clone()
+                .after_dispatch(0, qty, Some((actual, Some(4.0))))
+                .is_none()
+        );
+    }
+    assert!(plan2.clone().after_dispatch(0, qty, None).is_none());
+
     // (e) Severe decay (`12.0 bp -> credit 9.0 < planned_joint 5.0 + floor 5.0 = 10.0`),
     // shrunk notional (`75.0`), and non-finite inputs MUST abort even when Leg 1 settled cleanly.
     assert!(
@@ -368,6 +401,18 @@ fn m26_a_pair_partial_split_non_redundancy_and_resting_passive_exclusion() {
     assert_eq!(lb.max_close_qty, Some(Decimal::new(5, 1)));
     assert!((la.planned_tranche_notional_usd - 100.0).abs() < 1e-6);
     assert!((lb.planned_tranche_notional_usd - 50.0).abs() < 1e-6);
+    // A planned partial tranche can be first, but a partial fill of it cannot.
+    let half = Decimal::new(5, 1);
+    let next = plan
+        .clone()
+        .after_dispatch(1, Decimal::TWO, Some((half, Some(1.0))))
+        .unwrap();
+    assert_eq!(next.legs, vec![la]);
+    assert!(
+        plan.clone()
+            .after_dispatch(1, Decimal::TWO, Some((Decimal::new(4, 1), Some(1.0))))
+            .is_none()
+    );
     // Joint sacrifice = (100 * 3.0 + 50 * 4.0) / 150 = 500 / 150 = 3.3333 bp -> joint gain = 16.6667 bp.
     assert!((plan.joint_net_rotation_gain_bps - (20.0 - 500.0 / 150.0)).abs() < 1e-6);
 

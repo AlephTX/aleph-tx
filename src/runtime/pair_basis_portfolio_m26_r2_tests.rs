@@ -5,7 +5,8 @@
 //!   preserves both passive legs across async wall-clock elapsed time (`+5ms`), feeds Leg 1's
 //!   pending passive release into Leg 2 revalidation, keeps Leg 1's capture alive while Leg 2 is
 //!   still resting, and converts Challenger C (`2/2/0`, pro-rata zero double-counting).
-//! - `[P1-3]` `plan_tick_plan_with_overlay_and_allowed` excludes already-stepped partner slots.
+//! - `[P1-3]` Resumed passes exclude spent partners from both initial and dirty rotation plans,
+//!   retaining the one retry and mandatory supervision of resting exits and residuals.
 
 use super::super::*;
 use crate::runtime::pair_basis_portfolio::types::RotationStepCtx;
@@ -131,7 +132,30 @@ async fn m26_r2_live_venue_cap_split_passive_pair_and_allowed_incumbent_refresh(
             ..Default::default()
         };
 
-        // [P1-3] Verify `allowed_incumbents` strictly excludes already-stepped slot 0.
+        // [P1-3] First checkpoint gives A one more turn behind B. A second interruption
+        // spends that turn. B can no longer release enough to admit C without A.
+        let mut resumed = SlotPass::new(3);
+        resumed.visit(0);
+        resumed.defer_once(0);
+        let retry_order = resumed.order(&coords, t_rot, &mut fx);
+        assert_eq!(retry_order, [1, 0, 2]);
+        let mut prior_plan = rot_state.plan_tick_plan_with_overlay_and_allowed(
+            &coords,
+            &tele,
+            &dl,
+            caps,
+            policy,
+            &retry,
+            None,
+            Some(&retry_order),
+            t_rot,
+            &mut fx,
+        );
+        assert!(prior_plan.as_ref().is_some_and(|p| p.is_pair()));
+        resumed.visit(0);
+        resumed.defer_once(0);
+        let remaining = resumed.order(&coords, t_rot, &mut fx);
+        assert_eq!(remaining, [1, 2]);
         assert!(
             rot_state
                 .plan_tick_plan_with_overlay_and_allowed(
@@ -142,13 +166,39 @@ async fn m26_r2_live_venue_cap_split_passive_pair_and_allowed_incumbent_refresh(
                     policy,
                     &retry,
                     None,
-                    Some(&[1, 2]),
+                    Some(&remaining),
                     t_rot,
                     &mut fx,
                 )
                 .is_none(),
-            "dirty refresh restricted to unstepped &[1, 2] must not pair already-stepped slot 0"
+            "a resumed pass must not initially pair B with spent A"
         );
+        let mut dirty = true;
+        RotationStepCtx {
+            telemetry: &tele,
+            daily_loss: &dl,
+            external_daily_loss: Some(&dl),
+            caps,
+            policy,
+            slot_retry_after_ms: &retry,
+            virtual_overlay: None,
+        }
+        .refresh_plan_if_dirty(
+            remaining[0],
+            &remaining,
+            &mut dirty,
+            &mut prior_plan,
+            &coords,
+            &rot_state,
+            t_rot,
+            &mut fx,
+        );
+        assert!(
+            !dirty && prior_plan.is_none(),
+            "dirty replan revived spent A"
+        );
+        resumed.reset();
+        assert_eq!(resumed.order(&coords, t_rot, &mut fx), [0, 1, 2]);
 
         step_portfolio_shadow_tick_with_rotation(
             &mut coords,
@@ -176,6 +226,13 @@ async fn m26_r2_live_venue_cap_split_passive_pair_and_allowed_incumbent_refresh(
         assert_eq!(attr.total_challengers_filled, 2);
         assert_eq!(attr.total_priority_windows_expired, 0);
         assert!((attr.total_captured_challenger_notional_usd - 150.0).abs() < 3.0);
+
+        // A reconciliation can reveal a residual even after C has used its turn.
+        resumed.visit(2);
+        coords[2].hedge_port().set_position(Decimal::ZERO);
+        coords[2].reconcile_from_venues(t_rot + 5).await.unwrap();
+        assert!(coords[2].confirmed_unplanned_residual_since_ms().is_some());
+        assert_eq!(resumed.order(&coords, t_rot + 5, &mut fx)[0], 2);
     }
 
     // [P1-2] Live passive 2-incumbent rotation (`force_ioc: false, max_incumbents_per_rotation: 2`):
@@ -360,6 +417,13 @@ async fn m26_r2_live_venue_cap_split_passive_pair_and_allowed_incumbent_refresh(
             "Leg 2 must see Leg 1 pending passive release and post its own passive exit"
         );
         assert!(rot_plan.is_none());
+
+        let mut resumed = SlotPass::new(3);
+        resumed.visit(0);
+        resumed.visit(2);
+        let supervised = resumed.order(&coords, t_rot + 5, &mut fx);
+        assert_eq!(supervised.len(), 2);
+        assert!(supervised.contains(&0) && supervised.contains(&1));
 
         // Wait past passive_wait_ms (20ms) so resting passive orders time out & IOC-unwind.
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;

@@ -3,7 +3,7 @@
 use super::super::budget::{PER_SLOT, Reads};
 use super::{
     LegPlan, LegRole, NormalizedLegBook, PairBasisCoordinator, ShutdownBudget, StopPass, VenuePort,
-    fetch_shutdown_book, quantize_step_qty, safe_single_leg_flatten_qty,
+    fetch_shutdown_book, floor_stop_qty, safe_single_leg_flatten_qty,
 };
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
@@ -134,7 +134,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 anyhow::bail!("missing shutdown positions")
             };
             // Reject a known impossible hedge before taking down the primary.
-            self.checked_stop_plan(LegRole::Hedge, h, hedge)?;
+            self.checked_stop_plan(LegRole::Hedge, h, hedge, None)?;
             primary.valid_until_ms = primary.valid_until_ms.min(hedge.valid_until_ms);
             pass.reserve_pair();
             let (full, recovered) = self
@@ -169,7 +169,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         .plan_shutdown_leg(LegRole::Hedge, h, target, Ok(book), slip, pass)?
                         .context("missing refreshed shutdown hedge plan")?;
                 } else {
-                    hedge.qty = quantize_step_qty(target, self.cfg.hedge.step_size)?;
+                    hedge.qty = floor_stop_qty(target, self.cfg.hedge.step_size)?;
                     ensure!(
                         hedge.qty > Decimal::ZERO,
                         "hedge excess below reduction step"

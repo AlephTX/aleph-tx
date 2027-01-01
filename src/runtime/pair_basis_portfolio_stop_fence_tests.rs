@@ -284,7 +284,7 @@ async fn shutdown_single_preparation_preserves_domain_fence_even_on_sibling_time
             assert_eq!(budget.is_rate_limited(h.spec().venue), idx == 0);
             assert!(!slot.shutdown_dispatched());
             let result =
-                reconcile::verify_single_after_shutdown(&mut slot, || T0 + 100, &budget).await;
+                reconcile::verify_single_after_shutdown(&mut slot, || T0 + 100, &mut budget).await;
             assert!(result.is_err());
             assert_eq!(
                 p.polls.load(Ordering::SeqCst),
@@ -342,7 +342,7 @@ async fn shutdown_single_carries_post_429_into_read_only_verification() {
             p.sim.set_position(Decimal::ZERO);
             h.sim.set_position(Decimal::ZERO);
             let result =
-                reconcile::verify_single_after_shutdown(&mut slot, || T0 + 100, &budget).await;
+                reconcile::verify_single_after_shutdown(&mut slot, || T0 + 100, &mut budget).await;
             assert!(result.is_err());
             assert_eq!(p.sim.cancel_calls(), 1, "{idx}/{fault}");
             assert_eq!(

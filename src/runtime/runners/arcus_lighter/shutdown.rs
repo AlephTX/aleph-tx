@@ -1,5 +1,7 @@
 use super::arcus_exec::ArcusAccountEvidence;
-use super::live_exec::{LiveExecCtx, TrackedReservation, flatten_residual_positions_live};
+use super::live_exec::{
+    LegDispatchError, LiveExecCtx, TrackedReservation, flatten_residual_positions_live,
+};
 use super::venues::{fetch_fresh_books_for_shutdown, parse_arcus_position};
 use super::{FlattenOutcome, ShmBookFeed, can_write_clean_shutdown};
 use crate::exchanges::arcus::{HistoryWindow, Side as ArcusSide, history};
@@ -19,7 +21,7 @@ use crate::runtime::runners::entropy_lighter::reconcile_watermark::{
 };
 use crate::strategy::arcus_xyz_basis::{ArcusLegIntent, ArcusSubmitOutcome};
 use crate::strategy::sequential_basis::{EntropyLighterConfig, SequentialLeg};
-use aleph_domain::Clock;
+use aleph_domain::{Clock, LatencyStage, LatencyTrace};
 use anyhow::{Result, bail};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -30,6 +32,107 @@ use std::time::Duration;
 const SHUTDOWN_VERIFY_POLLS: usize = 5;
 const POST_FLATTEN_VERIFY_POLLS: usize = 3;
 const SHUTDOWN_VERIFY_POLL_STEP: Duration = Duration::from_millis(200);
+
+mod pre_submit;
+
+/// One stop makes at most one Lighter flatten attempt. Keep the diagnostic
+/// outside FlattenOutcome, which is rebuilt on every verification poll.
+/// Neither a stage nor its absence proves delivery, rejection or settlement.
+#[derive(Default)]
+pub(super) struct LighterStopTrace {
+    during_shutdown: bool,
+    stage: Option<&'static str>,
+    signing: Option<&'static str>,
+    // One fixed label per actual lookup, bounded by the two polling loops.
+    history_before: Vec<&'static str>,
+    history_after: Vec<&'static str>,
+}
+
+impl LighterStopTrace {
+    pub(super) fn position_read(&mut self, err: anyhow::Error) -> LegDispatchError {
+        self.stage = Some("position_read");
+        LegDispatchError::PreSubmit(err)
+    }
+
+    /// Both transports run this callback after signing and before sending.
+    /// Preserve its exact result, including any journal error.
+    pub(super) fn signed_append(&mut self, result: Result<()>) -> Result<()> {
+        self.signing = Some(if result.is_ok() {
+            "appended"
+        } else {
+            "append_failed"
+        });
+        result
+    }
+
+    pub(super) fn pre_submit(
+        &mut self,
+        err: anyhow::Error,
+        trace: &LatencyTrace,
+    ) -> LegDispatchError {
+        // Admission runs again between signing and the callback. A missing
+        // signed_pre_send row alone cannot locate a PreSubmit failure.
+        self.signing
+            .get_or_insert(if trace.get(LatencyStage::Signed) != 0 {
+                "signed_before_callback"
+            } else {
+                "not_observed"
+            });
+        // The local ensure_can_place guard uses a literal. Refuse to infer
+        // tracker state from text contained in a dynamic venue response.
+        const GUARD: &str =
+            "Order state requires reconciliation before unverified reduce-only order";
+        self.stage = Some(if self.signing == Some("append_failed") {
+            "signed_journal"
+        } else if err.downcast_ref::<&'static str>() == Some(&GUARD) {
+            "tracker_reconciliation"
+        } else {
+            "order_pre_submit"
+        });
+        LegDispatchError::PreSubmit(err)
+    }
+
+    pub(super) fn post_sign(&mut self) {
+        self.stage = Some("post_sign_error");
+    }
+
+    pub(super) fn log_failure(&self, leg: SequentialLeg, err: &anyhow::Error) {
+        if leg == SequentialLeg::Lighter {
+            tracing::error!(
+                leg = ?leg,
+                lighter_stop_stage = self.stage.unwrap_or("unclassified"),
+                lighter_stop_signing = self.signing.unwrap_or("not_observed"),
+                "shutdown flatten error"
+            );
+        } else {
+            tracing::error!(leg = ?leg, error = %err, "shutdown flatten error");
+        }
+    }
+
+    fn annotate(&self, mut reason: String) -> String {
+        if let Some(stage) = self.stage {
+            reason.push_str(" [lighter_stop_stage=");
+            reason.push_str(stage);
+            reason.push(']');
+            if let Some(signing) = self.signing {
+                reason.push_str(" [lighter_stop_signing=");
+                reason.push_str(signing);
+                reason.push(']');
+            }
+        }
+        for (prefix, reads) in [
+            (" [lighter_history_before=", &self.history_before),
+            (" [lighter_history_after=", &self.history_after),
+        ] {
+            if !reads.is_empty() {
+                reason.push_str(prefix);
+                reason.push_str(&reads.join(","));
+                reason.push(']');
+            }
+        }
+        reason
+    }
+}
 
 fn collect_owned_cois(
     reservations: &HashMap<String, TrackedReservation>,
@@ -62,6 +165,7 @@ async fn reconcile_pending_reservations(
     lt_pos_ok: Option<&crate::exchanges::lighter::trading::PositionEvidence>,
     arc_open: Option<&[crate::exchanges::arcus::Order]>,
     arc_inv: Option<Decimal>,
+    history: &mut Vec<&'static str>,
 ) {
     if ctx.active_reservations.is_empty() {
         return;
@@ -74,11 +178,17 @@ async fn reconcile_pending_reservations(
         .filter(|&c| c > 0)
         .collect();
     let lt_hist = if !lt_cois.is_empty() {
-        handles
+        let (route, result) = handles
             .lt_ws
-            .lighter_historical_orders_ws_or_rest(ctx.lighter_trading, &lt_cois, now_ms)
-            .await
-            .ok()
+            .lighter_history_with_route(ctx.lighter_trading, &lt_cois, now_ms)
+            .await;
+        history.push(route.diagnostic(
+            &result,
+            &lt_cois,
+            ctx.lighter_trading.account_index(),
+            handles.cfg.lighter_market_id,
+        ));
+        result.ok()
     } else {
         None
     };
@@ -301,6 +411,7 @@ async fn verify_round_once(
     ctx: &mut LiveExecCtx<'_>,
     outcome: &mut FlattenOutcome,
     verify_ms: u64,
+    history: &mut Vec<&'static str>,
 ) -> (Decimal, Decimal) {
     let handles = ctx.handles;
     let (open_arc_res, open_lt_res, arc_pos_res, lt_pos_res) = tokio::join!(
@@ -328,6 +439,7 @@ async fn verify_round_once(
         lt_pos_res.as_ref().ok(),
         open_arc_res.as_deref().ok(),
         arc_inv,
+        history,
     )
     .await;
 
@@ -454,12 +566,16 @@ pub(crate) async fn finalize_shutdown(
         }
     }
 
-    let mut state = (ctx, cancel_ms);
+    let mut stop = LighterStopTrace {
+        during_shutdown: true,
+        ..Default::default()
+    };
+    let mut state = (ctx, cancel_ms, &mut stop.history_before);
     let mut pre_outcome = poll_with_ctx_until_settled(
         &mut state,
         SHUTDOWN_VERIFY_POLLS,
         SHUTDOWN_VERIFY_POLL_STEP,
-        |(c, ms), attempt| {
+        |(c, ms, history), attempt| {
             Box::pin(async move {
                 if attempt > 0 {
                     *ms = c.clock.now_unix_ms().max(*ms);
@@ -468,11 +584,11 @@ pub(crate) async fn finalize_shutdown(
                     cancel_errors,
                     ..FlattenOutcome::default()
                 };
-                let _ = verify_round_once(c, &mut r, *ms).await;
+                let _ = verify_round_once(c, &mut r, *ms, history).await;
                 r
             })
         },
-        |(c, _), r| {
+        |(c, _, _), r| {
             r.venue_verify_errors == 0
                 && r.unresolved_venue_open_orders == 0
                 && c.active_reservations.is_empty()
@@ -481,7 +597,7 @@ pub(crate) async fn finalize_shutdown(
     .await;
     pre_outcome.cancel_errors = cancel_errors;
 
-    let (ctx, settle_ms) = state;
+    let (ctx, settle_ms, _) = state;
     let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
     let need_arc = ctx
@@ -543,15 +659,16 @@ pub(crate) async fn finalize_shutdown(
             lt_b.as_ref(),
             settle_ms,
             &mut final_outcome,
+            &mut stop,
         )
         .await;
         let ferr = final_outcome.flatten_errors;
-        let mut post_state = (ctx, settle_ms);
+        let mut post_state = (ctx, settle_ms, &mut stop.history_after);
         final_outcome = poll_with_ctx_until_settled(
             &mut post_state,
             POST_FLATTEN_VERIFY_POLLS,
             SHUTDOWN_VERIFY_POLL_STEP,
-            |(c, ms), attempt| {
+            |(c, ms, history), attempt| {
                 Box::pin(async move {
                     if attempt > 0 {
                         *ms = c.clock.now_unix_ms().max(*ms);
@@ -561,11 +678,11 @@ pub(crate) async fn finalize_shutdown(
                         flatten_errors: ferr,
                         ..FlattenOutcome::default()
                     };
-                    let _ = verify_round_once(c, &mut r, *ms).await;
+                    let _ = verify_round_once(c, &mut r, *ms, history).await;
                     r
                 })
             },
-            |(c, _), r| {
+            |(c, _, _), r| {
                 !r.residual_non_flat
                     && r.venue_verify_errors == 0
                     && r.unresolved_venue_open_orders == 0
@@ -613,28 +730,28 @@ pub(crate) async fn finalize_shutdown(
         }
         Ok(other) => {
             let reason = format!("{other} (clean_flat={clean_flat}, outcome={final_outcome:?})");
-            let _ = ctx
-                .journal
+            ctx.journal
                 .append(&ExecutionJournalRecord::ShutdownUnverified {
                     session_epoch,
-                    reason: reason.clone(),
+                    reason: stop.annotate(reason.clone()),
                     unresolved_count: rem,
                     journal_ns: JournalNs(ctx.clock.now_unix_ns()),
                     positions: Some(ctx.engine.position_audit()),
-                });
+                })
+                .map_err(|_| anyhow::anyhow!("unverified stop journal write failed"))?;
             bail!("{reason}")
         }
         Err(err) => {
             let reason = format!("{err:#} (clean_flat={clean_flat})");
-            let _ = ctx
-                .journal
+            ctx.journal
                 .append(&ExecutionJournalRecord::ShutdownUnverified {
                     session_epoch,
-                    reason,
+                    reason: stop.annotate(reason),
                     unresolved_count: rem,
                     journal_ns: JournalNs(ctx.clock.now_unix_ns()),
                     positions: Some(ctx.engine.position_audit()),
-                });
+                })
+                .map_err(|_| anyhow::anyhow!("unverified stop journal write failed"))?;
             Err(err)
         }
     }
@@ -661,3 +778,6 @@ mod dms_arm_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod stop_trace_tests;

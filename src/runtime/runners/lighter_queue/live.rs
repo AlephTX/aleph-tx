@@ -1,6 +1,9 @@
 //! Shadow observer, live guarded canary loop, clean shutdown verification, and `--flatten-once`
 //! for `lighter_queue_mm`.
 
+#[cfg(test)]
+#[path = "tests_inflight.rs"]
+mod inflight_tests;
 #[path = "live_ops.rs"]
 mod ops;
 #[path = "live_public_trades.rs"]
@@ -13,7 +16,7 @@ mod telemetry_writer;
 pub(super) use ops::flatten_once_with_api;
 pub use ops::run_flatten_once;
 use ops::{dispatch_command, perform_clean_shutdown};
-use reconcile::{apply_drained_fills, reconcile_inflight_orders};
+use reconcile::{TrackedIntent, apply_drained_fills, reconcile_inflight_orders};
 use telemetry_writer::{SessionTelemetryGuard, append_telemetry_line};
 
 use super::config::LighterQueueMmConfig;
@@ -65,8 +68,9 @@ fn journal_ns_from_ms(ms: u64) -> Result<JournalNs> {
 struct SessionJournal<'a> {
     wal: &'a mut ExecutionJournal,
     write_failed: bool,
-    // Submission time of each intent still waiting for a terminal venue receipt.
-    tracked: HashMap<i64, u64>,
+    tracked: HashMap<i64, TrackedIntent>,
+    // A throttled history endpoint is shared by all slots and shutdown checks.
+    history_limited: bool,
 }
 
 impl SessionJournal<'_> {
@@ -451,6 +455,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
         wal: journal,
         write_failed: false,
         tracked: HashMap::new(),
+        history_limited: false,
     };
     let deadline_ms = duration_secs.map(|s| startup_ms.saturating_add(s.saturating_mul(1_000)));
     let mut last_reconcile_ms = startup_ms;

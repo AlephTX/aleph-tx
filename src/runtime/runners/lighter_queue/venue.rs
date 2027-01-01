@@ -320,6 +320,8 @@ pub(super) async fn fetch_account_with_evidence(
     ))
 }
 
+#[path = "venue_limits.rs"]
+pub(super) mod limits;
 #[path = "venue_live.rs"]
 mod live_api;
 pub use live_api::LiveLighterQueueApi;

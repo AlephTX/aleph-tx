@@ -334,3 +334,459 @@ fn fill_only_stream_cannot_reverse_a_zero_fill_receipt() {
     assert!(book.conflicts.blocks(53, None, Some("c")));
     assert!(book.conflicts.blocks(53, Some("o"), None));
 }
+
+// A receipt lost after placement cannot be reconstructed from a contradictory
+// private fill. Exercise every ordering, including fills with no client ID.
+fn conflicting_ioc_fill(mutate: impl Fn(&mut ArcusWsFill)) {
+    for before_order in [true, false] {
+        for has_cid in [true, false] {
+            let t = Instant::now();
+            let mut book = primed_ledger(t);
+            let wire = sample_req("c", OrderTimeInForce::Ioc, true, "1", "100");
+            assert!(book.record_submission(53, &wire, t));
+            let mut row = order("CANCELED", "0.5");
+            row.time_in_force = Some(ArcusTimeInForce::Ioc);
+            let mut trade = fill("99");
+            if has_cid {
+                trade.client_id = Some("c".into());
+            }
+            mutate(&mut trade);
+            if before_order {
+                book.ingest_fill(trade);
+                book.ingest_order(row, 1100, t);
+            } else {
+                book.ingest_order(row, 1100, t);
+                book.ingest_fill(trade);
+            }
+            assert!(book.conflicts.blocks(53, Some("o"), Some("c")));
+            assert!(!matches!(
+                book.lookup_order(TEST_ADDR, 1, q(&wire, None, 53, t, true)),
+                PassiveTerminalOutcome::Terminal(_)
+            ));
+            assert!(
+                book.lookup_recorded_fill_vwap(TEST_ADDR, 1, 53, "o", dec("0.5"))
+                    .is_none()
+            );
+            book.break_continuity();
+            assert!(!book.confirm_result(53, &result(VenueOrderStatus::PartialFill, "0.5")));
+            assert!(book.allows_submission(54, &wire));
+        }
+    }
+}
+
+#[test]
+fn ioc_witness_refuses_maker_execution() {
+    conflicting_ioc_fill(|fill| fill.role = "MAKER".into());
+}
+
+#[test]
+fn reducing_ioc_witness_refuses_open_or_opposite_close() {
+    for effect in ["OPEN_LONG", "CLOSE_LONG"] {
+        conflicting_ioc_fill(|fill| fill.position_effect = Some(effect.into()));
+    }
+}
+
+#[test]
+fn ioc_witness_refuses_a_trade_beyond_the_limit() {
+    conflicting_ioc_fill(|fill| fill.price = dec("100.01"));
+}
+
+#[test]
+fn ioc_witness_refuses_forced_venue_execution() {
+    conflicting_ioc_fill(|fill| {
+        fill.liquidation = Some(crate::exchanges::arcus::private_ws::ArcusLiquidationInfo {
+            method: "ADL".into(),
+            liquidated_user: "unrelated".into(),
+        });
+    });
+}
+
+#[test]
+fn ioc_witness_refuses_snapshot_fill_older_than_submission_even_without_cid() {
+    let t = Instant::now();
+    let mut book = primed_ledger(t);
+    book.on_event(
+        PrivateWsEvent::FillUpdates {
+            fills: vec![fill("99")],
+            sequence_number: Some(12),
+        },
+        1010,
+        t,
+    );
+    let sent = t + std::time::Duration::from_millis(20);
+    let wire = sample_req("c", OrderTimeInForce::Ioc, true, "1", "100");
+    assert!(book.record_submission(53, &wire, sent));
+    book.ingest_order(order("CANCELED", "0.5"), 1100, sent);
+    assert!(!matches!(
+        book.lookup_order(TEST_ADDR, 1, q(&wire, None, 53, sent, true)),
+        PassiveTerminalOutcome::Terminal(_)
+    ));
+    assert!(!book.confirm_result(53, &result(VenueOrderStatus::PartialFill, "0.5")));
+}
+
+impl ArcusPassiveWsLedger {
+    pub(super) fn ingest_fill(&mut self, fill: ArcusWsFill) {
+        self.ingest_fill_at(fill, Instant::now());
+    }
+}
+
+#[test]
+fn ioc_witness_checks_each_slice_and_the_receipt_even_when_order_update_is_lost() {
+    for buy in [true, false] {
+        for violation in [false, true] {
+            let t = Instant::now();
+            let mut book = primed_ledger(t);
+            let wire = sample_req("c", OrderTimeInForce::Ioc, buy, "1", "100");
+            assert!(book.record_submission(53, &wire, t));
+            let side = if buy {
+                PrivateOrderSide::Buy
+            } else {
+                PrivateOrderSide::Sell
+            };
+            let better = if buy { "98" } else { "102" };
+            let worst = if !violation {
+                "100"
+            } else if buy {
+                "101"
+            } else {
+                "99"
+            };
+            for (tid, px) in [("t", better), ("u", worst)] {
+                let mut trade = ws_fill(tid, "o", 53, side, "0.5", px, 13);
+                trade.role = "taker".into();
+                trade.position_effect = Some(if buy { "CLOSE_SHORT" } else { "CLOSE_LONG" }.into());
+                book.ingest_fill_at(trade, t);
+            }
+            assert_eq!(book.bind_order(53, "c", "o"), !violation);
+            book.break_continuity();
+            assert_eq!(
+                book.confirm_result(53, &result(VenueOrderStatus::Filled, "1")),
+                !violation
+            );
+        }
+    }
+}
+
+#[test]
+fn native_trade_must_be_inside_the_order_lifetime_even_if_delivered_late() {
+    for ts in [1_699_999_999_999, 1_700_000_000_051] {
+        conflicting_ioc_fill(|trade| trade.created_at = ts);
+    }
+}
+
+#[test]
+fn remainder_must_fit_both_the_original_and_terminal_quantity() {
+    for left in ["-0.1", "0", "0.6"] {
+        conflicting_ioc_fill(|trade| trade.remaining_size = Some(dec(left)));
+    }
+}
+
+#[test]
+fn overlapping_or_mutating_slices_cannot_be_aggregated_across_replays() {
+    for violation in ["overlap", "time", "remaining", "valid"] {
+        let t = Instant::now();
+        let mut book = primed_ledger(t);
+        let wire = sample_req("c", OrderTimeInForce::Ioc, true, "1", "100");
+        assert!(book.record_submission(53, &wire, t));
+        let mut a = fill("99");
+        a.remaining_size = Some(Decimal::ZERO);
+        let mut b = fill("99");
+        b.trade_id = "b".into();
+        b.remaining_size = Some(dec(if violation == "overlap" {
+            "0.25"
+        } else {
+            "0.5"
+        }));
+        book.ingest_fill(fill("99")); // replay enriches missing remainder
+        book.ingest_fill(a.clone());
+        book.ingest_fill(b);
+        if violation == "time" {
+            a.created_at += 1;
+        }
+        if violation == "remaining" {
+            a.remaining_size = Some(dec("0.5"));
+        }
+        book.ingest_fill(a);
+        book.ingest_order(order("FILLED", "0"), 1100, t);
+        book.break_continuity();
+        assert_eq!(
+            book.confirm_result(53, &result(VenueOrderStatus::Filled, "1")),
+            violation == "valid"
+        );
+    }
+}
+
+#[test]
+fn anonymous_order_is_validated_on_receipt_binding_before_and_after_a_gap() {
+    for receipt_first in [false, true] {
+        for field in ["tif", "reduce", "valid"] {
+            let t = Instant::now();
+            let mut book = primed_ledger(t);
+            let wire = sample_req("c", OrderTimeInForce::Ioc, true, "1", "100");
+            assert!(book.record_submission(53, &wire, t));
+            if receipt_first {
+                assert!(book.bind_order(53, "c", "o"));
+            }
+            let mut row = order("CANCELED", "0.5");
+            row.client_id = None;
+            row.time_in_force = Some(if field == "tif" {
+                ArcusTimeInForce::Alo
+            } else {
+                ArcusTimeInForce::Ioc
+            });
+            row.reduce_only = Some(field != "reduce");
+            book.ingest_order(row, 1100, t);
+            book.break_continuity();
+            assert_eq!(
+                book.confirm_result(53, &result(VenueOrderStatus::PartialFill, "0.5")),
+                field == "valid"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejected_action_does_not_prove_the_original_ioc_filled_zero() {
+    for reason in [
+        "MODIFY_SIZE_ALREADY_FILLED",
+        "ORDER_NOT_FOUND_FOR_CANCEL",
+        "DUPLICATE_CLIENT_ID",
+        "UNKNOWN",
+        "IOC_CANCELED",
+    ] {
+        for seen_open in [false, true] {
+            let t = Instant::now();
+            let mut book = primed_ledger(t);
+            let wire = sample_req("c", OrderTimeInForce::Ioc, true, "1", "100");
+            assert!(book.record_submission(53, &wire, t));
+            if seen_open {
+                book.ingest_order(order("OPEN", "1"), 1000, t);
+            }
+            let mut row = order("REJECTED", "1");
+            row.rejection_reason = Some(reason.into());
+            book.ingest_order(row, 1100, t);
+            book.break_continuity();
+            assert_eq!(
+                book.confirm_result(53, &result(VenueOrderStatus::Rejected, "0")),
+                !seen_open && reason == "IOC_CANCELED"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejected_order_requires_a_reason_consistent_with_the_submitted_wire() {
+    use OrderTimeInForce::{Gtc, Ioc, PostOnly};
+    for (tif, reduce_only, reason, valid) in [
+        (Ioc, true, "POST_ONLY_WOULD_CROSS", false),
+        (PostOnly, true, "IOC_CANCELED", false),
+        (Gtc, true, "IOC_CANCELED", false),
+        (Gtc, true, "POST_ONLY_WOULD_CROSS", false),
+        (Ioc, false, "REDUCE_ONLY_WOULD_INCREASE", false),
+        (Ioc, true, "REDUCE_ONLY_WOULD_INCREASE", true),
+        (PostOnly, false, "POST_ONLY_WOULD_CROSS", true),
+        (Ioc, true, "IOC_CANCELED", true),
+    ] {
+        for with_cid in [true, false] {
+            let t = Instant::now();
+            let mut book = primed_ledger(t);
+            let mut wire = sample_req("c", tif, true, "1", "100");
+            wire.reduce_only = reduce_only;
+            assert!(book.record_submission(53, &wire, t));
+            let mut row = order("REJECTED", "1");
+            row.client_id = with_cid.then(|| "c".to_owned());
+            row.reduce_only = None;
+            row.rejection_reason = Some(reason.into());
+            book.ingest_order(row.clone(), 1100, t);
+            // A sparse retransmission before the REST binding cannot erase the reason.
+            row.rejection_reason = None;
+            book.ingest_order(row, 1101, t);
+            if with_cid {
+                let outcome = book.lookup_recorded_order_fast(TEST_ADDR, 1, 53, "c", None, true);
+                assert_eq!(
+                    matches!(outcome, PassiveTerminalOutcome::Terminal(_)),
+                    valid
+                );
+            }
+            book.break_continuity();
+            assert_eq!(
+                book.confirm_result(53, &result(VenueOrderStatus::Rejected, "0")),
+                valid
+            );
+            assert_eq!(book.conflicts.blocks(53, Some("o"), None), !valid);
+            assert_eq!(book.conflicts.blocks(53, None, Some("c")), !valid);
+        }
+    }
+}
+
+#[test]
+fn rejected_order_preserves_conflicts_before_a_submission_is_bound() {
+    use ArcusTimeInForce::{Alo, Ioc};
+    for (reason, tif, reduce_only) in [
+        ("POST_ONLY_WOULD_CROSS", Some(Ioc), None),
+        ("IOC_CANCELED", Some(Alo), None),
+        ("REDUCE_ONLY_WOULD_INCREASE", None, Some(false)),
+    ] {
+        for sparse in [true, false] {
+            let t = Instant::now();
+            let mut book = primed_ledger(t);
+            let mut row = order("REJECTED", "1");
+            row.reduce_only = None;
+            row.rejection_reason = Some(reason.into());
+            if sparse {
+                book.ingest_order(row.clone(), 1100, t);
+                row.rejection_reason = None;
+            }
+            row.time_in_force = tif.clone();
+            row.reduce_only = reduce_only;
+            book.ingest_order(row, 1101, t);
+            book.break_continuity();
+            assert!(!book.confirm_result(53, &result(VenueOrderStatus::Rejected, "0")));
+            assert!(book.conflicts.blocks(53, None, Some("c")));
+            assert!(!book.conflicts.blocks(53, None, Some("other")));
+        }
+    }
+}
+
+#[test]
+fn changing_a_rejection_reason_after_a_sparse_replay_blocks_fallback() {
+    let t = Instant::now();
+    let mut book = primed_ledger(t);
+    let wire = sample_req("c", OrderTimeInForce::Ioc, true, "1", "100");
+    assert!(book.record_submission(53, &wire, t));
+    for reason in [
+        Some("IOC_CANCELED"),
+        None,
+        Some("REDUCE_ONLY_WOULD_INCREASE"),
+    ] {
+        let mut row = order("REJECTED", "1");
+        row.rejection_reason = reason.map(str::to_owned);
+        book.ingest_order(row, 1100, t);
+    }
+    assert!(book.conflicts.blocks(53, None, Some("c")));
+    book.break_continuity();
+    assert!(!book.confirm_result(53, &result(VenueOrderStatus::Rejected, "0")));
+}
+
+#[test]
+fn fenced_ioc_snapshot_only_matches_the_exact_continuous_submission() {
+    use crate::runtime::venue_port::{FencedIoc, FencedObservation};
+    let t = Instant::now();
+    let later = t + std::time::Duration::from_millis(1);
+    let wire = sample_req("c", OrderTimeInForce::Ioc, true, "1", "100");
+    for (status, left, expected) in [
+        ("FILLED", "0", Some(FencedObservation::Filled)),
+        ("CANCELED", "0.5", Some(FencedObservation::Partial)),
+        ("CANCELED", "1", Some(FencedObservation::CanceledZero)),
+        ("CANCELED", "0", None),
+        ("REJECTED", "1", None),
+    ] {
+        let mut book = primed_ledger(t);
+        let mut query = FencedIoc {
+            wire: wire.clone(),
+            market: 53,
+            oid: None,
+            reported_average: None,
+            reported_fill: Decimal::ZERO,
+            submission: t..=t,
+        };
+        let read = |book: &ArcusPassiveWsLedger, q: &FencedIoc| {
+            book.fenced_snapshot(TEST_ADDR, 1, q, |_, _| true)
+        };
+        assert!(book.record_submission(53, &wire, t));
+        let mut update = order(status, left);
+        update.time_in_force = Some(ArcusTimeInForce::Ioc);
+        book.ingest_order(update, 1050, later);
+        if left != "1" {
+            assert_eq!(read(&book, &query), None);
+            let mut trade = fill("99");
+            trade.size = Decimal::ONE - dec(left);
+            book.ingest_fill_at(trade, later);
+        }
+        assert_eq!(read(&book, &query), expected);
+        query.oid = Some("o".into());
+        assert_eq!(read(&book, &query), expected);
+        assert_eq!(
+            book.fenced_snapshot(TEST_ADDR, 1, &query, |_, _| false),
+            None
+        );
+        assert_eq!(
+            book.fenced_snapshot(TEST_ADDR, 2, &query, |_, _| true),
+            None
+        );
+        query.oid = Some("bad".into());
+        assert_eq!(read(&book, &query), None);
+        query.oid = None;
+        query.submission = later..=later;
+        assert_eq!(read(&book, &query), None);
+        query.submission = t..=t;
+        query.wire.limit_price = dec("101");
+        assert_eq!(read(&book, &query), None);
+        query.wire = wire.clone();
+        query.reported_fill = Decimal::ONE;
+        if left != "0" {
+            assert_eq!(read(&book, &query), None);
+        }
+        query.reported_fill = Decimal::ZERO;
+        book.break_continuity();
+        assert_eq!(read(&book, &query), None);
+    }
+}
+
+#[test]
+fn fenced_ioc_sparse_or_changed_sequence_is_never_complete() {
+    use crate::runtime::venue_port::FencedIoc;
+    let t = Instant::now();
+    let later = t + std::time::Duration::from_millis(1);
+    let query = FencedIoc {
+        wire: sample_req("c", OrderTimeInForce::Ioc, true, "1", "100"),
+        market: 53,
+        oid: None,
+        reported_average: None,
+        reported_fill: Decimal::ZERO,
+        submission: t..=t,
+    };
+    for fault in [
+        "thin",
+        "no_reduce",
+        "no_order_seq",
+        "order_seq_change",
+        "early",
+        "no_seq",
+        "seq_changed",
+        "fill_tie",
+    ] {
+        let mut book = primed_ledger(t);
+        assert!(book.record_submission(53, &query.wire, t));
+        let mut row = order("CANCELED", "0.5");
+        if fault != "thin" {
+            row.time_in_force = Some(ArcusTimeInForce::Ioc);
+        }
+        if fault == "no_reduce" {
+            row.reduce_only = None;
+        }
+        if fault == "no_order_seq" {
+            row.sequence_number = None;
+        }
+        if matches!(fault, "no_order_seq" | "order_seq_change") {
+            book.ingest_order(row.clone(), 1049, later);
+            row.sequence_number = Some(13);
+        }
+        book.ingest_order(row, 1050, if fault == "early" { t } else { later });
+        let mut delta = fill("99");
+        if fault == "no_seq" {
+            delta.sequence_number = None;
+        }
+        book.ingest_fill_at(delta, if fault == "fill_tie" { t } else { later });
+        if fault == "seq_changed" {
+            let mut replay = fill("99");
+            replay.sequence_number = Some(19);
+            book.ingest_fill_at(replay, later);
+        }
+        assert_eq!(
+            book.fenced_snapshot(TEST_ADDR, 1, &query, |_, _| true),
+            None,
+            "{fault}"
+        );
+    }
+}

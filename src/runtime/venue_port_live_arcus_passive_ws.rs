@@ -8,7 +8,7 @@
 use super::super::classify::{classify_arcus_status, is_arcus_open_status};
 use crate::exchanges::arcus::{
     Side as ArcusSide,
-    private_ws::{ArcusWsFill, ArcusWsOrder, PrivateWsEvent},
+    private_ws::{ArcusTimeInForce, ArcusWsFill, ArcusWsOrder, PrivateWsEvent},
 };
 use crate::runtime::venue_port::{
     OrderTimeInForce, VenueOrderReq, VenueOrderResult, VenueOrderStatus,
@@ -74,6 +74,7 @@ pub enum PassiveTerminalOutcome {
 #[derive(Debug, Clone)]
 struct TrackedOrder {
     order: ArcusWsOrder,
+    sequence_ambiguous: bool,
     first_observed_instant: Instant,
     last_observed_instant: Instant,
     last_observed_ms: u64,
@@ -226,14 +227,14 @@ impl ArcusPassiveWsLedger {
             }
             PrivateWsEvent::FillsSnapshot { fills, .. } => {
                 for fill in fills {
-                    self.ingest_fill(fill);
+                    self.ingest_fill_at(fill, now_instant);
                 }
                 self.fills_snapshot_seen = true;
                 self.maybe_mark_continuous(now_ms, now_instant);
             }
             PrivateWsEvent::FillUpdates { fills, .. } => {
                 for fill in fills {
-                    self.ingest_fill(fill);
+                    self.ingest_fill_at(fill, now_instant);
                 }
             }
             PrivateWsEvent::PositionsUpdate { .. }
@@ -266,6 +267,13 @@ impl ArcusPassiveWsLedger {
             // Missing optional fields in a delta cannot erase what we already know.
             ord.client_id = ord.client_id.or_else(|| prev.order.client_id.clone());
             ord.reduce_only = ord.reduce_only.or(prev.order.reduce_only);
+            ord.rejection_reason = ord
+                .rejection_reason
+                .or_else(|| prev.order.rejection_reason.clone());
+            ord.created_at = ord.created_at.or(prev.order.created_at);
+            if prev.terminal_locked.is_some() {
+                ord.updated_at = ord.updated_at.or(prev.order.updated_at);
+            }
             ord.time_in_force = ord
                 .time_in_force
                 .or_else(|| prev.order.time_in_force.clone());
@@ -278,7 +286,12 @@ impl ArcusPassiveWsLedger {
         let invalid = !crate::exchanges::arcus::order_reason_consistent(
             &ord.status,
             ord.cancel_reason.as_deref(),
-        ) || ord.original_size <= Decimal::ZERO
+        ) || ord
+            .created_at
+            .zip(ord.updated_at)
+            .is_some_and(|(start, end)| start > end)
+            || !rejection_consistent(&ord, previous)
+            || ord.original_size <= Decimal::ZERO
             || ord.remaining_size < Decimal::ZERO
             || ord.remaining_size > ord.original_size
             || previous.is_some_and(|prev| !prev.accepts(&ord, terminal))
@@ -306,6 +319,11 @@ impl ArcusPassiveWsLedger {
             }
         }
         if let Some(existing) = self.orders.get_mut(&key) {
+            // Replaying a terminal cannot supply a missing original
+            // sequence, or change that sequence for a fenced observation.
+            existing.sequence_ambiguous |= ord.sequence_number.is_none_or(|seq| seq == 0)
+                || (existing.terminal_locked.is_some()
+                    && existing.order.sequence_number != ord.sequence_number);
             existing.order = ord;
             existing.last_observed_instant = now_instant;
             existing.last_observed_ms = now_ms;
@@ -321,6 +339,7 @@ impl ArcusPassiveWsLedger {
         self.orders.insert(
             key,
             TrackedOrder {
+                sequence_ambiguous: ord.sequence_number.is_none_or(|seq| seq == 0),
                 order: ord,
                 first_observed_instant: now_instant,
                 last_observed_instant: now_instant,
@@ -330,7 +349,7 @@ impl ArcusPassiveWsLedger {
         );
     }
 
-    fn ingest_fill(&mut self, fill: ArcusWsFill) {
+    fn ingest_fill_at(&mut self, fill: ArcusWsFill, observed_at: Instant) {
         let oid = fill.order_id.trim();
         if oid.is_empty() {
             return;
@@ -356,7 +375,7 @@ impl ArcusPassiveWsLedger {
             self.submissions
                 .get(&(fill.market_id, id.trim().to_owned()))
         });
-        if !entry.ingest(&fill)
+        if !entry.ingest(&fill, observed_at)
             || submission.is_some_and(|s| !entry.agrees_with_submission(s))
             || tracked.is_some_and(|t| !entry.agrees_with(&t.order, t.terminal_locked))
         {
@@ -466,7 +485,9 @@ impl ArcusPassiveWsLedger {
         if self
             .fills
             .get(&tracked.order.order_id)
-            .is_some_and(|fills| fills.tainted)
+            .is_some_and(|fills| {
+                !fills.fits_execution(intent.req, intent.price, intent.submitted_at)
+            })
         {
             return PassiveTerminalOutcome::Discontinuous("arcus_passive_ws_fills_tainted");
         }
@@ -634,6 +655,11 @@ impl TrackedOrder {
             && prev.side == next.side
             && prev.original_size == next.original_size
             && prev.price == next.price
+            && prev.created_at.is_none_or(|at| next.created_at == Some(at))
+            && prev
+                .updated_at
+                .zip(next.updated_at)
+                .is_none_or(|(a, b)| a <= b)
             && prev.remaining_size >= next.remaining_size
             && prev
                 .client_id
@@ -648,8 +674,44 @@ impl TrackedOrder {
     }
 }
 
+fn rejection_consistent(ord: &ArcusWsOrder, previous: Option<&TrackedOrder>) -> bool {
+    if !ord.status.eq_ignore_ascii_case("REJECTED") {
+        return ord.rejection_reason.is_none();
+    }
+    // A rejected cancel or modification says nothing about the original order.
+    // Preserve legacy snapshots without a reason, never override an open order.
+    previous.is_none_or(|prior| {
+        prior.order.status.eq_ignore_ascii_case("REJECTED")
+            && prior
+                .order
+                .rejection_reason
+                .as_ref()
+                .is_none_or(|old| ord.rejection_reason.as_ref() == Some(old))
+    }) && ord.remaining_size == ord.original_size
+        && rejection_matches_intent(
+            ord.rejection_reason.as_deref(),
+            ord.time_in_force.as_ref(),
+            ord.reduce_only,
+        )
+}
+
+// A rejection can arrive before a sparse order is bound to its submitted
+// wire. Check the stream's own fields now and the wire again at binding.
+fn rejection_matches_intent(
+    reason: Option<&str>,
+    tif: Option<&ArcusTimeInForce>,
+    reduce_only: Option<bool>,
+) -> bool {
+    match reason {
+        None => true,
+        Some("IOC_CANCELED") => tif.is_none_or(|v| *v == ArcusTimeInForce::Ioc),
+        Some("POST_ONLY_WOULD_CROSS") => tif.is_none_or(|v| *v == ArcusTimeInForce::Alo),
+        Some("REDUCE_ONLY_WOULD_INCREASE") => reduce_only != Some(false),
+        Some(_) => false,
+    }
+}
+
 fn matches_wire(ord: &ArcusWsOrder, req: &VenueOrderReq, qty: Decimal, price: Decimal) -> bool {
-    use crate::exchanges::arcus::private_ws::ArcusTimeInForce;
     let expected = match req.tif {
         OrderTimeInForce::PostOnly => ArcusTimeInForce::Alo,
         OrderTimeInForce::Ioc => ArcusTimeInForce::Ioc,
@@ -661,6 +723,11 @@ fn matches_wire(ord: &ArcusWsOrder, req: &VenueOrderReq, qty: Decimal, price: De
         ArcusSide::Sell
     };
     ArcusSide::from(ord.side) == side
+        && rejection_matches_intent(
+            ord.rejection_reason.as_deref(),
+            Some(&expected),
+            Some(req.reduce_only),
+        )
         && ord.original_size == qty
         && ord.price == price
         && ord

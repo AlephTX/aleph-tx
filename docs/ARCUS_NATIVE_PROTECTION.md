@@ -3,25 +3,27 @@
 An Arcus 429 on the first primary leaves 22 other Arcus primaries
 undispatched under the [existing fence](PAIR_BASIS_E4_FENCE.md). No
 reviewed Arcus primitive guarantees a reduction of these 22 positions
-on receipt of a local stop signal within the 30-second write window.
+on receipt of a local stop signal within the 30-second E4 write window.
 All 22 opposing hedges are on a different venue family. A primary fill
-alone can leave a new imbalance. Verification still ends at 40 seconds.
+alone can leave a new imbalance. E4 verification ends at 40 seconds.
+The 38-slot [runner budget](../src/strategy/pair_basis_shutdown_budget.rs)
+of 65 seconds for writes and 80 for verification does not lift the fence.
 
-This review used public static documentation on 2026-12-29 UTC. No
-exchange or account endpoint was queried. The REST schemas below
-identified themselves as `openapi-2026.12.28`.
+The January 1, 2027 UTC refresh checked the public release notes,
+the [public version](https://api.arcus.xyz/) and the
+[cancel and usage specifications](PAIR_BASIS_E4_FENCE.md#observed-cancellation-charges).
+It did not exercise any order or cancel endpoint.
 
 ## Cancellation can race with the fill
 
-The [mainnet changelog](https://docs.arcus.xyz/changelog.md) still
-listed `production-v1.22.2` at review time. The
-[release preview](https://docs.arcus.xyz/changelog/upcoming.md) listed
-`production-v1.23.0` as pending with a forecast of December 28 at 22:00
-UTC. The [testnet changelog](https://docs.arcus.xyz/changelog/testnet.md)
-records the new behavior in `testnet-v1.23.7`. The forecast had elapsed.
-Neither page establishes the version actually serving a particular stop.
+The [mainnet changelog](https://docs.arcus.xyz/changelog.md) describes
+the matching change under `production-v1.23.0`. The two version probes
+around that documentation read both returned `b23fe70`. The
+[release check](../scripts/pair_basis_arcus_release.py) retains
+`UNRESOLVED` until a release can be verified. Matching build identifiers
+cannot date a rollout or establish which engine handled an earlier order.
 
-* Under the preview, a non-ALO order may execute before an in-flight
+* Under the published rules, a non-ALO order may execute before an in-flight
   cancellation applies. A GTT remainder can then be canceled. The engine
   can acknowledge a cancel for an IOC or FOK without interrupting it.
 * The [latency guide](https://docs.arcus.xyz/guides/latency.md) describes
@@ -175,7 +177,9 @@ An active registration cannot be reused to retry a send.
 | Gap or missing trade details, no contradictory evidence | Keep the existing REST verification policy and request budget. Strict passive VWAP needs complete trades. |
 | A known order or fill for the client ID and empty history | Keep recovery inconclusive. Empty history cannot establish absence. |
 | New venue order ID for the same registered market and client ID | Block both IDs and the client ID. |
-| Same trade ID and identical price and size | Count once. Additional identity fields must agree. |
+| Same trade ID, price, size and venue execution time | Count once. A newly supplied remainder must agree with any prior observation. |
+| An anonymous order later bound by the receipt | Recheck the first observation against submission, the market, the wire and any known client ID. |
+| A rejected amendment, cancel, or rejection after an open order | Keep unresolved. Such a rejection cannot establish zero execution of the original IOC. |
 | Conflicting trade, terminal quantity below known fills, or different locked terminal | Keep unresolved across a gap. A subsequent clean-looking response cannot clear the conflict. |
 | HTTP 429 | Preserve the rate-limit reason and the existing shared order-pool fence. |
 
@@ -184,6 +188,31 @@ checks quantities and notionals before applying each new trade. Order
 updates may omit a previously known client ID, time-in-force or reduce-only
 flag. Omission preserves the last known constraint. A resting acknowledgement
 has no final fill quantity.
+
+For a registered IOC, every execution must be a taker fill inside the
+quantized limit. A liquidation marker or an explicit position effect
+inconsistent with a reduction blocks the claim. The ledger tracks the
+least favorable price so a better fill cannot hide a worse one in VWAP.
+Venue execution times must fit known native order timestamps. The local
+first observation is compared separately against monotonic submission.
+These are consistency checks. A delayed snapshot alone cannot date a send.
+
+The [REST VWAP lookup](../src/runtime/venue_port_live_arcus_vwap.rs)
+checks each fill against the available client ID, side and limit. A bound
+submitted wire also constrains role to taker for IOC and maker for ALO.
+GTT can execute either way. Repeated trade IDs must retain quantity, price,
+side, role and creation time throughout polling. A contradiction against a
+bound terminal blocks later recovery for that order on this port. A stale
+quantity in an unbound pricing query, arithmetic overflow or incomplete
+history cannot establish such a conflict. The price stays unavailable.
+The lookup adds no HTTP request or independent source of evidence.
+
+Each supplied remainder identifies the interval from that balance up to
+the balance immediately before its trade. The ledger rejects overlapping
+intervals, negative balances, overflow and observations outside the
+original and final quantities. Missing details remain subject to the
+existing completeness checks. The in-process witness does not satisfy
+the [independent stop review](PAIR_BASIS_E4_FENCE.md#cross-check-one-disputed-ioc-against-independent-private-records).
 
 The passive conflict ledger retains up to 512 distinct venue IDs and 512
 client IDs per market. A duplicate at capacity consumes no space. A new

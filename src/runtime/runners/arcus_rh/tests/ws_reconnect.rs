@@ -5,19 +5,68 @@ use super::fake_server::{FakeVenueState, spawn_fake_venue};
 use super::{base_live_test_cfg, test_dir, write_test_shm_file};
 use crate::execution::ExecutionJournal;
 use crate::strategy::arcus_rh_turnover::MAX_UNRESOLVED_EVIDENCE_ROUNDS;
-use aleph_domain::{Clock, SystemClock};
+use aleph_domain::{Clock, MonotonicNs, SystemClock, VirtualClock};
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
+// Exercise real loopback delays and reconnects against a single synthetic
+// venue timeline. A wall-clock correction on the test host is a separate
+// failure mode, covered by the explicit regression test below.
+#[derive(Clone, Copy)]
+struct ReconnectClock {
+    origin: Instant,
+    unix_ns: u64,
+}
+
+impl Clock for ReconnectClock {
+    fn now_monotonic_ns(&self) -> MonotonicNs {
+        SystemClock.now_monotonic_ns()
+    }
+
+    fn monotonic_at(&self, instant: Instant) -> Option<MonotonicNs> {
+        SystemClock.monotonic_at(instant)
+    }
+
+    fn now_unix_ns(&self) -> u64 {
+        self.unix_ns + u64::try_from(self.origin.elapsed().as_nanos()).unwrap()
+    }
+}
+
+#[test]
+fn backward_wall_clock_still_halts_before_maker_release() {
+    use crate::strategy::arcus_rh_turnover::{
+        ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, HaltReason, OrderSide,
+    };
+
+    let clock = VirtualClock::new(5_000);
+    let mut engine = ArcusRhTurnoverEngine::new(ArcusRhTurnoverConfig::default()).unwrap();
+    engine
+        .reconcile_positions(clock.now_unix_ms(), 0.0, 0.0)
+        .unwrap();
+    clock.set_ms(4_560);
+    let error = engine
+        .on_cancel_ack(clock.now_unix_ms(), OrderSide::Buy, None)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "monotonic clock regression: now_ms=4560 < last_callback_ms=5000"
+    );
+    assert_eq!(engine.halt_reason(), Some(HaltReason::ClockRegression));
+    assert_eq!(engine.metrics().last_callback_ms, 5_000);
+}
+
 #[tokio::test]
 async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_blocks_quotes() {
-    let clock = SystemClock;
+    let clock = ReconnectClock {
+        origin: Instant::now(),
+        unix_ns: SystemClock.now_unix_ns(),
+    };
     let dir = test_dir("ws_reconnect_outage");
     let shm_path = dir.join("bbo.shm");
     let now_ns = clock.now_unix_ns();
@@ -319,7 +368,7 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
         tokio::time::sleep(Duration::from_millis(500)).await;
     });
 
-    let api = HttpFakeVenueApi::new(server.base_url.clone());
+    let api = HttpFakeVenueApi::with_clock(server.base_url.clone(), clock);
     let missing_terminal = run_canary_live_with_api(
         &cfg,
         true,
@@ -484,7 +533,7 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
         tokio::time::sleep(Duration::from_millis(400)).await;
     });
 
-    let api2 = HttpFakeVenueApi::new(srv2.base_url.clone());
+    let api2 = HttpFakeVenueApi::with_clock(srv2.base_url.clone(), clock);
     let err = run_canary_live_with_api(
         &cfg2,
         true,

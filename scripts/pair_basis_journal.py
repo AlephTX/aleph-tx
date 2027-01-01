@@ -19,6 +19,14 @@ ORDER = re.compile(r"(pb|pf)-([a-f0-9]{16})([a-f0-9]{4})([ph])([ehxpusf])([0-9a-
 ZERO = Decimal(0)
 
 
+def journal_event(row: dict) -> str:
+    """Reject the Rust PAIR_BASIS_RECEIPT_CONFLICT marker before discarding any epoch."""
+    event = row["event"]
+    if event == "intent_accepted202":
+        require(row.get("status") != "pair_basis_receipt_conflict_v1", "receipt_conflict")
+    return event
+
+
 def _fields(*values: str) -> bytes:
     encoded = [label(v).encode("utf-8") for v in values]
     return b"".join(len(b).to_bytes(8, "big") + b for b in encoded)
@@ -161,7 +169,7 @@ def read_journal(
         require(not closed, "record_after_shutdown")
         if row is start:
             continue
-        event = row["event"]
+        event = journal_event(row)
         if event in ("clean_shutdown", "shutdown_unverified"):
             require(natural(row["session_epoch"]) == epoch)
             closed = event == "clean_shutdown"

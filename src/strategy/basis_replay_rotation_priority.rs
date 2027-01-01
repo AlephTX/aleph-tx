@@ -676,6 +676,21 @@ impl<'a> portfolio::PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
     fn has_in_flight_exit(&self) -> bool {
         self.has_in_flight_exit_impl()
     }
+    fn balanced_primary(&self) -> Option<Decimal> {
+        (self.inv_primary == -self.inv_hedge).then_some(self.inv_primary)
+    }
+    fn pending_rotation_qty(&self) -> Option<Decimal> {
+        let o = match (
+            self.pending_orders.as_slice(),
+            self.st.resting_leg1.as_slice(),
+        ) {
+            ([order], []) => order,
+            ([], [r]) if r.admitted && r.filled.is_zero() && r.cancel.is_none() => &r.order,
+            _ => return None,
+        };
+        (o.reduce_only && matches!(o.kind, SameKernelOrderKind::Leg1 { is_entry: false }))
+            .then_some(o.qty)
+    }
     fn settled_exit_abs_inv(&self) -> Option<Decimal> {
         self.st.settled_exit_abs_inv
     }

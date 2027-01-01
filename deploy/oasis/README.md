@@ -14,6 +14,13 @@ With `ALEPH_PUBLIC_BRONZE_REMOTE` in `/etc/aleph-tx/flywheel.env`, the
 [archive service](aleph-tx-flywheel.service) uploads at idle priority
 (`--bwlimit 3M`) and can evict older SHA-256-verified windows below 16 GiB free.
 
+Each remote metadata lookup has a 600-second limit. Each upload and hash
+check gets the larger of 600 seconds and the object size divided by 100,000
+bytes per second. The direct Drive handoff also stops after 600 seconds
+without an increasing byte count. Repeated stats do not extend that limit.
+Timeouts leave the local archive pending for a later attempt. A reported
+rate limit still triggers the existing Drive backoff.
+
 ## Trading console
 
 Run [`bash deploy/oasis/dashboard.sh`](dashboard.sh) and open
@@ -321,7 +328,11 @@ does not coordinate different hosts.
 - For console development, use `make dashboard-install` once, keep the tunnel open and run `make dashboard-dev`. Vite proxies `/api` to `127.0.0.1:8765` (override with `ALEPH_API`).
 - `sudo journalctl -u aleph-tx-feeder -u aleph-tx-monitor -n 80 --no-pager`
 - `/opt/aleph-tx/current/release.json` records the source bundle hash and base commit; the bundle can include uncommitted workspace changes.
-- For deployment, run `deploy/oasis/bootstrap.sh` as the SSH user if the host needs tools. Run `make dashboard-build` locally (Node 22.12+ on the 22.x line used by CI) so the snapshot contains `dashboard/dist`. Build the credential-free source snapshot on Linux x86-64 with `RUSTUP_TOOLCHAIN=1.100.0 make build-release-portable` (which sets `ALEPH_PORTABLE_RELEASE=1` and checks Linux `DT_RPATH`/`DT_RUNPATH` with `readelf` when available), then run `deploy/oasis/install.sh RELEASE SHA256 COMMIT` from the snapshot (`ALEPH_VERIFY_PORTABLE_RPATH` defaults to `1` and `/etc/aleph-tx/prereg` is provisioned with mode `0755`). Use a release ID of the form `YYYYMMDD-<12 lowercase hexadecimal characters>`.
+- If the host needs tools, run [bootstrap.sh](bootstrap.sh) as the SSH user.
+  It refreshes the apt index and installs missing packages with
+  `--no-remove --no-upgrade`. Schedule OS upgrades separately because they
+  can restart services. Check dependency changes before using it on a live host.
+- For deployment, run `make dashboard-build` locally (Node 22.12+ on the 22.x line used by CI) so the snapshot contains `dashboard/dist`. Build the credential-free source snapshot on Linux x86-64 with `RUSTUP_TOOLCHAIN=1.100.0 make build-release-portable` (which sets `ALEPH_PORTABLE_RELEASE=1` and checks Linux `DT_RPATH`/`DT_RUNPATH` with `readelf` when available), then run `deploy/oasis/install.sh RELEASE SHA256 COMMIT` from the snapshot (`ALEPH_VERIFY_PORTABLE_RPATH` defaults to `1` and `/etc/aleph-tx/prereg` is provisioned with mode `0755`). Use a release ID of the form `YYYYMMDD-<12 lowercase hexadecimal characters>`.
 - Before adopting a previous release without a health marker, the installer checks the running feeder and monitor, the status response’s release ID, the manifest, and the installed managed unit files. It publishes the legacy unit archive before marking that release verified.
 - Repeating an install with the same release ID, source hash, and commit verifies the active release or resumes its prepared activation. Inactive failed attempts stay under `failed-releases/`. Run `deploy/oasis/rollback.sh --dry-run` to inspect the verified target. After an interrupted rollback, `deploy/oasis/rollback.sh` retries the recorded target. An explicit verified release ID selects a different recovery target.
 - Under the release lock, the installer checks the fallback against the units that would survive a rollback. Standalone rollback, including `--dry-run`, repeats this check before writing recovery markers, changing units or switching `current`. Keep `preflight_node.py` beside `rollback.sh` and `release-state.sh`. Required binaries must be executable. Archived templates use host drop-ins. Retained host services and capture scripts must resolve in the target, including templates retained by a legacy release without a verified unit manifest. Masked and dormant units keep their existing treatment. Same-version checks cover installed consumers. On failure, preserve the pointer and any pending marker and resolve the missing dependency before retrying.

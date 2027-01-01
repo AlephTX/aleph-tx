@@ -56,6 +56,20 @@ pub struct TurnoverPositionAudit {
     pub open_orders_rh: Option<usize>,
 }
 
+/// A nonterminal local classification, never an exchange-reported status.
+/// Both the live writer and recovery scan must retain this conflict.
+pub const PAIR_BASIS_RECEIPT_CONFLICT: &str = "pair_basis_receipt_conflict_v1";
+
+/// Fixed local diagnostics. No error text, identifiers or venue outcome.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LighterPreSubmitStage {
+    PositionRead,
+    TrackerReconciliation,
+    SignedJournal,
+    OrderPreSubmit,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ExecutionJournalRecord {
@@ -122,6 +136,18 @@ pub enum ExecutionJournalRecord {
         evidence: String,
         journal_ns: JournalNs,
     },
+}
+
+impl ExecutionJournalRecord {
+    pub fn pair_basis_conflict(cid: &str, oid: Option<&str>, journal_ns: JournalNs) -> Self {
+        Self::IntentAccepted202 {
+            client_id: cid.to_owned(),
+            order_id: oid.filter(|id| !id.trim().is_empty()).map(str::to_owned),
+            journal_ns,
+            http_status: None,
+            status: Some(PAIR_BASIS_RECEIPT_CONFLICT.to_owned()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,14 +248,10 @@ impl<D: JournalDigest + Default> JournalRecovery<D> {
         Ok(scan.recovery)
     }
 
-    /// Reject stale evidence under the same exclusive lock used for the append.
-    /// Only the caller can establish a venue terminal for each covered intent.
-    pub fn record_reconciled_recovery_checked(
+    fn lock_snapshot(
         path: &Path,
         expected: &JournalRecoverySnapshot,
-        proof: &ReconciledRecovery,
-        journal_ns: JournalNs,
-    ) -> Result<JournalRestartSummary> {
+    ) -> Result<(File, scan::JournalScan)> {
         let file = File::options().append(true).open(path)?;
         file.try_lock()
             .context("execution journal is already locked by another session")?;
@@ -238,6 +260,41 @@ impl<D: JournalDigest + Default> JournalRecovery<D> {
             scan.recovery == *expected,
             "journal changed since evidence collection; reconcile again"
         );
+        Ok((file, scan))
+    }
+
+    /// Retain an explicit conflict found during authorized reconciliation.
+    /// This cannot create a new intent, allocate an epoch or clear any state.
+    pub fn record_pair_basis_conflict_checked(
+        path: &Path,
+        expected: &JournalRecoverySnapshot,
+        cid: &str,
+        journal_ns: JournalNs,
+    ) -> Result<()> {
+        let (mut file, scan) = Self::lock_snapshot(path, expected)?;
+        ensure!(
+            scan.recovery.dirty_epoch.is_some()
+                && scan.recovery.unresolved.get(cid).is_some_and(|item| {
+                    !item.conflicting
+                        && matches!(&item.pending, Some(ExecutionJournalRecord::IntentPendingCreate {
+                            client_id, venue, ..
+                        }) if client_id == cid && venue == "arcus")
+                }),
+            "conflict requires an existing unresolved Arcus intent"
+        );
+        let record = ExecutionJournalRecord::pair_basis_conflict(cid, None, journal_ns);
+        ExecutionJournal::append_checked_record(&mut file, &scan, &record)
+    }
+
+    /// Reject stale evidence under the same exclusive lock used for the append.
+    /// Only the caller can establish a venue terminal for each covered intent.
+    pub fn record_reconciled_recovery_checked(
+        path: &Path,
+        expected: &JournalRecoverySnapshot,
+        proof: &ReconciledRecovery,
+        journal_ns: JournalNs,
+    ) -> Result<JournalRestartSummary> {
+        let (file, scan) = Self::lock_snapshot(path, expected)?;
         ensure!(
             !proof.evidence.trim().is_empty()
                 && !proof.venues.iter().any(|venue| venue.trim().is_empty())
@@ -313,15 +370,24 @@ impl ExecutionJournal {
             evidence: proof.evidence.clone(),
             journal_ns,
         };
+        Self::append_checked_record(&mut file, scan, &record)?;
+        Self::check_clean_restart(path)
+    }
+
+    fn append_checked_record(
+        file: &mut File,
+        scan: &scan::JournalScan,
+        record: &ExecutionJournalRecord,
+    ) -> Result<()> {
         let mut encoded = Vec::new();
         if scan.recovery.missing_final_newline {
             encoded.push(b'\n');
         }
-        serde_json::to_writer(&mut encoded, &record)?;
+        serde_json::to_writer(&mut encoded, record)?;
         encoded.push(b'\n');
         file.write_all(&encoded)?;
         file.sync_all()?;
-        Self::check_clean_restart(path)
+        Ok(())
     }
 
     pub fn truncate_torn_tail(path: &Path, torn: &TornJournalTail) -> Result<()> {
@@ -387,6 +453,51 @@ impl ExecutionJournal {
     }
 
     pub fn append(&mut self, record: &ExecutionJournalRecord) -> Result<()> {
+        self.append_inner(record, None)
+    }
+
+    /// Persist the local stage in the same synced line as an unsent stop
+    /// reduction. Older scanners ignore this extra field. The terminal and
+    /// the pending-intent state machine keep their original meaning.
+    pub fn append_lighter_stop_failure(
+        &mut self,
+        record: &ExecutionJournalRecord,
+        stage: LighterPreSubmitStage,
+    ) -> Result<()> {
+        let ExecutionJournalRecord::IntentTerminal {
+            client_id,
+            status,
+            filled_qty,
+            order_id: None,
+            avg_price: None,
+            ..
+        } = record
+        else {
+            bail!("expected an unsent Lighter stop terminal")
+        };
+        ensure!(status == "pre_submit_failed" && filled_qty == "0");
+        ensure!(
+            matches!(
+                self.unresolved.get(client_id),
+                Some(JournalPendingIntent {
+                    pending: Some(ExecutionJournalRecord::IntentPendingCreate {
+                        venue, kind: Some(kind), ..
+                    }),
+                    order_id,
+                    conflicting: false,
+                }) if venue == "lighter" && kind == "reduce_only_ioc"
+                    && order_id.is_none()
+            ),
+            "missing unambiguous Lighter stop intent"
+        );
+        self.append_inner(record, Some(stage))
+    }
+
+    fn append_inner(
+        &mut self,
+        record: &ExecutionJournalRecord,
+        stage: Option<LighterPreSubmitStage>,
+    ) -> Result<()> {
         // Only the recovery APIs verify the blocked epoch and proof coverage
         // against the durable journal under its exclusive lock.
         ensure!(
@@ -419,7 +530,19 @@ impl ExecutionJournal {
             !self.io_failed,
             "execution journal poisoned after prior I/O failure"
         );
-        let mut encoded = serde_json::to_vec(record)?;
+        #[derive(Serialize)]
+        struct StopFailure<'a> {
+            #[serde(flatten)]
+            record: &'a ExecutionJournalRecord,
+            lighter_pre_submit_stage: LighterPreSubmitStage,
+        }
+        let mut encoded = match stage {
+            Some(lighter_pre_submit_stage) => serde_json::to_vec(&StopFailure {
+                record,
+                lighter_pre_submit_stage,
+            })?,
+            None => serde_json::to_vec(record)?,
+        };
         encoded.push(b'\n');
         self.io_failed = true;
         self.file.write_all(&encoded)?;
@@ -436,12 +559,13 @@ impl ExecutionJournal {
             ExecutionJournalRecord::IntentAccepted202 {
                 client_id,
                 order_id,
+                status,
                 ..
             } => {
                 self.unresolved
                     .entry(client_id.clone())
                     .or_default()
-                    .observe_oid(order_id.as_deref());
+                    .observe_ack(order_id.as_deref(), status.as_deref());
             }
             ExecutionJournalRecord::IntentCancelledLocally { client_id, .. }
             | ExecutionJournalRecord::IntentTerminal { client_id, .. } => {

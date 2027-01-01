@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import Counter, deque
+import re
+from collections import Counter
 from heapq import heappop, heappush
 
 if __package__:
@@ -21,6 +22,13 @@ SLOTS = set(range(38))
 PRIMARY_BUCKETS = {"hl": 15, "arcus": 23}
 # AE41 maps each action to its own subaccount pool, even when IP weight is zero.
 ARCUS_POOLS = {12: ("order", 1), 13: ("cancel", 1), 14: ("cancel", 1000), 15: ("schedule_calls", 1)}
+
+# An attempt proves the operation class, not the effective cancel-all
+# charge or the combined cancel-pool and scheduled-action quotas.
+UNVERIFIED_ARCUS_CHARGES = {
+    14: "unverified_arcus_cancel_all_charge",
+    15: "unverified_arcus_schedule_cancel_charge",
+}
 
 
 def arcus_pool_action(row: dict) -> tuple[str, int]:
@@ -68,11 +76,48 @@ class RollingCharges:
         return self._used[venue]
 
 
-def validate_arcus_pool_proof(pools_raw: object, pool_events: dict[str, list[tuple[int, int]]]) -> set[str]:
-    """Validate per-pool Arcus subaccount headroom over each pool's rolling window.
+def order_pool_snapshot(snapshot, *, address, account_index, elapsed_ns, other_debits):
+    """Compare a scoped /v1/rateLimit observation with the 38-slot stress workload.
 
-    When pool evidence is absent or unverified, any zero-IP-weight Arcus subaccount
-    action fails closed with `unverified_subaccount_pool`.
+    The caller binds the current request and clocks. Other debits include
+    both intervening action charges and competing activity in the scenario.
+    This projection never clears a prior 429 or claims future availability.
+    """
+    require(type(snapshot) is dict and type(address) is str and re.fullmatch(r"0x[0-9a-fA-F]{40}", address))
+    require(type(snapshot["address"]) is str and snapshot["address"].lower() == address.lower())
+    require(natural(snapshot["accountIndex"], zero=True) == natural(account_index, zero=True) < 256)
+    require(0 < natural(elapsed_ns) < 750_000_000)
+    for key in ("order", "cancel"):
+        pool = snapshot[key]
+        require(type(pool) is dict)
+        used = pool["used"]
+        require(type(used) is int and -(2**63) <= used < 2**63)
+        cap = natural(pool["cap"])
+        delay = natural(pool["nextAvailableMs"], zero=True)
+        require(max(cap, delay) < 2**63 and (used >= cap or delay == 0))
+    pool = snapshot["order"]
+    # Like the adapter, ignore bonus credit and never spend beyond the cap.
+    available = max(0, pool["cap"] - max(0, pool["used"]) - natural(other_debits, zero=True))
+    slots = PRIMARY_BUCKETS["arcus"]
+    return dict(
+        status="SNAPSHOT_ONLY",
+        zero_delay=pool["nextAvailableMs"] == 0,
+        covers_primaries=available >= slots,
+        covers_one_residual=available >= slots + 1,
+        covers_one_residual_per_slot=available >= 2 * slots,
+        fence_released=False,
+        e4_credit=False,
+        live_authorized=False,
+    )
+
+
+def validate_arcus_pool_proof(pools_raw: object, pool_events: dict[str, list[tuple[int, int]]]) -> set[str]:
+    """One cumulative, no-refill budget per pool for the entire retained trace.
+
+    Initial availability must predate the first covered action. External usage
+    bounds additional debits across the trace. A v1 proof has no independently
+    timed credit ledger, so elapsed time cannot restore capacity. Only the IP
+    charges in RollingCharges use the rolling minute.
     """
     gaps: set[str] = set()
     used_pools = {name: evs for name, evs in pool_events.items() if evs}
@@ -88,7 +133,7 @@ def validate_arcus_pool_proof(pools_raw: object, pool_events: dict[str, list[tup
             continue
         assert isinstance(entry, dict)
         try:
-            window_ms = natural(entry.get("window_ms"))
+            natural(entry.get("window_ms"))  # Required legacy metadata only.
             limit = natural(entry.get("limit"))
             initial_available = natural(entry.get("initial_available"), zero=True)
             external_used = natural(entry.get("external_used"), zero=True)
@@ -98,17 +143,10 @@ def validate_arcus_pool_proof(pools_raw: object, pool_events: dict[str, list[tup
         if initial_available > limit:
             gaps.add("unverified_subaccount_pool")
             continue
-        headroom = min(initial_available, limit)
-        active: deque[tuple[int, int]] = deque()
-        rolling = 0
-        for ms, units in sorted(events):
-            while active and active[0][0] < ms - window_ms:
-                _, old_units = active.popleft()
-                rolling -= old_units
-            active.append((ms, units))
-            rolling += units
-            if external_used + rolling > headroom:
-                gaps.add("subaccount_pool_limit")
+        # Positive debits make the final sum the largest prefix. Include
+        # pre-stop activity and every retry, even across producers/markets.
+        if external_used + sum(units for _, units in events) > initial_available:
+            gaps.add("subaccount_pool_limit")
     return gaps
 
 

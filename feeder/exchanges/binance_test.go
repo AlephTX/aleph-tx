@@ -599,3 +599,99 @@ func TestBinanceStampsSocketReceiptNsBeforeDispatch(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestBinanceRunWithdrawsPreviousBBOBeforeFirstDial(t *testing.T) {
+	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
+	matrix, err := shm.NewMatrix("binance-start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+	withTestSymbolRegistry(t, config.DefaultSymbols())
+	bn := NewBinance(config.ExchangeConfig{Symbols: map[string]string{"ETH": "ETHUSDT"}}, matrix)
+	matrix.WriteBBOWithReceipt(ExchangeBinance, SymbolETHPERP, 100, 200, 10, 1, 11, 1)
+	if _, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP); !ok {
+		t.Fatal("missing synthetic previous quote")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the connection loop exits without a successful dial
+	if err := bn.Run(ctx); err != context.Canceled {
+		t.Fatal(err)
+	}
+	if _, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP); ok {
+		t.Error("previous quote still visible before first connection")
+	}
+}
+
+func TestBinanceReconnectPreservesTimedHaltAndSourceClocks(t *testing.T) {
+	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
+	matrix, err := shm.NewMatrix("binance-clock-reconnect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+	withTestSymbolRegistry(t, config.DefaultSymbols())
+	type step struct {
+		symbol           string
+		id, trade, event int
+		status           string
+		wantTime         uint64
+	}
+	const trading = `,"st":1`
+	sessions := [][]step{{
+		{"ETHUSDT", 90, 100, 101, trading, 100},
+		{"ETHUSDT", 91, 101, 102, `,"st":0`, 0},
+		{"BTCUSDT", 50, 100, 102, "", 100},
+	}, {
+		{"ETHUSDT", 1, 100, 101, trading, 0}, // delayed before halt
+		{"ETHUSDT", 2, 101, 103, trading, 0}, // trade time tied
+		{"ETHUSDT", 3, 102, 102, trading, 0}, // event time tied
+		{"ETHUSDT", 4, 103, 104, "", 0},      // no explicit resume
+		{"BTCUSDT", 1, 99, 103, "", 0},       // trade time regressed
+		{"BTCUSDT", 2, 101, 101, "", 0},      // event time regressed
+		{"BTCUSDT", 3, 101, 104, "", 101},    // independent fresh sequence
+		{"ETHUSDT", 5, 103, 104, trading, 103},
+	}}
+	next := make(chan []step, len(sessions))
+	for _, session := range sessions {
+		next <- session
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for _, s := range <-next {
+			msg := fmt.Sprintf(`{"e":"bookTicker","u":%d,"s":"%s","b":"10","B":"1","a":"11","A":"1","T":%d,"E":%d%s}`, s.id, s.symbol, s.trade, s.event, s.status)
+			if err := c.Write(r.Context(), websocket.MessageText, []byte(msg)); err != nil {
+				return
+			}
+		}
+		_ = c.Write(r.Context(), websocket.MessageText, []byte("{}")) // observe the final publication
+		_ = c.Close(websocket.StatusNormalClosure, "end of session")
+	}))
+	defer srv.Close()
+	bn := NewBinance(config.ExchangeConfig{
+		WSURL: "ws" + strings.TrimPrefix(srv.URL, "http"), Symbols: map[string]string{"ETH": "ETHUSDT", "BTC": "BTCUSDT"},
+	}, matrix)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for i, session := range sessions {
+		reads := 0
+		bn.onFrameRead = func(context.Context) {
+			if reads > 0 {
+				s := session[reads-1]
+				quote, ok := matrix.ReadBBO(ExchangeBinance, bn.symMap[s.symbol])
+				if ok != (s.wantTime != 0) || quote.TimestampNs != s.wantTime*1_000_000 {
+					t.Errorf("session %d frame %d: valid=%v timestamp=%d want ms=%d", i, reads, ok, quote.TimestampNs, s.wantTime)
+				}
+			}
+			reads++
+		}
+		err := bn.connect(ctx)
+		if reads != len(session)+1 || websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+			t.Fatalf("session %d: read %d frames and returned %v", i, reads, err)
+		}
+	}
+}

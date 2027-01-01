@@ -46,6 +46,14 @@ def _fields(row, fields):
     require(isinstance(row, dict) and row.keys() == set(fields.split()))
 
 
+def _depth_shape(book):
+    """Only explicit JSON pairs can establish depth. Never unpack keys or text."""
+    for name in ("bids", "asks"):
+        levels = book[name]
+        require(isinstance(levels, list) and 0 < len(levels) <= 128)
+        require(all(isinstance(level, list) and len(level) == 2 for level in levels))
+
+
 def _index(rows):
     require(isinstance(rows, list))
     result = {label(row["client_id"]): row for row in rows}
@@ -53,12 +61,38 @@ def _index(rows):
     return result
 
 
-def _streams(journals, start, end, makers, slots):
+def _prior_event(prior, row, cid, epoch, stamp, leg):
+    """Only a coherent pre-window lifecycle can remove a potential self-order."""
+    event = row["event"]
+    if event == "intent_pending_create":
+        require(cid not in prior and qc._route(row, epoch) == "post_only_exit" and qc._decimal(row["qty"]) > 0)
+        prior[cid] = row, stamp, None, leg
+        return
+    pending, previous, ack, _ = prior[cid]
+    require(previous <= stamp)
+    oid = row.get("order_id")
+    if ack is not None:
+        require(oid == ack)
+    if event == "intent_accepted202":
+        require(row["status"] in ("resting", "uncertain"))
+        prior[cid] = pending, stamp, label(oid), leg
+        return
+    if event == "intent_cancelled_locally":
+        require(ack is None and oid is None)
+    else:
+        require(event == "intent_terminal")
+        qc._outcome(row, qc._decimal(pending["qty"]))
+    del prior[cid]
+
+
+def _streams(journals, start, end, makers, slots, base, carried):
     """Tee the *same* records to the existing all-route audit and the maker join."""
 
     def capture(lines):
         header = None
         epoch = 0
+        prior = {}
+        owners = {}
         for raw in lines:
             r = raw if isinstance(raw, dict) else json.loads(raw, object_pairs_hook=_unique)
             event = r["event"]
@@ -66,19 +100,36 @@ def _streams(journals, start, end, makers, slots):
             if event == "session_start":
                 require(epoch < natural(r["session_epoch"]) <= 65535 and r["symbol"] in slots)
                 header, epoch = r, r["session_epoch"]
-            elif start * MS <= stamp < end * MS and event.startswith("intent_"):
+                owners.clear()
+            elif stamp < end * MS and event.startswith("intent_"):
                 cid = label(r["client_id"])
                 match = ORDER.fullmatch(cid)
+                if event == "intent_pending_create" and ":post_only:" in r["kind"]:
+                    require(match is not None and match[5] == "p")
                 if match and match[5] == "p":
                     require(header and natural(header["journal_ns"]) <= stamp and int(match[3], 16) == epoch)
-                    if event == "intent_pending_create":
-                        require(cid not in makers)
-                        makers[cid] = {"header": header}
-                    if cid in makers:
+                    leg = "primary" if match[4] == "p" else "hedge"
+                    if r.get("order_id") is not None:
+                        # Venue identity is leg- and session-scoped, even across the window boundary.
+                        require(owners.setdefault((leg, label(r["order_id"])), cid) == cid)
+                    if stamp < start * MS:
+                        _prior_event(prior, r, cid, epoch, stamp, leg)
+                    elif cid not in prior:
+                        if event == "intent_pending_create":
+                            require(cid not in makers)
+                            makers[cid] = {"header": header}
                         records = makers[cid]
                         require(event not in records and records["header"] is header)
                         records[event] = r
             yield r
+        if header is None:
+            raise ValueError("missing_session")
+        cfg = slots[header["symbol"]]
+        for pending, _, _, leg in prior.values():
+            _, tif, _, market = pending["kind"].split(":", 3)
+            require(tif == "post_only" and market == cfg[leg + "_market"].strip())
+            require(pending["venue"] == cfg.get(leg + "_venue", base[leg]["venue"]))
+            carried.add((label(pending["venue"]), label(market)))
 
     for lines in journals:
         yield capture(lines)
@@ -184,7 +235,7 @@ def _replay(slot, intent, obs, window, horizon, cutoff, age, spent_prints):
     side, px = intent.side, qc._decimal(obs["price"])
     contract = slot.contracts[LEGS.index(intent.leg)]
     require(contract.market == obs["market"] and px % contract.tick == intent.requested % contract.step == 0)
-    display = None
+    entry_source = 0
     book = None
     orders = {}
     volume = defaultdict(Decimal)
@@ -202,6 +253,7 @@ def _replay(slot, intent, obs, window, horizon, cutoff, age, spent_prints):
         previous = now
         if event["kind"] == "book":
             _fields(event, "seq available_ms kind book")
+            _depth_shape(event["book"])
             book = Book.parse(event["book"], contract, now, book)
             if now >= stop:
                 continue
@@ -209,9 +261,9 @@ def _replay(slot, intent, obs, window, horizon, cutoff, age, spent_prints):
             if now <= arrival:
                 # The entry view is frozen strictly before the exchange stamp.
                 require(now < arrival)
-                display = visible
+                entry_source = book.source
                 orders.clear()
-                if display is None or side * (px - book.touch(side)) >= 0:
+                if visible is None or side * (px - book.touch(side)) >= 0:
                     continue
                 for model in MODELS:
                     orders[model] = Order(
@@ -224,7 +276,7 @@ def _replay(slot, intent, obs, window, horizon, cutoff, age, spent_prints):
                         px,
                         obs["intent_ns"] // MS,
                         arrival,
-                        queue=ZERO if model == "zero_ahead" else display,
+                        queue=ZERO if model == "zero_ahead" else visible,
                     )
             else:
                 require(visible is not None and book.source > arrival and side * (px - book.touch(side)) < 0)
@@ -252,7 +304,7 @@ def _replay(slot, intent, obs, window, horizon, cutoff, age, spent_prints):
     require(orders and book is not None and (previous >= stop or stop - book.source <= age))
     predicted = {name: o.filled for name, o in orders.items()}
     require(predicted["visible_ahead"] <= predicted["risk_averse_v1"] <= predicted["zero_ahead"])
-    return volume, predicted
+    return volume, predicted, entry_source
 
 
 def _measure(stats, actual, predicted, qty):
@@ -300,10 +352,13 @@ def _evaluate(journals, config, data, start_ms, split_ms, end_ms, sources):
             require(data["origin"] == "synthetic")
     slots = {label(c["pair_id"].strip()): c for c in config["pairs"]}
     require(len(slots) == len(config["pairs"]) == 38)
-    makers, stamps = {}, {}
+    makers, stamps, carried = {}, {}, set()
     with _stage("journal_integrity"):
         audit = qc.audit_journals(
-            _streams(journals, start_ms, end_ms, makers, slots), start_ms=start_ms, split_ms=split_ms, end_ms=end_ms
+            _streams(journals, start_ms, end_ms, makers, slots, config["base"], carried),
+            start_ms=start_ms,
+            split_ms=split_ms,
+            end_ms=end_ms,
         )
         require(not qc.journal_baseline(audit)["gaps"])
         if sources is not None:
@@ -352,6 +407,10 @@ def _evaluate(journals, config, data, start_ms, split_ms, end_ms, sources):
             intent, target, domain = _bind(config, cfg, records, obs, owners, cutoff)
         if cid not in resting:
             continue
+        with _stage("unverified_prior_maker"):
+            # A later local terminal cannot supply the missing independent
+            # lifecycle of an order already outstanding at registration.
+            require((obs["venue"], target["market"]) not in carried)
         horizon = obs["arrival_ms"] + duration
         slot = Slot.parse(obs["symbol"], data["slots"][obs["symbol"]], start_ms)
         require(all(c.market == cfg[k + "_market"].strip() for k, c in zip(LEGS, slot.contracts, strict=True)))
@@ -360,11 +419,13 @@ def _evaluate(journals, config, data, start_ms, split_ms, end_ms, sources):
                 obs, domain, fills[cid], seen, cutoff, horizon, slot.contracts[LEGS.index(intent.leg)].step
             )
         with _stage("market_window_gap"):
-            volume, predictions = _replay(slot, intent, obs, windows[cid], horizon, cutoff, age, spent_prints)
+            volume, predictions, entry_source = _replay(
+                slot, intent, obs, windows[cid], horizon, cutoff, age, spent_prints
+            )
+            require(entry_source >= start_ms)
         with _stage("unconfirmed_print_volume"):
             require(all(volume[stamp] >= amount for stamp, amount in actually_filled.items()))
-        # Two simultaneous simulated orders must never spend the same public print.
-        used[obs["venue"], target["market"]].append((obs["arrival_ms"], horizon))
+        used[obs["venue"], target["market"]].append((obs["arrival_ms"], horizon, obs["terminal_ms"], entry_source))
         measured = sum(actually_filled.values(), ZERO)
         observed_days[phase].add(intent_ms // 86_400_000)
         for model in MODELS:
@@ -372,7 +433,11 @@ def _evaluate(journals, config, data, start_ms, split_ms, end_ms, sources):
     with _stage("overlapping_market_orders"):
         for intervals in used.values():
             intervals.sort()
-            require(all(a[1] <= b[0] for a, b in zip(intervals, intervals[1:], strict=False)))
+            # A real order can outlive the frozen prediction horizon. Even after
+            # it ends a delayed image can still include our old displayed size.
+            # Require both disjoint simulations and a strictly newer entry image.
+            for (_, horizon, terminal, _), (arrival, _, _, source) in zip(intervals, intervals[1:], strict=False):
+                require(horizon <= arrival and terminal < source)
     gaps, phases = set(), {}
     for phase, models in stats.items():
         base = models["risk_averse_v1"]

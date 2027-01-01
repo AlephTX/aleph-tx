@@ -510,11 +510,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         let fut = async {
             match leg {
-                LegRole::Primary => self.primary.fetch_book(now_ms).await.ok(),
-                LegRole::Hedge => self.hedge.fetch_book(now_ms).await.ok(),
+                LegRole::Primary => self.primary.fetch_book(now_ms).await,
+                LegRole::Hedge => self.hedge.fetch_book(now_ms).await,
             }
         };
-        tokio::time::timeout(timeout, fut).await.ok().flatten()
+        let fetch = async {
+            match &self.shutdown_state.passive {
+                Some(fences) => fences.run(self.leg_spec(leg).venue, fut).await,
+                None => fut.await,
+            }
+        };
+        tokio::time::timeout(timeout, fetch).await.ok()?.ok()
     }
 
     pub fn open_valuation_fresh_at(&self, now_ms: u64) -> bool {

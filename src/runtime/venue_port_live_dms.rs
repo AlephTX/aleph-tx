@@ -22,6 +22,23 @@ static SHARED_HL_DMS: OnceLock<AsyncMutex<BTreeMap<String, HlCancelLeaseSupervis
 static SHARED_ARCUS_DMS: OnceLock<AsyncMutex<BTreeMap<(String, u8), CancelLease>>> =
     OnceLock::new();
 
+fn lease_may_exist<K: Ord, V>(registry: &OnceLock<AsyncMutex<BTreeMap<K, V>>>, key: K) -> bool {
+    registry
+        .get()
+        .is_some_and(|leases| leases.try_lock().map_or(true, |map| map.contains_key(&key)))
+}
+
+pub(super) fn hl_lease_may_exist(address: &str) -> bool {
+    lease_may_exist(&SHARED_HL_DMS, address.to_ascii_lowercase())
+}
+
+pub(super) fn arcus_lease_may_exist(account: &ArcusAccount) -> bool {
+    lease_may_exist(
+        &SHARED_ARCUS_DMS,
+        (account.address().to_ascii_lowercase(), account.index()),
+    )
+}
+
 fn default_arcus_dms_policy() -> CancelLeasePolicy {
     CancelLeasePolicy {
         lifetime: Duration::from_secs(60),
@@ -158,6 +175,19 @@ mod tests {
             self.calls.lock().unwrap().push(time_ms);
             Ok(())
         }
+    }
+
+    #[test]
+    fn disarm_gate_distinguishes_absent_lease_from_busy_registry() {
+        let registry = OnceLock::<AsyncMutex<BTreeMap<u8, ()>>>::new();
+        assert!(!lease_may_exist(&registry, 1));
+        let map = registry.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+        let mut guard = map.try_lock().unwrap();
+        assert!(lease_may_exist(&registry, 1));
+        guard.insert(1, ());
+        drop(guard);
+        assert!(lease_may_exist(&registry, 1));
+        assert!(!lease_may_exist(&registry, 2));
     }
 
     #[tokio::test]

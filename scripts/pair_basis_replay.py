@@ -196,7 +196,9 @@ class Arm:
         self.transitions = ""
         self.halted = False
         # Matched exits replay the same fills again. Only continuous portfolios own diagnostics.
-        self.markouts = None if anchor else FillMarkouts(tape.entry_age, tape.fx_age, tape.max_depeg)
+        self.markouts = (
+            None if anchor else FillMarkouts(tape.entry_age, tape.fx_age, tape.max_depeg, cutoff_ms=tape.end)
+        )
         if anchor:
             s = self.slots[anchor.slot.name]
             s.cash = s.fees = s.funding = ZERO

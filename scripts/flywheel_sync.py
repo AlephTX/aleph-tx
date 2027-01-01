@@ -28,6 +28,7 @@ import gzip
 import json
 import os
 import re
+import selectors
 import shutil
 import sqlite3
 import stat
@@ -71,6 +72,11 @@ DRIVE_RATE_LIMIT = re.compile(r"\b(?:user[ _-]?)?rate[ _-]?limit[ _-]?exceeded\b
 DRIVE_BACKOFF_BASE_SECONDS = 900
 DRIVE_BACKOFF_MAX_STEPS = 4
 PROGRESS_WRITE_INTERVAL_SECONDS = 5
+# A timer retry cannot proceed while the current invocation owns the shipper lock.
+# Stop idle Drive transfers before archive_health's 900 s stall alarm. At
+# 100 kB/s the absolute budget allows >10x the nominal 1M / 3M transfer time.
+RCLONE_STALL_SECONDS = 600
+RCLONE_MIN_BYTES_PER_SECOND = 100_000
 
 
 class _PublicProgress:
@@ -242,30 +248,80 @@ def _drive_artifact(name: str) -> str:
     return "archive"
 
 
-def _run_rclone_with_progress(cmd: list[str], progress: _PublicProgress) -> subprocess.CompletedProcess:
+def _rclone_timeout(size: int) -> float:
+    return max(RCLONE_STALL_SECONDS, size / RCLONE_MIN_BYTES_PER_SECOND)
+
+
+def _read_rclone_progress(pipe, progress: _PublicProgress, diagnostics: deque[str], deadline: float) -> float:
+    """Bound both silence and total time, even when stderr ends without a newline."""
+    pending = b""
+    highest = 0
+    idle = time.monotonic() + RCLONE_STALL_SECONDS
+    with selectors.DefaultSelector() as selector:
+        selector.register(pipe, selectors.EVENT_READ)
+        while True:
+            remaining = min(deadline, idle) - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                if DRIVE_RATE_LIMIT.search(pending.decode(errors="replace")):
+                    diagnostics.append("HTTP 429")
+                raise TimeoutError
+            # A readable pipe may contain only part of a line. A blocking readline
+            # could otherwise prevent the timeout from firing.
+            chunk = os.read(pipe.fileno(), 65536)
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()[-65536:] if chunk else b""
+            for raw in lines:
+                line = raw.decode(errors="replace")
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    row = None
+                stats = row.get("stats") if isinstance(row, dict) else None
+                if isinstance(stats, dict) and type(stats.get("bytes")) is int:
+                    done = stats["bytes"]
+                    if done > highest:
+                        highest = done
+                        idle = time.monotonic() + RCLONE_STALL_SECONDS
+                    progress.advance(done)
+                # A later stall or unrelated diagnostics must not erase a 429.
+                if DRIVE_RATE_LIMIT.search(line):
+                    diagnostics.clear()
+                    diagnostics.append("HTTP 429")
+                elif line and not isinstance(stats, dict) and (not diagnostics or diagnostics[0] != "HTTP 429"):
+                    diagnostics.append(line[-4096:])
+            if not chunk:
+                return min(deadline, idle)
+
+
+def _run_rclone_with_progress(
+    cmd: list[str],
+    progress: _PublicProgress,
+    *,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess:
     """Consume rclone byte counters without keeping its remote-bearing stats output."""
+    timeout = RCLONE_STALL_SECONDS if timeout is None else timeout
+    deadline = time.monotonic() + timeout
     diagnostics: deque[str] = deque(maxlen=16)
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdout:
-        with subprocess.Popen(cmd, stdout=stdout, stderr=subprocess.PIPE, text=True, errors="replace") as child:
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        with subprocess.Popen(cmd, stdout=stdout, stderr=subprocess.PIPE) as child:
             assert child.stderr is not None
-            read_line = child.stderr.readline
             try:
-                for line in iter(lambda: read_line(65536), ""):
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        row = None
-                    stats = row.get("stats") if isinstance(row, dict) else None
-                    if isinstance(stats, dict) and type(stats.get("bytes")) is int:
-                        progress.advance(stats["bytes"])
-                        continue
-                    diagnostics.append(line[-4096:])
-                code = child.wait()
+                stop = _read_rclone_progress(child.stderr, progress, diagnostics, deadline)
+                code = child.wait(timeout=max(0, stop - time.monotonic()))
+                if time.monotonic() > stop:
+                    raise TimeoutError
+            except (TimeoutError, subprocess.TimeoutExpired):
+                child.kill()
+                # The caller still needs to classify any 429 seen before the stall.
+                raise subprocess.TimeoutExpired(cmd, timeout, stderr="\n".join(diagnostics).encode()) from None
             except BaseException:
                 child.kill()
                 raise
         stdout.seek(0)
-        result = subprocess.CompletedProcess(cmd, code, stdout.read(), "".join(diagnostics))
+        result = subprocess.CompletedProcess(cmd, code, stdout.read(), "\n".join(diagnostics))
     result.check_returncode()
     return result
 
@@ -278,7 +334,11 @@ def _drive_rclone_runner(runner: Callable, progress: _PublicProgress | None = No
         try:
             if progress is not None and runner is subprocess.run and operation in {"copyto", "hashsum"}:
                 stats_flags = ["--use-json-log", "--stats", "5s", "--stats-log-level", "NOTICE"]
-                return _run_rclone_with_progress([*limited[:index + 1], *stats_flags, *limited[index + 1:]], progress)
+                return _run_rclone_with_progress(
+                    [*limited[: index + 1], *stats_flags, *limited[index + 1 :]],
+                    progress,
+                    timeout=kwargs["timeout"],
+                )
             return runner(limited, **kwargs)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             artifact = _drive_artifact(cmd[-1])
@@ -422,12 +482,18 @@ def _verify_remote_rclone_object(
 ) -> dict:
     stat_flags = ["--stat"] if download_bwlimit is not None else []
     ls_cmd = build_idle_command(["rclone", "lsjson", *stat_flags, "--", remote_object], which=which)
-    ls_proc = runner(ls_cmd, capture_output=True, text=True, check=True)
+    ls_proc = runner(ls_cmd, capture_output=True, text=True, check=True, timeout=RCLONE_STALL_SECONDS)
     items = json.loads(ls_proc.stdout)
     if isinstance(items, dict):
         items = [items]
-    if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
-            or items[0].get("IsDir") is True or int(items[0].get("Size", -1)) != expected_bytes):
+    if (
+        not isinstance(items, list)
+        or len(items) != 1
+        or not isinstance(items[0], dict)
+        or items[0].get("IsDir") is True
+        or type(items[0].get("Size")) is not int
+        or items[0]["Size"] != expected_bytes
+    ):
         raise ValueError("remote object size or identity mismatch")
 
     download_flags = ["--download", "--bwlimit", download_bwlimit] if download_bwlimit is not None else []
@@ -435,17 +501,13 @@ def _verify_remote_rclone_object(
         ["rclone", "hashsum", "SHA-256", *download_flags, "--", remote_object],
         which=which,
     )
-    hash_proc = runner(hash_cmd, capture_output=True, text=True, check=True)
-    remote_sha = ""
-    for line in hash_proc.stdout.splitlines():
-        parts = line.strip().split()
-        if parts and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
-            remote_sha = parts[0].lower()
-            break
-    if remote_sha != expected_sha256.lower():
-        raise ValueError(
-            f"remote SHA-256 mismatch for {remote_object}: got {remote_sha!r}, want {expected_sha256!r}"
-        )
+    hash_proc = runner(hash_cmd, capture_output=True, text=True, check=True, timeout=_rclone_timeout(expected_bytes))
+    # A single-object readback must never accept a directory listing or a
+    # duplicate object merely because its first digest matches.
+    hashes = [line.split()[0].lower() for line in hash_proc.stdout.splitlines() if line.strip()]
+    if len(hashes) != 1 or not re.fullmatch(r"[0-9a-f]{64}", hashes[0]) or hashes[0] != expected_sha256.lower():
+        raise ValueError("remote SHA-256 mismatch or ambiguous readback")
+    remote_sha = hashes[0]
     return {
         "schema_version": 1,
         "remote_uri": f"rclone://{remote_object}",
@@ -509,15 +571,15 @@ def _ship_drive_handoff(
     runner = _drive_rclone_runner(runner, progress)
 
     def copy(local: Path, remote_name: str) -> None:
+        size = local.stat().st_size
         if progress is not None:
-            progress.start(capture.name, "upload", artifact=_drive_artifact(local.name),
-                           bytes_total=local.stat().st_size)
+            progress.start(capture.name, "upload", artifact=_drive_artifact(local.name), bytes_total=size)
         cmd = build_idle_command(
             ["rclone", "copyto", "--immutable", "--checksum", "--bwlimit", bwlimit,
              "--drive-chunk-size", drive_chunk_size, "--", str(local), remote_name],
             which=which,
         )
-        runner(cmd, capture_output=True, text=True, check=True)
+        runner(cmd, capture_output=True, text=True, check=True, timeout=_rclone_timeout(size))
 
     def readback(remote_name: str, digest: str, size: int) -> dict:
         if progress is not None:
@@ -846,7 +908,13 @@ def ship_public_bronze(
                             ],
                             which=which,
                         )
-                        runner(copy_cmd, capture_output=True, text=True, check=True)
+                        runner(
+                            copy_cmd,
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                            timeout=_rclone_timeout(local_src.stat().st_size),
+                        )
 
                     receipt = _verify_remote_rclone_object(
                         remote_cap,
@@ -1114,7 +1182,7 @@ def backup_private_telemetry(
                 ["rclone", "copyto", "--bwlimit", bwlimit, "--", str(local_file), remote_dst],
                 which=which,
             )
-            runner(cmd, capture_output=True, text=True, check=True)
+            runner(cmd, capture_output=True, text=True, check=True, timeout=_rclone_timeout(local_file.stat().st_size))
             uploaded.append(remote_dst)
 
     return {

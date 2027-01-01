@@ -6,7 +6,8 @@ use super::{
 };
 use crate::exchanges::arcus::Order;
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 pub(super) enum FillCheck {
     Complete {
@@ -21,17 +22,36 @@ pub(super) enum FillCheck {
     Contradiction(&'static str),
 }
 
+struct TradeSlice {
+    seq: Option<u64>,
+    size: Decimal,
+    price: Decimal,
+    created_at: u64,
+    remaining: Option<Decimal>,
+}
+
 #[derive(Default)]
 pub(super) struct TrackedOrderFills {
     pub(super) tainted: bool,
+    // Fills can precede their order update and omit the client ID. Retain
+    // enough information to check the wire when we first bind its venue ID.
+    first_seen: Option<Instant>,
+    venue_times: Option<(u64, u64)>,
+    worst_price: Option<Decimal>,
+    non_ioc_execution: bool,
+    inconsistent_close: bool,
     market_id: Option<u16>,
     side: Option<ArcusSide>,
     client_id: Option<String>,
     original_size: Option<Decimal>,
-    by_trade_id: HashMap<String, (Decimal, Decimal)>,
+    by_trade_id: HashMap<String, TradeSlice>,
+    // A reported remainder identifies a half-open slice of the original size.
+    // Check both neighbours so delivery order and snapshot replays do not matter.
+    slices: BTreeMap<Decimal, Decimal>,
     total_qty: Decimal,
     total_notional: Decimal,
     max_seq: Option<u64>,
+    ambiguous_sequence: bool,
 }
 
 fn compatible<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
@@ -39,6 +59,53 @@ fn compatible<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
 }
 
 impl TrackedOrderFills {
+    /// A necessary local consistency check, not a claim of feed coverage.
+    pub(super) fn sequenced_after(&self, submitted_at: Instant) -> bool {
+        !self.ambiguous_sequence
+            && self.first_seen.is_some_and(|at| at > submitted_at)
+            && self.max_seq.is_some_and(|seq| seq > 0)
+    }
+
+    fn fits_quantity(&self, original: Decimal, filled: Option<Decimal>) -> bool {
+        self.total_qty <= original
+            && self
+                .slices
+                .last_key_value()
+                .is_none_or(|(_, before)| *before <= original)
+            && filled.is_none_or(|qty| {
+                self.total_qty <= qty
+                    && qty <= original
+                    && self
+                        .slices
+                        .first_key_value()
+                        .is_none_or(|(after, _)| *after >= original - qty)
+            })
+    }
+
+    fn record_slice(&mut self, after: Decimal, size: Decimal) -> bool {
+        let Some(before) = after.checked_add(size) else {
+            return false;
+        };
+        if after < Decimal::ZERO
+            || before <= after
+            || before.checked_sub(after) != Some(size)
+            || self
+                .slices
+                .range(..after)
+                .next_back()
+                .is_some_and(|(_, end)| *end > after)
+            || self
+                .slices
+                .range(after..)
+                .next()
+                .is_some_and(|(start, _)| *start < before)
+        {
+            return false;
+        }
+        self.slices.insert(after, before);
+        true
+    }
+
     fn matches(
         &self,
         market: u16,
@@ -55,7 +122,7 @@ impl TrackedOrderFills {
 
     // Called under the shared account lock. Commit a delta only after checking all
     // arithmetic. Replays can enrich optional fields, never the cumulative size.
-    pub(super) fn ingest(&mut self, fill: &ArcusWsFill) -> bool {
+    pub(super) fn ingest(&mut self, fill: &ArcusWsFill, observed_at: Instant) -> bool {
         let tid = fill.trade_id.trim();
         let side = fill.side.into();
         if tid.is_empty()
@@ -71,9 +138,29 @@ impl TrackedOrderFills {
             return false;
         }
         let size = self.original_size.or(fill.original_size);
+        // Keep sequence ambiguity diagnostic-only. A replay cannot repair
+        // an initially missing sequence or change the sequence of a trade.
+        self.ambiguous_sequence |= fill.sequence_number.is_none_or(|seq| seq == 0);
         if let Some(prev) = self.by_trade_id.get(tid) {
-            if *prev != (fill.size, fill.price) || size.is_some_and(|v| v < self.total_qty) {
+            self.ambiguous_sequence |= prev.seq != fill.sequence_number;
+            if prev.size != fill.size
+                || prev.price != fill.price
+                || prev.created_at != fill.created_at
+                || !compatible(prev.remaining, fill.remaining_size)
+                || size.is_some_and(|v| v < self.total_qty)
+            {
                 return false;
+            }
+            if prev.remaining.is_none()
+                && let Some(after) = fill.remaining_size
+            {
+                if !self.record_slice(after, fill.size) {
+                    return false;
+                }
+                self.by_trade_id
+                    .get_mut(tid)
+                    .expect("existing trade")
+                    .remaining = Some(after);
             }
         } else {
             let Some(qty) = self.total_qty.checked_add(fill.size) else {
@@ -93,12 +180,48 @@ impl TrackedOrderFills {
             {
                 return false;
             }
-            self.by_trade_id
-                .insert(tid.to_owned(), (fill.size, fill.price));
+            if let Some(after) = fill.remaining_size
+                && !self.record_slice(after, fill.size)
+            {
+                return false;
+            }
+            self.by_trade_id.insert(
+                tid.to_owned(),
+                TradeSlice {
+                    seq: fill.sequence_number,
+                    size: fill.size,
+                    price: fill.price,
+                    created_at: fill.created_at,
+                    remaining: fill.remaining_size,
+                },
+            );
             self.total_qty = qty;
             self.total_notional = notional;
             self.max_seq = self.max_seq.max(fill.sequence_number);
         }
+        if size.is_some_and(|v| !self.fits_quantity(v, None)) {
+            return false;
+        }
+        let time = fill.created_at;
+        let (first, last) = self.venue_times.unwrap_or((time, time));
+        self.venue_times = Some((first.min(time), last.max(time)));
+        self.first_seen = Some(
+            self.first_seen
+                .map_or(observed_at, |at| at.min(observed_at)),
+        );
+        self.non_ioc_execution |=
+            !fill.role.eq_ignore_ascii_case("taker") || fill.liquidation.is_some();
+        self.inconsistent_close |= fill.position_effect.as_deref().is_some_and(|effect| {
+            !effect.eq_ignore_ascii_case(match side {
+                ArcusSide::Buy => "CLOSE_SHORT",
+                ArcusSide::Sell => "CLOSE_LONG",
+            })
+        });
+        let prior = self.worst_price.unwrap_or(fill.price);
+        self.worst_price = Some(match side {
+            ArcusSide::Buy => prior.max(fill.price),
+            ArcusSide::Sell => prior.min(fill.price),
+        });
         self.market_id = Some(fill.market_id);
         self.side = Some(side);
         self.original_size = size;
@@ -108,17 +231,34 @@ impl TrackedOrderFills {
         true
     }
 
+    pub(super) fn fits_execution(
+        &self,
+        req: &VenueOrderReq,
+        limit: Decimal,
+        submitted_at: Instant,
+    ) -> bool {
+        // An average inside the limit cannot offset another trade beyond it.
+        !self.tainted
+            && self.first_seen.is_some_and(|at| at >= submitted_at)
+            && self.fits_quantity(req.qty, None)
+            && (req.tif != super::OrderTimeInForce::Ioc
+                || (!self.non_ioc_execution
+                    && (!req.reduce_only || !self.inconsistent_close)
+                    && self
+                        .worst_price
+                        .is_some_and(|p| if req.is_buy { p <= limit } else { p >= limit })))
+    }
+
     pub(super) fn agrees_with_submission(&self, s: &super::Submission) -> bool {
         let side = if s.wire.is_buy {
             ArcusSide::Buy
         } else {
             ArcusSide::Sell
         };
-        compatible(self.side, Some(side))
+        self.fits_execution(&s.wire, s.wire.limit_price, s.at)
+            && compatible(self.side, Some(side))
             && compatible(self.original_size, Some(s.wire.qty))
-            && self.total_qty <= s.wire.qty
-            && s.terminal
-                .is_none_or(|(_, filled)| self.total_qty <= filled)
+            && self.fits_quantity(s.wire.qty, s.terminal.map(|(_, filled)| filled))
     }
 
     pub(super) fn agrees_with(
@@ -131,8 +271,11 @@ impl TrackedOrderFills {
             ord.side.into(),
             ord.client_id.as_deref(),
             Some(ord.original_size),
-        ) && self.total_qty <= ord.original_size
-            && terminal.is_none_or(|(_, filled)| self.total_qty <= filled)
+        ) && self.fits_quantity(ord.original_size, terminal.map(|(_, filled)| filled))
+            && self.venue_times.is_some_and(|(first, last)| {
+                ord.created_at.is_none_or(|at| first >= at)
+                    && (terminal.is_none() || ord.updated_at.is_none_or(|at| last <= at))
+            })
     }
 
     pub(super) fn check(&self, market_id: u16, side: ArcusSide, expected: Decimal) -> FillCheck {
@@ -182,6 +325,18 @@ impl ArcusPassiveWsLedger {
             return false;
         };
         let oid = oid.trim();
+        if self.orders.get(oid).is_some_and(|t| {
+            t.first_observed_instant < s.at
+                || t.order.market_id != market
+                || !compatible(t.order.client_id.as_deref(), Some(cid))
+                || !super::matches_wire(&t.order, &s.wire, s.wire.qty, s.wire.limit_price)
+        }) || self.fills.get(oid).is_some_and(|fills| {
+            !fills.agrees_with_submission(s)
+                || !compatible(fills.market_id, Some(market))
+                || !compatible(fills.client_id.as_deref(), Some(cid))
+        }) {
+            self.conflicts.record(market, oid, Some(cid));
+        }
         match &s.oid {
             Some(previous) if previous != oid => {
                 self.conflicts.record(market, previous, Some(cid));
@@ -292,7 +447,11 @@ impl ArcusPassiveWsLedger {
                 && compatible(f.market_id, Some(market))
                 && compatible(f.client_id.as_deref(), cid)
                 && f.total_qty <= qty
-                && f.original_size.is_none_or(|size| qty <= size)
+                && f.original_size
+                    .is_none_or(|size| f.fits_quantity(size, Some(qty)))
+                && self
+                    .submission(market, &result.client_order_id)
+                    .is_none_or(|s| f.fits_quantity(s.wire.qty, Some(qty)))
                 && (f.total_qty != qty
                     || result
                         .avg_fill_price

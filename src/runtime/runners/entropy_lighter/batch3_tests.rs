@@ -373,6 +373,24 @@ async fn post_sign_send_failure_persists_coi_and_shutdown_settles_without_double
     );
     assert_eq!(ledger.reserved_lots(), SizeLots::new(10));
 
+    // An unchanged position and no open orders cannot resolve a conflicting
+    // zero-fill terminal, even when the venue labels it canceled.
+    let conflict = [lt_hist_q(coi, "canceled", "0", Some("9"), 25_000)];
+    let unresolved = settle_shutdown_reservations_from_evidence_with_px(
+        &mut active,
+        "xyz:NVDA",
+        Some(&[]),
+        None,
+        &HashMap::new(),
+        Some(&[]),
+        Some(&lt_pos("0", None)),
+        Some(&conflict),
+        |_, _, _, _| panic!("conflicting fills must not reach the terminal journal"),
+    );
+    assert!(unresolved.is_empty());
+    assert!(active.contains_key("el-lt-postsign"));
+    assert_eq!(ledger.reserved_lots(), SizeLots::new(10));
+
     let hist = [lt_hist_q(coi, "filled", "1.0", Some("99.75"), 25_000)];
     let ev = lt_pos("1.0", Some(25_000));
     let settled = settle_shutdown_reservations_from_evidence_with_px(

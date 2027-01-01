@@ -94,8 +94,10 @@ def _review(receiver, supervisor) -> dict:
             for name in chain.CASES}
     # Only fixed case names, counts, and closed diagnostic categories cross stdout.
     rate = result["coverage_gaps"]["rate_limit"]
+    timeout = result["coverage_gaps"]["timeout"]
     return _report(result["status"], "strict_chain", origin=index["origin"], gaps_by_case=gaps,
                    placement_fenced="unreachable_post_429" in rate,
+                   portfolio_deadline_unreachable="unreachable_portfolio_deadline" in timeout,
                    receipt_fenced="unreachable_receipt_429_terminal" in rate)
 
 

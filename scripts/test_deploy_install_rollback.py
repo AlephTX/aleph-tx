@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for `deploy/oasis/install.sh` and `deploy/oasis/rollback.sh`."""
+"""Offline unit tests for Oasis bootstrap, installation and rollback."""
 
 from __future__ import annotations
 
@@ -29,6 +29,34 @@ def _make_exe(path: Path, body: str) -> None:
 
 
 class DeployInstallRollbackTest(unittest.TestCase):
+    def test_bootstrap_installs_missing_packages_without_upgrading_the_host(self) -> None:
+        script = REPO_ROOT / "deploy" / "oasis" / "bootstrap.sh"
+        # Run only the apt stanza. PATH has no real commands, including sudo.
+        setup, separator, _ = script.read_text().partition('omz="$HOME/.oh-my-zsh"')
+        self.assertTrue(separator)
+        with exec_safe_tempdir() as tmp:
+            run = subprocess.run(
+                ["/bin/bash", "-c", 'sudo() { printf "%s\\n" "$*"; }\n' + setup],
+                cwd=tmp,
+                env={"HOME": str(tmp), "PATH": str(tmp)},
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+        calls = run.stdout.splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], "-n apt-get update")
+        flags, install, packages = calls[1].partition(" install ")
+        self.assertEqual(install, " install ")
+        self.assertEqual(
+            flags.split(),
+            "-n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get "
+            "-o DPkg::Lock::Timeout=120 -y --no-remove --no-upgrade".split(),
+        )
+        self.assertTrue(packages.split())
+        self.assertFalse(any(arg.startswith("-") for arg in packages.split()))
+
     def _prepare_fixture(self, tmp_root: Path) -> dict[str, Path]:
         repo = tmp_root / "repo"
         (repo / "deploy" / "oasis").mkdir(parents=True)

@@ -189,21 +189,6 @@ impl PortfolioRotationState {
             .any(|p| p.dec.challenger_slot_idx == chal_idx)
     }
 
-    pub(super) fn settled_first_leg_sacrifice_for(
-        &self,
-        first_slot: usize,
-        chal_idx: usize,
-    ) -> Option<f64> {
-        if self.pending_passive_rotations.contains_key(&first_slot) {
-            return None;
-        }
-        self.active_captures
-            .iter()
-            .rev()
-            .find(|c| c.incumbent_slot_idx == first_slot && c.challenger_slot_idx == chal_idx)
-            .map(|c| c.realized_sacrifice_bps)
-    }
-
     pub(super) fn prior_pending_passive_releases_for<'a, P: VenuePort, H: VenuePort>(
         &self,
         chal_idx: usize,

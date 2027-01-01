@@ -466,6 +466,7 @@ where
             }),
             joint_net_rotation_gain_bps: joint_net_gain_bps,
             first_leg_fired: false,
+            first_sacrifice_bps: None,
         },
         chal_rt_edge_bp,
         n_tot,

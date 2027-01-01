@@ -69,6 +69,29 @@ use serde::{Deserialize, Serialize};
 pub use exec::PairBasisCoordinator;
 pub use ids::OrderIdentityScope;
 
+/// Division can round a ratio just below a whole number up before truncation.
+/// Keep the step floor bounded by the actual target, including on an excess-only
+/// reduction where the full leg position is a weaker limit than that target.
+pub(crate) fn floor_stop_qty(target: Decimal, step: Decimal) -> Result<Decimal> {
+    use anyhow::Context;
+    ensure!(
+        target > Decimal::ZERO && step > Decimal::ZERO,
+        "invalid shutdown quantity"
+    );
+    let rem = target.checked_rem(step).context("invalid shutdown step")?;
+    let qty = target
+        .checked_sub(rem)
+        .context("shutdown quantity overflow")?;
+    ensure!(
+        qty >= Decimal::ZERO
+            && qty <= target
+            && target.checked_sub(qty) == Some(rem)
+            && qty.checked_rem(step) == Some(Decimal::ZERO),
+        "unrepresentable shutdown lot floor"
+    );
+    Ok(qty.normalize())
+}
+
 pub(crate) fn protective_unwind_price(
     book: &NormalizedLegBook,
     is_buy: bool,

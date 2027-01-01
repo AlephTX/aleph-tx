@@ -16,7 +16,6 @@
     "src/exchanges/hyperliquid/private_ws.rs": 1626,
     "src/exchanges/hyperliquid/ws_codec.rs": 1574,
     "src/exchanges/lighter/private_ws.rs": 2942,
-    "src/exchanges/lighter/trading/recovery.rs": 825,
     "src/exchanges/lighter/trading.rs": 5451,
     "src/exchanges/lighter/ws_codec.rs": 1680,
     "src/hedging/durable/tests.rs": 2456,

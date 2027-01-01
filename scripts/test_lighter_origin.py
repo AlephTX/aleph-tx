@@ -6,9 +6,21 @@ import unittest
 from typing import Any
 
 if __package__:
-    from .lighter_origin import correlate, correlate_taker_tx
+    from .lighter_origin import (
+        correlate,
+        correlate_taker_sender,
+        correlate_taker_tx,
+        review_arcus_primary,
+        review_ioc_sequence,
+    )
 else:
-    from lighter_origin import correlate, correlate_taker_tx
+    from lighter_origin import (
+        correlate,
+        correlate_taker_sender,
+        correlate_taker_tx,
+        review_arcus_primary,
+        review_ioc_sequence,
+    )
 
 _TIME = 1_700_000_000_000
 
@@ -458,6 +470,469 @@ class TestTakerTx(unittest.TestCase):
             d = taker()
             d[k] = v
             self.check(d)
+
+
+def sender_suffix(venue="trade_xyz_x_lighter") -> dict[str, Any]:
+    executable, route, unit = {
+        "trade_xyz_x_lighter": ("entropy_lighter_basis", "trade_xyz_lighter_basis", "aleph-tx-xyz-lighter"),
+        "arcus_x_lighter": ("arcus_lighter_basis", "arcus_lighter_basis", "aleph-tx-arcus-core-mu"),
+        "entropy_x_lighter": ("entropy_lighter_basis", "entropy_lighter_basis", "aleph-tx-entropy-lighter"),
+    }[venue]
+    process = dict(
+        chain_id=304,
+        account_index=42,
+        market_id=71,
+        binary_name=executable,
+        systemd_unit=unit,
+        journal_venue=venue,
+        binary_sha256="a" * 64,
+        process_sha256="b" * 64,
+        started_at_ms=_TIME,
+        through_ms=_TIME + 20,
+        telemetry_session_id="synthetic",
+        price_decimals=2,
+        size_decimals=3,
+        expected_key_slot=[7, 8],
+    )
+    primary = {
+        "trade_xyz_x_lighter": "xyz:FAKE",
+        "entropy_x_lighter": "io:FAKE",
+        "arcus_x_lighter": "FAKE-USD",
+    }[venue]
+    session = dict(
+        session_id="synthetic",
+        symbol=primary,
+        exchange=route,
+        systemd_unit=None if venue == "entropy_x_lighter" else unit,
+        network="mainnet",
+        hedge_account="42",
+        hedge_market_id="71",
+        started_ms=_TIME,
+    )
+    result: dict[str, Any] = dict(
+        account=42,
+        market=71,
+        orders=[],
+        trades=[],
+        sources=[],
+        creations=[],
+        transactions=[],
+        process=process,
+        telemetry=dict(session=session, fills=[]),
+    )
+    for i, ask in enumerate((False, True), 1):
+        d = example(i=i, ask=ask)
+        order, source = d["orders"][0], d["sources"][0]
+        source["session"]["venue"] = venue
+        source["session"]["context"]["arcus_symbol"] = primary
+        source["session"]["symbol"] = primary + "/TEST"
+        tx = taker(ask=ask)["tx"]
+        q = tx["tx"]
+        q["hash"] = source["signed"]["order_id"]
+        q["info"] = json.dumps(
+            dict(json.loads(q["info"]), ClientOrderIndex=order["client_order_index"], Nonce=100 + i, OrderExpiry=0)
+        )
+        result["transactions"].insert(0, dict(order_index=order["order_index"], tx=tx))
+        for f in d["trades"]:
+            f["tx_hash"] = q["hash"]
+            result["telemetry"]["fills"].insert(
+                0,
+                dict(
+                    session_id="synthetic",
+                    venue="lighter",
+                    leg="hedge",
+                    network="mainnet",
+                    evidence_source="lighter_ws_fills",
+                    ts_ms=_TIME + 10,
+                    account_id="42",
+                    market_id="71",
+                    order_id_source="venue_order_index",
+                    order_id=str(order["order_index"]),
+                    trade_id=str(f["trade_id"]),
+                    client_order_id=source["pending"]["client_id"],
+                    side="sell" if ask else "buy",
+                    size="1.0",
+                    price="10.00",
+                ),
+            )
+        for k in ("orders", "trades", "sources", "creations"):
+            result[k].extend(d[k])
+    return result
+
+
+class TestSenderSuffix(unittest.TestCase):
+    def check(self, d, *, valid=False):
+        verdict = correlate_taker_sender(**d)
+        self.assertEqual(verdict["status"], "diagnostic_only" if valid else "unverified")
+        self.assertIs(verdict["process_tx_join"], valid)
+        self.assertIs(verdict["telemetry_join"], valid and d.get("telemetry") is not None)
+        self.assertFalse(
+            verdict["live_authorized"] or verdict["origin_strategy_verified"] or verdict["provenance_verified"]
+        )
+        self.assertTrue(all(type(v) is bool for k, v in verdict.items() if k != "status"))
+
+    def test_sender_requires_route_specific_primary_even_without_telemetry(self):
+        for venue, wrong in (
+            ("entropy_x_lighter", "FAKE-USD"),
+            ("entropy_x_lighter", "xyz:FAKE"),
+            ("trade_xyz_x_lighter", "io:FAKE"),
+            ("trade_xyz_x_lighter", "xyz:"),
+            ("arcus_x_lighter", "xyz:FAKE"),
+            ("arcus_x_lighter", "FAKE.USD"),
+            ("arcus_x_lighter", None),
+        ):
+            with self.subTest(venue=venue, symbol=wrong):
+                d = sender_suffix(venue)
+                d.pop("telemetry")
+                for s in d["sources"]:
+                    session = s["session"]
+                    if wrong is None:
+                        del session["context"]["arcus_symbol"]
+                    else:
+                        session["symbol"] = wrong + "/TEST"
+                        session["context"]["arcus_symbol"] = wrong
+                self.check(d)
+
+    def test_sender_rejects_mixed_ioc_slots_even_if_both_registered(self):
+        d = sender_suffix()
+        tx = d["transactions"][0]["tx"]["tx"]
+        tx["api_key_index"] = 7
+        tx["info"] = json.dumps(dict(json.loads(tx["info"]), ApiKeyIndex=7))
+        d["creations"][1]["api_key_index"] = 7
+        self.check(d)
+
+    def test_sender_checks_signing_nonce_in_local_intent_order_with_gaps(self):
+        for nonce, valid in ((100, False), (101, False), (103, True), (2**63, False)):
+            with self.subTest(nonce=nonce):
+                d = sender_suffix()
+                tx = d["transactions"][0]["tx"]["tx"]
+                tx["info"] = json.dumps(dict(json.loads(tx["info"]), Nonce=nonce))
+                d["creations"][1]["nonce"] = nonce
+                d["orders"][0]["nonce"] = 9000
+                d["sources"].reverse()
+                d["orders"].reverse()
+                self.check(d, valid=valid)
+
+    def test_sender_rejects_inverted_local_order_even_if_wire_fields_agree(self):
+        d = sender_suffix()
+        s = d["sources"][0]
+        for e in ("pending", "signed", "submitted"):
+            s[e]["client_id"] = "l-000f-000000000009"
+        for f in d["telemetry"]["fills"]:
+            if f["order_id"] == str(s["order_index"]):
+                f["client_order_id"] = s["pending"]["client_id"]
+        self.check(d)
+        tx = d["transactions"][-1]["tx"]["tx"]
+        tx["info"] = json.dumps(dict(json.loads(tx["info"]), Nonce=104))
+        d["creations"][0]["nonce"] = 104
+        self.check(d)
+
+    def test_sender_cannot_sign_oversized_ffi_inputs(self):
+        for field, decimals in (("Price", 9), ("BaseAmount", 12)):
+            with self.subTest(field=field):
+                d = sender_suffix()
+                if field == "Price":
+                    d["process"]["price_decimals"] = decimals
+                    amount = 10 * 10**decimals
+                else:
+                    d["process"]["size_decimals"] = decimals
+                    amount = 10_000_000 * 10**decimals
+                    for row in d["orders"] + d["creations"]:
+                        row["initial_base_amount"] = "10000000"
+                    for row in d["orders"]:
+                        row["status"] = "canceled"
+                    for s in d["sources"]:
+                        s["pending"]["qty"] = "10000000"
+                        s["signed"]["status"] = s["signed"]["status"].replace("qty=2.00", "qty=10000000")
+                for record in d["transactions"]:
+                    tx = record["tx"]["tx"]
+                    tx["info"] = json.dumps(dict(json.loads(tx["info"]), **{field: amount}))
+                self.check(d)
+
+    def test_sender_requires_native_ioc_expiry_on_every_signed_order(self):
+        self.check(sender_suffix(), valid=True)
+        for invalid in (None, False, "0", 1, -1):
+            with self.subTest(expiry=invalid):
+                d = sender_suffix()
+                tx = d["transactions"][-1]["tx"]["tx"]
+                info = json.loads(tx["info"])
+                if invalid is None:
+                    del info["OrderExpiry"]
+                else:
+                    info["OrderExpiry"] = invalid
+                tx["info"] = json.dumps(info)
+                self.check(d)
+
+    def test_crossed_partial_coverage_and_maker_counterparty_hash(self):
+        d = two()
+        d["sources"].pop()
+        d["creations"].pop(0)
+        d["creations"][0]["tx_hash"] = d["sources"][0]["signed"]["order_id"]
+        self.assertEqual(correlate(**d)["status"], "unverified")
+        for maker in (True, False):
+            d = example(maker=maker)
+            d["trades"][1]["tx_hash"] = "9" * 80
+            self.assertIs(correlate(**d)["single_process_join"], maker)
+        d = example()
+        d["sources"][0]["session"]["context"]["arcus_symbol"] = "WRONG"
+        self.assertEqual(correlate(**d)["status"], "unverified")
+
+    def test_wrapped_response_must_agree_at_both_levels(self):
+        for field, bad in (("nonce", 1), ("client_order_index", 1), ("order_index", 1), ("tx_type", 15)):
+            with self.subTest(field=field):
+                d = taker()
+                d["tx"][field] = bad
+                self.assertFalse(correlate_taker_tx(**d)["taker_tx_matched"])
+
+    def test_routes_and_reversed_fragments_with_missing_submission(self):
+        for venue in ("arcus_x_lighter", "entropy_x_lighter", "trade_xyz_x_lighter"):
+            d = sender_suffix(venue)
+            del d["sources"][0]["submitted"]
+            d["orders"][0]["nonce"] = 9715
+            snapshot = copy.deepcopy(d)
+            self.check(d, valid=True)
+            self.assertEqual(snapshot, d)
+            d.pop("telemetry")
+            self.check(d, valid=True)
+            d["sources"].pop()
+            self.check(d)
+
+    def test_source_gaps_and_scope_conflicts(self):
+        for key, bad in (
+            ("process.binary_name", "trade_xyz_lighter_basis"),
+            ("process.systemd_unit", "aleph-tx-arcus-core-mu"),
+            ("process.journal_venue", "entropy_x_lighter"),
+            ("process.process_sha256", "c" * 64),
+            ("process.binary_sha256", "c" * 64),
+            ("process.through_ms", _TIME + 7),
+            ("process.started_at_ms", _TIME - 1),
+            ("process.market_id", 72),
+            ("process.chain_id", 1),
+            ("process.expected_key_slot", [7]),
+            ("creations.1.nonce", 0),
+            ("creations.1.api_key_index", 7),
+            ("transactions.0.order_index", 11),
+            ("transactions.0.account_index", 11),
+            ("transactions.1.tx.tx.hash", "2" * 80),
+            ("transactions.1.tx.tx.info", "{}"),
+            ("transactions", []),
+            ("sources.1.process_sha256", "c" * 64),
+            ("telemetry.session.exchange", "entropy_lighter_basis"),
+            ("telemetry.session.hedge_market_id", "72"),
+            ("telemetry.session.symbol", "WRONG"),
+            ("telemetry.session.systemd_unit", None),
+            ("telemetry.fills.0.order_id_source", "legacy_reference"),
+            ("telemetry.fills.0.venue_order_id", None),
+            ("telemetry.fills.0.order_id", "11"),
+            ("telemetry.fills.0.trade_id", "10"),
+            ("telemetry.fills.0.client_order_id", "32"),
+            ("telemetry.fills.0.price", "9.9"),
+            ("telemetry.fills.0.size", "2"),
+            ("telemetry.fills.0.side", "buy"),
+            ("telemetry.fills.0.session_id", "unrelated"),
+            ("telemetry.fills.0.integrity_conflict", 1),
+            ("telemetry.fills.0.duplicate_of", 0),
+            ("telemetry.fills.0.ts_ms", _TIME + 1),
+            ("telemetry.fills.0.ts_ms", _TIME + 21),
+            ("telemetry.fills", []),
+        ):
+            with self.subTest(key=key):
+                d = sender_suffix()
+                obj: Any = d
+                *keys, field = key.split(".")
+                for k in keys:
+                    obj = obj[int(k) if k.isdigit() else k]
+                obj[field] = bad
+                self.check(d)
+        for key in ("creations", "transactions", "sources"):
+            d = sender_suffix()
+            d[key].pop()
+            self.check(d)
+        d = sender_suffix()
+        d["telemetry"]["fills"].append(copy.deepcopy(d["telemetry"]["fills"][0]))
+        self.check(d)
+        d = sender_suffix()
+        for record in [*d["sources"], d["process"]]:
+            record["process_sha256"] = record["binary_sha256"]
+        self.check(d)
+
+
+class TestIocSequence(unittest.TestCase):
+    @staticmethod
+    def sequence(flags=(False, True)):
+        d = sender_suffix()
+        for order, reduce_only in zip(d["orders"], flags, strict=True):
+            order["reduce_only"] = reduce_only
+            q = next(r for r in d["transactions"] if r["order_index"] == order["order_index"])["tx"]["tx"]
+            q["info"] = json.dumps(dict(json.loads(q["info"]), ReduceOnly=int(reduce_only)))
+        p = d["process"]
+        return dict(
+            account=d["account"],
+            market=d["market"],
+            orders=d["orders"][::-1],
+            trades=d["trades"][::-1],
+            transactions=d["transactions"],
+            expected_key_slot=p["expected_key_slot"],
+            price_decimals=p["price_decimals"],
+            size_decimals=p["size_decimals"],
+        )
+
+    def test_exit_tail_applies_only_to_single_instance(self):
+        for first in (True, False):
+            for last in (True, False):
+                d = self.sequence((first, last))
+                d["orders"][1]["nonce"] = 976
+                original = copy.deepcopy(d)
+                r = review_ioc_sequence(**d)
+                self.assertEqual(d, original)
+                self.assertTrue(r["single_client_sequence"] and r["multiple_orders"])
+                self.assertIs(r["turnover_exit_conflict"], first and not last)
+                self.assertFalse(r["origin_strategy_verified"] or r["live_authorized"] or r["provenance_verified"])
+                self.assertTrue(all(type(v) is bool for k, v in r.items() if k != "status"))
+
+    def test_nonmonotone_or_split_lane_does_not_imply_turnover_exit(self):
+        for nonce, slot in ((101, 8), (99, 8), (102, 7)):
+            d = self.sequence((True, False))
+            q = d["transactions"][0]["tx"]["tx"]
+            q["api_key_index"] = slot
+            q["info"] = json.dumps(dict(json.loads(q["info"]), Nonce=nonce, ApiKeyIndex=slot))
+            r = review_ioc_sequence(**d)
+            self.assertEqual(r["status"], "diagnostic_only")
+            self.assertFalse(r["single_client_sequence"] or r["turnover_exit_conflict"])
+
+    def test_incomplete_or_unmatched_raw_input_never_yields_sequence_conflict(self):
+        for k in ("orders", "trades", "transactions"):
+            d = self.sequence((True, False))
+            d[k].pop()
+            self.assertEqual(review_ioc_sequence(**d)["status"], "unverified")
+        for field, bad in (("OrderExpiry", True), ("Nonce", 2**63), ("ReduceOnly", 1), ("ApiKeyIndex", 1)):
+            d = self.sequence((True, False))
+            q = d["transactions"][0]["tx"]["tx"]
+            q["info"] = json.dumps(dict(json.loads(q["info"]), **{field: bad}))
+            self.assertEqual(review_ioc_sequence(**d)["status"], "unverified")
+        d = self.sequence((True, False))
+        q = d["transactions"][0]["tx"]["tx"]
+        h = d["transactions"][1]["tx"]["tx"]["hash"]
+        q["hash"] = "0x" + h
+        for trade in d["trades"]:
+            trade["tx_hash"] = h
+        self.assertEqual(review_ioc_sequence(**d)["status"], "unverified")
+
+
+class TestArcusPattern(unittest.TestCase):
+    def inputs(self):
+        lighter = TestIocSequence.sequence()
+        orders = []
+        fills = []
+        for i, hedge in enumerate(sorted(lighter["orders"], key=lambda v: v["client_order_index"])):
+            for row in lighter["trades"]:
+                if row["ask_id" if hedge["is_ask"] else "bid_id"] == hedge["order_index"]:
+                    row["timestamp"] += i * 10_000
+            event = (_TIME + i * 10_000) * 1000
+            common = dict(
+                orderId=f"primary-{i}",
+                clientId=f"0x0000000000004000{1 + 3 * i:016x}",
+                marketId=3,
+                marketDisplayName="FAKE-USD",
+                side="BUY" if hedge["is_ask"] else "SELL",
+                price="10",
+            )
+            orders.append(
+                dict(
+                    common,
+                    originalSize="2",
+                    remainingSize="0",
+                    status="FILLED",
+                    createdAt=event - 100,
+                    updatedAt=event + 5,
+                    reduceOnly=hedge["reduce_only"],
+                )
+            )
+            for j in (1, 0):
+                fills.append(dict(common, tradeId=f"slice-{i}-{j}", size="1.0", role="MAKER", createdAt=event + j))
+        return dict(lighter=lighter, arcus_symbol="FAKE-USD", arcus_market=3, arcus_orders=orders, arcus_fills=fills)
+
+    def check(self, d, expected):
+        before = copy.deepcopy(d)
+        out = review_arcus_primary(**d)
+        self.assertEqual(d, before)
+        self.assertIs(out["primary_pattern"], expected)
+        self.assertTrue(all(type(v) is bool for k, v in out.items() if k != "status"))
+        self.assertFalse(
+            any(out[k] for k in ("process_tx_join", "live_authorized", "e4_credit", "provenance_verified"))
+        )
+        return out
+
+    def test_correspondence_reports_missing_flags_and_keeps_rows(self):
+        d = self.inputs()
+        out = self.check(d, True)
+        self.assertTrue(out["reduction_flags_present"])
+        self.assertFalse(out["extra_primary_fills"])
+        del d["arcus_orders"][0]["reduceOnly"]
+        d["arcus_orders"].reverse()
+        d["arcus_fills"].reverse()
+        self.assertFalse(self.check(d, True)["reduction_flags_present"])
+
+    def test_bad_identity_time_slice_and_unconfirmed_hedge(self):
+        for field, value in (
+            ("marketId", 4),
+            ("side", "BUY"),
+            ("clientId", "different"),
+            ("size", "0.5"),
+            ("price", "8"),
+            ("tradeId", "slice-0-0"),
+            ("createdAt", 0),
+            ("role", ""),
+            ("liquidation", {}),
+        ):
+            d = self.inputs()
+            d["arcus_fills"][0][field] = value
+            self.check(d, False)
+        for field, value in (
+            ("status", "OPEN"),
+            ("reduceOnly", True),
+            ("remainingSize", "1"),
+            ("marketDisplayName", "OTHER"),
+            ("createdAt", 1 + _TIME * 1000),
+        ):
+            d = self.inputs()
+            d["arcus_orders"][0][field] = value
+            self.check(d, False)
+        d = self.inputs()
+        d["lighter"]["transactions"].pop()
+        self.check(d, False)
+
+    def test_native_clocks_must_order_each_slice_without_slack(self):
+        for field, value in (("createdAt", _TIME * 1000 + 1), ("updatedAt", _TIME * 1000 - 101)):
+            d = self.inputs()
+            d["arcus_orders"][0][field] = value
+            self.assertTrue(self.check(d, False)["order_clock_conflict"])
+        for bad in (dict(cancelReason="MODIFIED"), dict(reduceOnly=0), dict(status="REJECTED")):
+            d = self.inputs()
+            d["arcus_orders"][0].update(bad)
+            self.assertFalse(self.check(d, False)["order_clock_conflict"])
+
+    def test_matching_does_not_select_a_favorable_client_id(self):
+        d = self.inputs()
+        other = dict(orderId="ambiguous", clientId="other-client")
+        d["arcus_orders"].append(dict(d["arcus_orders"][0], **other))
+        d["arcus_fills"].append(dict(d["arcus_fills"][0], **other, tradeId="extra", size="2"))
+        self.check(d, False)
+        for v in (d["arcus_orders"][-1], d["arcus_fills"][-1]):
+            v["createdAt"] -= 6_000_000
+        self.assertTrue(self.check(d, True)["extra_primary_fills"])
+
+    def test_distinct_sequential_namespace_and_hedge_gap(self):
+        for client in (
+            "a-0001-000000000002",
+            "0x00000000000040000000000000000002",
+            "0x00000000000140000000000000000004",
+        ):
+            d = self.inputs()
+            for v in d["arcus_orders"] + d["arcus_fills"]:
+                if v["orderId"] == "primary-1":
+                    v["clientId"] = client
+            self.check(d, False)
 
 
 if __name__ == "__main__":

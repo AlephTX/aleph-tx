@@ -58,6 +58,11 @@ publish top-five depth alongside BBO. Binance publishes a BBO reference feed.
   one-sided or crossed `l2Book`. An L2 update newer than depth and older
   than the latest `bbo` clears depth and preserves that BBO. An invalid
   `bbo` update clears only its own output.
+- The [Binance reader](../feeder/exchanges/binance.go) clears its BBOs
+  before the first dial and on disconnect. Within the same process,
+  reconnecting resets the per-stream update ID but retains both source
+  clocks per symbol. After a timestamped halt, the first usable quote
+  must explicitly report trading and advance both clocks past the halt.
 
 ## V2 event ABI
 
@@ -81,6 +86,14 @@ the generation is even before copying and unchanged afterwards. A
 concurrent write causes a retry. The reader checks the slot sequence
 against its expected position and raises an integrity alarm on overflow,
 a corrupt slot or a producer index reset. [Rust reader](../crates/aleph-shm/src/event.rs).
+
+`open_at_tail` requires a stable producer epoch and a published write
+index. If the writer stays busy for 64 attempts, opening returns
+`WouldBlock` so the caller can retry within its startup budget. On an
+existing reader, an unsuccessful `skip_to_end` retains the cursor and
+raises the integrity alarm. A restart during a read also raises the alarm.
+The reader adopts the new epoch only with a stable index, including when
+the ring appears empty.
 
 ## Recovery and verification
 

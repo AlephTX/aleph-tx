@@ -16,6 +16,13 @@ _IOC = "immediate-or-cancel"
 _POST = "post-only"
 _POLICIES = {("limit", _IOC), ("market", _IOC), ("limit", _POST), ("limit", "good-till-time")}
 _SIGNED = re.compile(r"signed_pre_send:coi=([1-9][0-9]{0,14});qty=([0-9.]+);price=([0-9.]+)")
+# Journal venue -> executable, telemetry route, expected service when present.
+# TradeXYZ is a mode of the Entropy executable, not a separate executable.
+_ROUTES = {
+    "arcus_x_lighter": ("arcus_lighter_basis", "arcus_lighter_basis", "aleph-tx-arcus-core-mu"),
+    "entropy_x_lighter": ("entropy_lighter_basis", "entropy_lighter_basis", "aleph-tx-entropy-lighter"),
+    "trade_xyz_x_lighter": ("entropy_lighter_basis", "trade_xyz_lighter_basis", "aleph-tx-xyz-lighter"),
+}
 
 
 def _require(ok):
@@ -173,12 +180,15 @@ def _session(s, o):
         _require(h["venue"] == "core" and h.get("context") is None)
     else:
         _require(h["track"] == "sequential_basis")
-        _require(h["venue"] in ("arcus_x_lighter", "trade_xyz_x_lighter", "entropy_x_lighter"))
+        _require(h["venue"] in _ROUTES)
         ctx = h["context"]
         _require(type(ctx) is dict and ctx["network"] == "mainnet")
         _scope(ctx, s["account_index"], s["market_id"])
         _require(not _flag(ctx["dry_run"]) and _flag(ctx["live_enabled"]))
         _require(_uint(ctx["lighter_rh_market_id"]) == s["market_id"])
+        if "arcus_symbol" in ctx:
+            primary, _, hedge = h["symbol"].partition("/")
+            _require(primary and hedge and primary == ctx["arcus_symbol"])
     return (
         _digest(s["binary_sha256"]),
         _digest(s["process_sha256"]),
@@ -255,15 +265,15 @@ def correlate(*, account, market, orders, trades, sources, creations):
     try:
         _require(_uint(account) > 0 and _uint(market) < 2**32)
         by_oid, totals, facts = _venue(account, market, orders, trades)
-        receipts, hashes = {}, set()
+        receipts, hash_owner = {}, {}
         for r in _rows(creations):
             _scope(r, account, market)
             oid = _uint(r["order_index"])
             tx, ms = _creation(r, by_oid[oid], totals[oid][2])
-            _require(oid not in receipts and tx not in hashes)
+            _require(oid not in receipts and tx not in hash_owner)
             receipts[oid] = tx, ms
-            hashes.add(tx)
-        candidates, intents, signers, joined, signed_hashes = set(), set(), {}, set(), set()
+            hash_owner[tx] = oid
+        candidates, intents, signers, joined, signed = set(), set(), {}, set(), {}
         for s in _rows(sources):
             _scope(s, account, market)
             oid = _uint(s["order_index"])
@@ -273,14 +283,21 @@ def correlate(*, account, market, orders, trades, sources, creations):
             intents.add((identity, client))
             _require(signers.setdefault(identity[1], identity) == identity)
             if tx is not None:
-                _require(tx not in signed_hashes)
-                signed_hashes.add(tx)
+                _require(hash_owner.setdefault(tx, oid) == oid)
+                signed[oid] = tx
             if oid in receipts:
                 expected, created = receipts[oid]
                 _require(when <= created)
                 if tx is not None:
                     _require(tx == expected)
                     joined.add(oid)
+        # A taker IOC's transaction hash, if available, can veto a match.
+        # Never substitute a fill for independent creation evidence. A maker
+        # can legitimately carry the counterparty's transaction hash.
+        for f in trades:
+            oid = f["ask_id"] if f["ask_account_id"] == account else f["bid_id"]
+            if oid in signed and by_oid[oid]["time_in_force"] == _IOC and "tx_hash" in f:
+                _require(_tx(f["tx_hash"]) == signed[oid])
         all_joined = (
             joined == by_oid.keys()
             and facts["all_client_ids_distinct"]
@@ -352,7 +369,7 @@ def correlate_taker_tx(*, account, market, order, trades, tx, expected_key_slot,
         q = tx.get("tx", tx)
         _require(type(q) is dict)
         if q is not tx:
-            _require(not any(k in tx for k in ("type", "status", "hash", "info", "api_key_index")))
+            _require(not any(k in tx for k in ("type", "status", "hash", "info", "api_key_index", "tx_type")))
         _require(_uint(q.get("code", 200)) == 200 and _uint(q["type"]) == 14 and _uint(q["status"]) == 3)
         _require(_uint(q.get("tx_type", 14)) == 14)
         _scope(q, account, market)
@@ -382,8 +399,9 @@ def correlate_taker_tx(*, account, market, order, trades, tx, expected_key_slot,
             ("order_index", order["order_index"]),
             ("client_order_index", info["ClientOrderIndex"]),
         ):
-            if k in q:
-                _require(_uint(q[k]) == v)
+            for layer in (tx, q):
+                if k in layer:
+                    _require(_uint(layer[k]) == v)
         return dict(
             facts,
             status="diagnostic_only",
@@ -393,3 +411,336 @@ def correlate_taker_tx(*, account, market, order, trades, tx, expected_key_slot,
         )
     except (ValueError, TypeError, LookupError, ArithmeticError, AttributeError, RecursionError):
         return dict(facts, status="unverified")
+
+
+def _index(rows, key):
+    indexed = {}
+    for row in _rows(rows):
+        value = _uint(row[key])
+        _require(value not in indexed)
+        indexed[value] = row
+    return indexed
+
+
+def _check_process(process, sources, account, market):
+    """Bind an independently retained launch and coverage interval to every journal entry."""
+    _require(type(process) is dict)
+    _scope(process, account, market)
+    _require(process["account_index"] == account and process["market_id"] == market and process["chain_id"] == 304)
+    program, route, unit = _ROUTES[process["journal_venue"]]
+    _require(process["binary_name"] == program and process["systemd_unit"] in (None, unit))
+    _require(process["binary_sha256"] != process["process_sha256"])
+    start, through = _uint(process["started_at_ms"]), _uint(process["through_ms"])
+    _require(10**12 <= start <= through < 10**13)
+    for s in sources:
+        for k in ("binary_sha256", "process_sha256", "started_at_ms"):
+            _require(process[k] == s[k])
+        _require(s["session"]["venue"] == process["journal_venue"])
+        # Older runners reused the Entropy label for XYZ and Arcus. Require
+        # the configured primary's syntax as well as the journal's label.
+        primary = s["session"]["context"]["arcus_symbol"]
+        if route == "arcus_lighter_basis":
+            _require(re.fullmatch(r"[A-Za-z0-9_-]+", primary))
+        else:
+            prefix = "io:" if route == "entropy_lighter_basis" else "xyz:"
+            _require(primary.startswith(prefix) and len(primary) > len(prefix))
+        for event in ("session", "pending", "signed", "submitted", "terminal"):
+            if event in s:
+                _require(start <= s[event]["journal_ns"] // 10**6 <= through)
+    return route
+
+
+def _check_telemetry(telemetry, process, route, sources, fills, account, market):
+    """Cross-check native basis fills. A shared account observation cannot stand in for a send."""
+    h = telemetry["session"]
+    _require(h["network"] == "mainnet" and h["exchange"] == route)
+    _require(h["hedge_account"] == str(account) and h["hedge_market_id"] == str(market))
+    # The native Entropy telemetry route does not set an expected cgroup.
+    _require(h["systemd_unit"] == (None if route == "entropy_lighter_basis" else process["systemd_unit"]))
+    sid = process["telemetry_session_id"]
+    _require(type(sid) is str and 0 < len(sid) <= 128 and sid.strip() == sid and h["session_id"] == sid)
+    _require(process["started_at_ms"] <= _uint(h["started_ms"]) <= process["through_ms"])
+    seen = set()
+    for f in _rows(telemetry["fills"]):
+        _require(f["session_id"] == sid and f["network"] == h["network"])
+        _require(f["venue"] == "lighter" and f["leg"] == "hedge" and f["evidence_source"] == "lighter_ws_fills")
+        _require(f["account_id"] == str(account) and f["market_id"] == str(market))
+        _require(h["started_ms"] <= _uint(f["ts_ms"]) <= process["through_ms"])
+        _require(f["order_id_source"] == "venue_order_index")
+        _require(f.get("venue_order_id", f["order_id"]) == f["order_id"])
+        _require(_uint(f.get("integrity_conflict", 0)) == 0 and f.get("duplicate_of") is None)
+        fill = fills[f["trade_id"]]
+        _require(f["trade_id"] not in seen)
+        seen.add(f["trade_id"])
+        ask = fill["ask_account_id"] == account
+        oid = fill["ask_id"] if ask else fill["bid_id"]
+        sender = sources[oid]
+        _require(sender["session"]["context"]["arcus_symbol"] == h["symbol"])
+        _require(f["ts_ms"] >= sender["signed"]["journal_ns"] // 10**6)
+        _require(f["order_id"] == str(oid) and f["client_order_id"] == sender["pending"]["client_id"])
+        _require(f["side"] == ("sell" if ask else "buy"))
+        for k in ("price", "size"):
+            _require(_amount(f[k]) == _amount(fill[k]))
+    _require(seen == fills.keys())
+
+
+def correlate_taker_sender(
+    *, account, market, orders, trades, sources, creations, transactions, process, telemetry=None
+):
+    """Check a complete Core taker suffix against a single independently scoped sender.
+
+    No path attribution is inferred from a binary name or a signing slot. A
+    caller may also supply native session-scoped fills as a further cross-check.
+    Never report raw identifiers, even for a failed partial join.
+    """
+    blocked = dict(live_authorized=False, origin_strategy_verified=False, provenance_verified=False)
+    try:
+        result = correlate(
+            account=account, market=market, orders=orders, trades=trades, sources=sources, creations=creations
+        )
+        _require(result["single_process_join"] and result["all_taker"])
+        route = _check_process(process, sources, account, market)
+        receipts = _index(creations, "order_index")
+        queries = _index(transactions, "order_index")
+        _require(queries.keys() == receipts.keys())
+        orders_by_id = _index(orders, "order_index")
+        groups = {oid: [] for oid in orders_by_id}
+        for f in trades:
+            oid = f["ask_id"] if f["ask_account_id"] == account else f["bid_id"]
+            groups[oid].append(f)
+        # SequentialBasisEngine increments its local intent ID across both
+        # legs. Each client has one IOC lane and allocates increasing COIs.
+        # Missing unfilled attempts can leave gaps in all three sequences.
+        senders = _index(sources, "order_index")
+        ioc_slots = set()
+        last_coi, last_nonce = 0, -1
+        for oid in sorted(groups, key=lambda k: senders[k]["pending"]["client_id"]):
+            group = groups[oid]
+            _require(queries[oid].keys() == {"order_index", "tx"})
+            tx = queries[oid]["tx"]
+            check = correlate_taker_tx(
+                account=account,
+                market=market,
+                order=orders_by_id[oid],
+                trades=group,
+                tx=tx,
+                expected_key_slot=process["expected_key_slot"],
+                price_decimals=process["price_decimals"],
+                size_decimals=process["size_decimals"],
+            )
+            _require(check["taker_tx_matched"] and check["expected_slot_match"])
+            q = tx.get("tx", tx)
+            creation = receipts[oid]
+            _require(_tx(q["hash"]) == _tx(creation["tx_hash"]))
+            info = _json_object(q["info"])
+            _require(info["Nonce"] == creation["nonce"])
+            ioc_slots.add(q["api_key_index"])
+            _require(len(ioc_slots) == 1)
+            _require(last_nonce < info["Nonce"] < 2**63 and last_coi < info["ClientOrderIndex"])
+            last_coi, last_nonce = info["ClientOrderIndex"], info["Nonce"]
+            _require(0 < info["Price"] < 2**31 and 0 < info["BaseAmount"] < 2**63)
+            # The sequential runners sign IOC with explicit zero expiry
+            # (order_wire_policy). A generic taker match alone cannot bind
+            # a missing or conflicting expiry to these particular senders.
+            _require(orders_by_id[oid]["time_in_force"] == _IOC and _uint(info["OrderExpiry"]) == 0)
+            if "api_key_index" in creation:
+                _require(_slot(creation["api_key_index"]) == q["api_key_index"])
+        if telemetry is not None:
+            _check_telemetry(
+                telemetry,
+                process,
+                route,
+                senders,
+                {str(f["trade_id"]): f for f in trades},
+                account,
+                market,
+            )
+        return dict(blocked, status="diagnostic_only", process_tx_join=True, telemetry_join=telemetry is not None)
+    except (ValueError, TypeError, LookupError, ArithmeticError, AttributeError, RecursionError):
+        return dict(blocked, status="unverified", process_tx_join=False, telemetry_join=False)
+
+
+def review_ioc_sequence(
+    *, account, market, orders, trades, transactions, expected_key_slot, price_decimals, size_decimals
+):
+    """Check necessary conditions for a single, fixed Core IOC client.
+
+    For the reviewed arcus_rh_turnover build the canary sends non-reducing
+    hedge IOCs, then on error may send reduce-only IOCs after loop exit.
+    A separate flatten command sends only reduce-only IOCs. A mixed suffix
+    can still span instances, programs or releases. No result identifies a
+    sender. Callers must independently bind the complete venue observations.
+    """
+    blocked = dict(
+        single_client_sequence=False,
+        turnover_exit_conflict=False,
+        origin_strategy_verified=False,
+        provenance_verified=False,
+        live_authorized=False,
+    )
+    try:
+        _require(_uint(account) > 0 and _uint(market) < 2**32)
+        by_oid, _, facts = _venue(account, market, orders, trades)
+        _require(facts["all_client_ids_distinct"] and facts["all_taker"])
+        queries = _index(transactions, "order_index")
+        _require(queries.keys() == by_oid.keys())
+        groups = {oid: [] for oid in by_oid}
+        for f in trades:
+            groups[f["ask_id"] if f["ask_account_id"] == account else f["bid_id"]].append(f)
+        hashes, slots = set(), set()
+        nonce, monotone, seen_reduce, later_hedge = -1, True, False, False
+        for order in sorted(orders, key=lambda o: o["client_order_index"]):
+            oid = order["order_index"]
+            _require(order["type"] == "limit" and order["time_in_force"] == _IOC)
+            _require(queries[oid].keys() == {"order_index", "tx"})
+            tx = queries[oid]["tx"]
+            matched = correlate_taker_tx(
+                account=account,
+                market=market,
+                order=order,
+                trades=groups[oid],
+                tx=tx,
+                expected_key_slot=expected_key_slot,
+                price_decimals=price_decimals,
+                size_decimals=size_decimals,
+            )
+            _require(matched["taker_tx_matched"] and matched["expected_slot_match"])
+            q = tx.get("tx", tx)
+            h = _tx(q["hash"])
+            _require(h not in hashes)
+            hashes.add(h)
+            slots.add(q["api_key_index"])
+            info = _json_object(q["info"])
+            _require(_uint(info["OrderExpiry"]) == 0 and info["Nonce"] < 2**63)
+            _require(0 < info["Price"] < 2**31 and 0 < info["BaseAmount"] < 2**63)
+            monotone &= nonce < info["Nonce"]
+            nonce = info["Nonce"]
+            later_hedge |= seen_reduce and not order["reduce_only"]
+            seen_reduce |= order["reduce_only"]
+        consistent = monotone and len(slots) == 1
+        return dict(
+            blocked,
+            status="diagnostic_only",
+            multiple_orders=len(orders) > 1,
+            one_ioc_slot=len(slots) == 1,
+            single_client_sequence=consistent,
+            turnover_exit_conflict=consistent and later_hedge,
+        )
+    except (ValueError, TypeError, LookupError, ArithmeticError, AttributeError, RecursionError):
+        return dict(blocked, status="unverified")
+
+
+class _OrderClockConflict(ValueError):
+    """An order cannot establish the time of its own fills."""
+
+
+def _arcus_groups(rows, fills, mid, symbol):
+    """Join retained Arcus slices to their orders without trusting input order."""
+    orders, groups, trades = {}, {}, set()
+    for batch, is_fill in ((rows, False), (fills, True)):
+        for r in _rows(batch):
+            _require(_uint(r["marketId"]) == mid and r["marketDisplayName"] == symbol)
+            _require(r["side"] in ("BUY", "SELL") and r.get("liquidation") is None)
+            oid = r["orderId"]
+            _require(type(oid) is str and 0 < len(oid) <= 128)
+            if not is_fill:
+                _require(oid not in orders and r.get("status") in ("CANCELED", "FILLED"))
+                _require("MODIF" not in str(r.get("cancelReason", "")).upper())
+                _require(r.get("rejectionReason") is None and _amount(r["price"]) > 0)
+                if "reduceOnly" in r:
+                    _flag(r["reduceOnly"])
+                start, end = _uint(r["createdAt"]), _uint(r["updatedAt"])
+                _require(10**15 <= start < 10**16 and 10**15 <= end < 10**16)
+                if start > end:
+                    raise _OrderClockConflict
+                orders[oid] = r
+                continue
+            tid = r["tradeId"]
+            _require(type(tid) is str and 0 < len(tid) <= 128 and tid not in trades)
+            trades.add(tid)
+            order = orders[oid]
+            _require(r["clientId"] == order["clientId"] and r["side"] == order["side"])
+            _require(r["role"] in ("MAKER", "TAKER"))
+            price, limit = _amount(r["price"]), _amount(order["price"])
+            _require(min(price, limit) > 0 and (price <= limit if r["side"] == "BUY" else price >= limit))
+            ts, size = _uint(r["createdAt"]), _amount(r["size"])
+            _require(10**15 <= ts < 10**16 and size > 0)
+            if not order["createdAt"] <= ts <= order["updatedAt"]:
+                raise _OrderClockConflict
+            if "reduceOnly" in r:
+                _require(_flag(r["reduceOnly"]) == order["reduceOnly"])
+            first, last, total = groups.get(oid, (ts, ts, Fraction(0)))
+            groups[oid] = min(first, ts), max(last, ts), total + size
+    for oid, order in orders.items():
+        initial, left = _amount(order["originalSize"]), _amount(order["remainingSize"])
+        _require(initial > 0 and initial - left == (groups[oid][2] if oid in groups else 0))
+        _require(order["status"] == "CANCELED" or not left)
+    return orders, groups
+
+
+def review_arcus_primary(*, lighter, arcus_market, arcus_symbol, arcus_orders, arcus_fills):
+    """Inspect a single independently scoped market on each side. Never identify a process.
+
+    Match each Core IOC to a unique opposite Arcus order by exact executed
+    quantity and a fixed five-second lookback. Keep unrelated rows in the
+    input. Test client namespace only after matching so it cannot break ties.
+    """
+    blocked = dict(
+        primary_pattern=False,
+        order_clock_conflict=False,
+        process_tx_join=False,
+        provenance_verified=False,
+        live_authorized=False,
+        e4_credit=False,
+    )
+    try:
+        sequence = review_ioc_sequence(**lighter)
+        _require(sequence["single_client_sequence"] and sequence["multiple_orders"])
+        _, totals, facts = _venue(lighter["account"], lighter["market"], lighter["orders"], lighter["trades"])
+        _require(
+            all(
+                facts[k]
+                for k in ("all_regular_trades", "all_fill_client_ids_matched", "all_client_ids_in_current_range")
+            )
+        )
+        _require(_uint(arcus_market) < 2**16 and re.fullmatch(r"[A-Za-z0-9_-]+", arcus_symbol))
+        orders, groups = _arcus_groups(arcus_orders, arcus_fills, arcus_market, arcus_symbol)
+        used, namespaces = set(), set()
+        previous_seq, previous_time = -1, -1
+        flags_available = True
+        for hedge in sorted(lighter["orders"], key=lambda o: o["client_order_index"]):
+            stamp = totals[hedge["order_index"]][2]
+            _require(previous_time < stamp)
+            previous_time = stamp
+            side = "BUY" if hedge["is_ask"] else "SELL"
+            qty = _amount(hedge["initial_base_amount"])
+            (oid,) = [
+                k
+                for k, (first, last, size) in groups.items()
+                if orders[k]["side"] == side and size == qty and stamp - 5000 <= first // 1000 <= last // 1000 <= stamp
+            ]
+            _require(oid not in used)
+            used.add(oid)
+            primary = orders[oid]
+            cid = primary["clientId"]
+            _require(re.fullmatch(r"0x[0-9a-f]{12}4[0-9a-f]{19}", cid))
+            _require(sum(row.get("clientId") == cid for row in orders.values()) == 1)
+            namespaces.add(cid[:18])
+            seq = int(cid[18:], 16)
+            _require(len(namespaces) == 1 and previous_seq + 2 <= seq)
+            previous_seq = seq
+            if "reduceOnly" in primary:
+                _require(_flag(primary["reduceOnly"]) == hedge["reduce_only"])
+            else:
+                flags_available = False
+        return dict(
+            blocked,
+            status="diagnostic_only",
+            primary_pattern=True,
+            extra_primary_fills=len(used) != len(groups),
+            reduction_flags_present=flags_available,
+        )
+    except _OrderClockConflict:
+        return dict(blocked, status="unverified", order_clock_conflict=True)
+    except (ValueError, LookupError, TypeError, ArithmeticError, AttributeError, RecursionError):
+        return dict(blocked, status="unverified")

@@ -24,6 +24,9 @@ SCHEMA = "pair_basis_e4_witness_v1"
 HEADER = struct.Struct("!4sQQQQBBBBBBH")
 GET, POST = 1, 2
 UNBOUND, PLACEMENT, RECEIPT = 0, 1, 2
+# One physical order_once per entry in ARCUS_RECEIPT_POLL_BACKOFF_MS.
+# A post-gap recovery is accounted for separately.
+DIRECT_BACKOFF_MS = (0, 35, 75, 150, 300, 500)
 
 
 class Witness(NamedTuple):
@@ -115,23 +118,33 @@ def compare(record: dict, start: int, end: int, attempts: dict) -> dict:
 
     # Start times can differ between receivers. Retain requests pending at
     # startup as context. A pending response crossing the stop is a gap.
-    pending = {seq for channel in (first, second) for seq, row in channel.items()
-               if row.attempt_ns < start <= row.observed_ns}
-    late_429 = {seq for channel in (first, second) for seq, row in channel.items()
-                if row.attempt_ns > end and row.status == 429}
+    pending = {
+        seq for channel in (first, second) for seq, row in channel.items() if row.attempt_ns < start <= row.observed_ns
+    }
+    late_429 = {
+        seq for channel in (first, second) for seq, row in channel.items() if row.attempt_ns > end and row.status == 429
+    }
     headers = {seq: row for seq, row in first.items() if start <= row.attempt_ns <= end}
     events = {seq: row for seq, row in second.items() if start <= row.attempt_ns <= end}
     expected = {seq for seq, (_, kind) in attempts.items() if orders.meter.wire.KINDS[kind][0] == "arcus"}
     require(set(headers) == set(events) == expected)
-    counts = dict(matching_headers=len(events), pending_at_stop=len(pending), late_429=len(late_429),
-                  http_carry_in=sum(r.attempt_ns < record["http"]["start_ns"] for r in first.values()),
-                  witness_carry_in=sum(r.attempt_ns < record["witness"]["start_ns"] for r in second.values()),
-                  same_runner=True, third_party_verified=False)
+    counts = dict(
+        matching_headers=len(events),
+        pending_at_stop=len(pending),
+        late_429=len(late_429),
+        http_carry_in=sum(r.attempt_ns < record["http"]["start_ns"] for r in first.values()),
+        witness_carry_in=sum(r.attempt_ns < record["witness"]["start_ns"] for r in second.values()),
+        same_runner=True,
+        third_party_verified=False,
+    )
     for scope in ("placement", "receipt", "unbound"):
         counts[scope] = counts[scope + "_429"] = 0
     last_lookup: dict[int, Witness] = {}
+    polls: dict[int, int] = {}
     recovery: dict[int, Witness] = {}
-    for seq, row in events.items():
+    # AE46 and AE47 may arrive out of dispatch order. The IOC poller
+    # awaits each order_once for a given placement before starting another.
+    for seq, row in sorted(events.items()):
         require(attempts[seq] == (row.attempt_ns, row.kind) and row.observed_ns <= end)
         require(headers[seq] == http.Response(seq, row.attempt_ns, row.observed_ns, row.kind, row.endpoint, row.status))
         if _scope(row, events, groups, begin, cancel):
@@ -141,16 +154,37 @@ def compare(record: dict, start: int, end: int, attempts: dict) -> dict:
             recovery[row.parent_seq] = row
         elif row.scope == RECEIPT:
             last = last_lookup.get(row.parent_seq)
-            if last is None or last.seq < seq:
-                last_lookup[row.parent_seq] = row
+            index = polls.get(row.parent_seq, 0)
+            require(index < len(DIRECT_BACKOFF_MS), "direct_receipt_poll_limit")
+            require(last is None or last.observed_ns <= row.attempt_ns, "overlapping_receipt_polls")
+            # ArcusInfo::decode_order maps 404 to an absent order. The IOC
+            # classifier retries 408 but stops on every other client error.
+            # A later 200 cannot repair an impossible direct poll sequence.
+            if last is not None:
+                require(not 400 <= last.status < 500 or last.status in (404, 408), "poll_after_client_error")
+                # Linux runner CLOCK_MONOTONIC, never the receivers' clocks.
+                # The poller sleeps after reading the body, hence the header
+                # only supplies a necessary lower bound on the next attempt.
+                wait_ns = DIRECT_BACKOFF_MS[index] * 1_000_000
+                require(row.attempt_ns - last.observed_ns >= wait_ns, "early_direct_receipt_poll")
+            polls[row.parent_seq] = index + 1
+            last_lookup[row.parent_seq] = row
         category = ("unbound", "placement", "receipt")[row.scope]
         counts[category] += 1
         if row.status == 429:
             counts[category + "_429"] += 1
+    # AE46 and AE47 witness headers. The supervisor can still report a body
+    # timeout on that precise GET. Do not fall back to an earlier receipt
+    # or confuse the GET with its parent placement.
+    timed_out = {natural(f["seq"]) for f in record.get("faults", ()) if f["outcome"] == "timeout"}
+
+    def complete(receipt: Witness | None) -> bool:
+        return receipt is not None and receipt.seq not in timed_out and http.may_prove_full_read(receipt.status)
+
     # The live Arcus IOC path cannot report a synchronous positive fill
     # from the POST alone. The receipt lookup must belong to that placement.
     counts["direct_fills_without_receipt"] = sum(
-        seq not in last_lookup or not http.may_prove_full_read(last_lookup[seq].status)
+        not complete(last_lookup.get(seq))
         for seq, group in groups.items()
         if group[0][4] == 12 and group[-1][1] == 5 and group[-1][8] > 0
     )
@@ -161,7 +195,7 @@ def compare(record: dict, start: int, end: int, attempts: dict) -> dict:
     # a header arrived earlier, no acknowledged order ID survives phase 3.
     counts["deadline_recovery_reads"] = sum(groups[seq][1][1] == 3 for seq in recovery)
     counts["recoveries_without_receipt"] = sum(
-        seq not in recovery or not http.may_prove_full_read(recovery[seq].status)
+        not complete(recovery.get(seq))
         for seq, group in groups.items()
         if group[0][4] == 12 and group[-1][1] == 6 and group[1][1] in (2, 3)
     )
@@ -174,8 +208,8 @@ def _receive(listener: socket.socket, pid: int, uid: int, start: int) -> dict:
     return dict(received_ns=received, frame_hex=data.hex())
 
 
-def collect(path: Path, seconds: int, output: Path) -> dict:
-    return http._collect(path, seconds, output, schema=SCHEMA, receive=_receive, witness=True)
+def collect(path: Path, seconds: int, output: Path, *, full_window: bool = False) -> dict:
+    return http._collect(path, seconds, output, schema=SCHEMA, receive=_receive, witness=True, full_window=full_window)
 
 
 if __name__ == "__main__":

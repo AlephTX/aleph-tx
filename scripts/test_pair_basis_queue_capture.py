@@ -108,6 +108,18 @@ def pack(rows):
     return b"".join(map(encoded, rows))
 
 
+def sequenced_market(s):
+    rows = frames(s, "market")
+    for index, row in enumerate(rows[1:-1], 1):
+        frame = row["frame"]
+        if frame["channel"] == "l2Orderbook":
+            frame["contents"].update(lastSequenceId=index * 3, globalSequenceId=index * 10)
+        else:
+            for item in frame["contents"]:
+                item["sequenceNumber"] = index * 10
+    return rows
+
+
 @unittest.skipUnless(importlib.util.find_spec("cryptography"), "optional external signature library")
 class QueueCapture(unittest.TestCase):
     def fixture(self, arc=False, controlled=False, *, short=False):
@@ -235,6 +247,273 @@ class QueueCapture(unittest.TestCase):
             capture.capture(s.folder, s.registration, s.authority, role, io.BytesIO(data))
         self.assertFalse((s.folder / f"{role}.jsonl").exists())
         self.assertFalse((s.folder / f"{role}.unsigned.json").exists())
+
+    def test_hl_execution_contradictions_cannot_be_stripped_from_a_batch(self):
+        for role, changes in (
+            ("orders", dict(reduceOnly=False)),
+            ("orders", dict(tif="Ioc")),
+            ("orders", dict(isTrigger=True)),
+            ("orders", dict(orderType="Market")),
+            ("fills", dict(dir="Open Long")),
+            ("fills", dict(dir="Close Long")),
+            ("fills", dict(liquidation={"method": "market"})),
+            ("fills", dict(twapId=3)),
+            ("fills", dict(startPosition="0")),
+            ("fills", dict(startPosition="1")),
+            ("fills", dict(startPosition="-0.9999999999999999999999999999999999999")),
+        ):
+            with self.subTest(role=role, changes=changes):
+                s = self.fixture()
+                rows = frames(s, role)
+                data = rows[1]["frame"]["data"]
+                target = data[0]["order"] if role == "orders" else data["fills"][0]
+                target.update(changes)
+                self.blocked(s, role, pack(rows))
+        for envelope in (False, True):
+            s = self.fixture()
+            rows = frames(s, "fills")
+            frame = rows[1]["frame"]
+            (frame if envelope else frame["data"])["crossed"] = True
+            self.blocked(s, "fills", pack(rows))
+
+    def test_hl_valid_reductions_preserve_no_position_or_surplus_fields(self):
+        s = self.fixture()
+        order = frames(s, "orders")[1]
+        order["frame"]["data"][0]["order"].update(reduceOnly=True, tif="Alo", orderType="Limit")
+        self.assertEqual(list(capture._project(order)), [s.rows["orders"][0]["data"]])
+        row = frames(s, "fills")[1]
+        first = row["frame"]["data"]["fills"][0]
+        first.update(dir="Close Short", startPosition="-1", liquidation=None)
+        self.assertEqual(list(capture._project(row)), [s.rows["fills"][0]["data"]])
+        first.update(side="A", dir="Close Long", startPosition="1.00")
+        (event,) = capture._project(row)
+        self.assertEqual(event["raw"]["side"], "A")
+        self.assertNotIn("startPosition", event["raw"])
+        first.update(startPosition="-1")
+        with self.assertRaises(ValueError):
+            list(capture._project(row))
+
+    def test_arcus_private_counters_survive_signing_and_are_checked_by_channel(self):
+        with TemporaryDirectory() as d:
+            fixture = Synthetic(Path(d).resolve(), arcus=True)
+            for role, base in (("orders", 500), ("fills", 70)):
+                for i, record in enumerate(fixture.rows[role]):
+                    row = native(record)
+                    frame = row["frame"]
+                    payload = frame["contents"]
+                    target = payload if role == "orders" else payload["fills"][0]
+                    target["sequenceNumber"] = str(base + i * 2)
+                    frame["sequenceNumber"] = base + 2 * (i // 2 + 1) * 2
+                    (record["data"],) = capture._project(row)
+                    self.assertEqual(record["data"]["native_seq"], base + i * 2)
+                    self.assertEqual(record["data"]["batch_seq"], frame["sequenceNumber"])
+            fixture.prepare()
+            self.assertEqual(fixture.run()["status"], "FROZEN_DIAGNOSTICS_ONLY")
+            for role, stage in (("orders", "terminal_source_gap"), ("fills", "fill_source_gap")):
+                data = fixture.rows[role][2]["data"]
+                for field in ("native_seq", "batch_seq"):
+                    original = data.pop(field)
+                    for change in (None, 1, True, 2**64):
+                        with self.subTest(role=role, field=field, change=change):
+                            if change is not None:
+                                data[field] = change
+                            fixture.prepare()
+                            report = fixture.run()
+                            self.assertFalse(report["phases"])
+                            self.assertIn(stage, report["gaps"])
+                    data[field] = original
+
+    def test_arcus_private_counter_faults_never_get_a_proposal(self):
+        for role in ("orders", "fills"):
+            for fault in ("rollback", "missing", "bool", "overflow", "mixed", "invalid_batch"):
+                with self.subTest(role=role, fault=fault):
+                    s = self.fixture(arc=True)
+                    rows = frames(s, role)
+                    for n, row in enumerate(rows[1:-1], 10):
+                        frame = row["frame"]
+                        payload = frame["contents"]
+                        group = [payload] if role == "orders" else payload["fills"]
+                        for item in group:
+                            item["sequenceNumber"] = n
+                        frame["sequenceNumber"] = n
+                    frame = rows[2]["frame"]
+                    payload = frame["contents"]
+                    item = payload if role == "orders" else payload["fills"][0]
+                    if fault == "missing":
+                        del item["sequenceNumber"]
+                    elif fault == "mixed":
+                        frame["lastSequenceId"] = 100
+                    elif fault == "invalid_batch":
+                        frame["sequenceNumber"] = 2
+                    else:
+                        item["sequenceNumber"] = {"rollback": "1", "bool": True, "overflow": 2**64}[fault]
+                    self.blocked(s, role, pack(rows))
+
+    def test_arcus_market_header_and_book_must_match_the_roster(self):
+        with TemporaryDirectory() as d:
+            fixture = Synthetic(Path(d).resolve(), arcus=True)
+            record = fixture.rows["market"][0]
+            event = native(record)
+            frame = event["frame"]
+            payload = frame["contents"]
+            for mid in (42, 43):
+                payload.update(marketId=mid, marketDisplayName="P0")
+                (record["data"],) = capture._project(event)
+                fixture.prepare()
+                report = fixture.run()
+                if mid == 42:
+                    self.assertEqual(report["status"], "FROZEN_DIAGNOSTICS_ONLY")
+                else:
+                    self.assertIn("market_source_gap", report["gaps"])
+                    self.assertFalse(report["phases"])
+            for index in (0, 2):
+                for changes in (
+                    dict(market="P1"),
+                    dict(marketDisplayName="P1"),
+                    dict(marketId=43),
+                    dict(marketId=True),
+                ):
+                    event = native(fixture.rows["market"][index])
+                    frame = event["frame"]
+                    if index == 0:
+                        frame["contents"]["marketId"] = 42
+                    frame.update(changes)
+                    with self.assertRaises(ValueError):
+                        list(capture._project(event))
+
+    def test_arcus_private_market_must_agree_with_dispatch_after_signing(self):
+        for role, stage in (("orders", "terminal_source_gap"), ("fills", "fill_source_gap")):
+            for layer in ("row", "frame"):
+                with self.subTest(role=role, layer=layer), TemporaryDirectory() as d:
+                    fixture = Synthetic(Path(d).resolve(), arcus=True)
+                    record = fixture.rows[role][0]
+                    event = native(record)
+                    frame = event["frame"]
+                    payload = frame["contents"]
+                    target = payload if role == "orders" else payload["fills"][0]
+                    for name in ("P0", "P1"):
+                        if layer == "row":
+                            target["marketDisplayName"] = name
+                        else:
+                            frame["market"] = name
+                        (record["data"],) = capture._project(event)
+                        fixture.prepare()
+                        report = fixture.run()
+                        if name == "P0":
+                            self.assertEqual(report["status"], "FROZEN_DIAGNOSTICS_ONLY")
+                        else:
+                            self.assertFalse(report["phases"])
+                            self.assertIn(stage, report["gaps"])
+                    frame["marketId"] = 43
+                    with self.assertRaises(ValueError):
+                        list(capture._project(event))
+
+    def test_arcus_trade_cannot_relabel_a_dispatched_market_id(self):
+        with TemporaryDirectory() as d:
+            fixture = Synthetic(Path(d).resolve(), arcus=True)
+            trade = next(r["data"] for r in fixture.rows["market"] if r["data"]["kind"] == "trade")
+            trade["market"] = trade["raw"]["marketDisplayName"] = "P1"
+            fixture.prepare()
+            report = fixture.run()
+            self.assertFalse(report["phases"])
+            self.assertIn("market_source_gap", report["gaps"])
+
+    def test_arcus_inconsistent_reductions_never_become_maker_labels(self):
+        for fields in (
+            dict(liquidation={"method": "ADL", "liquidatedUser": "SENSITIVE"}),
+            dict(positionEffect="OPEN_LONG"),
+            dict(positionEffect="CLOSE_LONG"),
+            dict(reduceOnly=False),
+            dict(timeInForce="IOC"),
+            dict(rejectionReason="MODIFY_SIZE_ALREADY_FILLED"),
+            dict(cancelReason="MODIFY_CANCELED"),
+            dict(status="REJECTED"),
+            dict(state="CANCELED"),
+            dict(originalSize="0.5"),
+            dict(originalSize="2", remainingSize="1.01"),
+            dict(remainingSize="-0.1"),
+        ):
+            with self.subTest(fields=fields.keys()):
+                s = self.fixture(arc=True)
+                rows = frames(s, "fills")
+                rows[1]["frame"]["contents"]["fills"][0].update(fields)
+                self.blocked(s, "fills", pack(rows))
+
+    def test_arcus_only_unambiguous_order_actions_can_label_admission(self):
+        for index, fields in (
+            (1, dict(positionEffect="CLOSE_SHORT")),
+            (2, dict(rejectionReason="MODIFY_SIZE_ALREADY_FILLED")),
+            (4, dict(positionEffect="OPEN_LONG")),
+            (6, dict(liquidation={"method": "LIQUIDATION"})),
+            (7, dict(rejectionReason="ORDER_NOT_FOUND_FOR_CANCEL")),
+            (7, dict(rejectionReason="DUPLICATE_CLIENT_ID")),
+        ):
+            with self.subTest(index=index, fields=fields):
+                s = self.fixture(arc=True)
+                rows = frames(s, "orders")
+                rows[index]["frame"]["contents"].update(fields)
+                self.blocked(s, "orders", pack(rows))
+
+    def test_arcus_private_metadata_cannot_be_hidden_by_a_wrapper(self):
+        for role, field, value in (
+            ("orders", "rejectionReason", "ORDER_NOT_FOUND_FOR_MODIFY"),
+            ("orders", "status", "REJECTED"),
+            ("orders", "clientId", "other-client"),
+            ("fills", "role", "TAKER"),
+            ("fills", "status", "REJECTED"),
+            ("fills", "orderId", "other-order"),
+            ("fills", "side", "SELL"),
+            ("fills", "order", {"status": "REJECTED"}),
+            ("fills", "liquidation", {"method": "ADL"}),
+            ("fills", "remainingSize", "999"),
+            ("fills", "positionEffect", "OPEN_LONG"),
+        ):
+            for envelope in (False, True):
+                with self.subTest(role=role, field=field, envelope=envelope):
+                    s = self.fixture(arc=True)
+                    rows = frames(s, role)
+                    frame = rows[1]["frame"]
+                    if role == "orders":
+                        frame["contents"] = dict(orders=[frame["contents"]])
+                    (frame if envelope else frame["contents"])[field] = value
+                    self.blocked(s, role, pack(rows))
+
+    def test_arcus_batch_members_cannot_merge_order_and_fill_records(self):
+        for role, fields in (
+            ("orders", dict(tradeId="other-trade")),
+            ("orders", dict(role="TAKER")),
+            ("fills", dict(order={"status": "REJECTED"})),
+            ("fills", dict(fills=[{"role": "TAKER"}])),
+        ):
+            with self.subTest(role=role, fields=fields.keys()):
+                s = self.fixture(arc=True)
+                rows = frames(s, role)
+                frame = rows[1]["frame"]
+                if role == "orders":
+                    frame["contents"] = dict(orders=[frame["contents"]])
+                frame["contents"][role][0].update(fields)
+                self.blocked(s, role, pack(rows))
+
+    def test_arcus_optional_fill_quantities_survive_projection_without_metadata(self):
+        s = self.fixture(arc=True)
+        rows = frames(s, "fills")
+        first = rows[1]["frame"]["contents"]["fills"][0]
+        first.update(originalSize="2", remainingSize="1", positionEffect="CLOSE_SHORT", liquidation=None)
+        second, third = rows[2]["frame"]["contents"]["fills"]
+        second.update(originalSize="2.00", remainingSize="1.5")
+        third.update(remainingSize="0")
+        self.assertEqual(self.pipe(s, "fills", pack(rows)).returncode, 0)
+        saved = (s.folder / "fills.jsonl").read_bytes()
+        self.assertNotIn(b"SENSITIVE", saved)
+        self.assertNotIn(b"liquidation", saved)
+        raw = [json.loads(line)["data"]["raw"] for line in saved.splitlines()]
+        self.assertEqual(raw[0]["originalSize"], "2")
+        self.assertEqual([r["remainingSize"] for r in raw[:3]], ["1", "1.5", "0"])
+        self.assertNotIn("originalSize", raw[2])
+        rows = frames(s, "orders")
+        rows[6]["frame"]["contents"]["positionEffect"] = "CLOSE_SHORT"
+        rows[7]["frame"]["contents"]["rejectionReason"] = "POST_ONLY_WOULD_CROSS"
+        self.assertEqual(self.pipe(s, "orders", pack(rows)).returncode, 0)
 
     def test_interrupted_or_inconsistent_pipe(self):
         for field, value, index in [
@@ -391,6 +670,40 @@ class QueueCapture(unittest.TestCase):
                     target = payload[0] if row_index == 3 else payload
                     target[field] = value
                     self.blocked(s, "market", pack(rows))
+
+    def test_arcus_market_watermarks_survive_projection(self):
+        s = self.fixture(arc=True)
+        rows = sequenced_market(s)
+        capture.capture(s.folder, s.registration, s.authority, "market", io.BytesIO(pack(rows)))
+        raw = [json.loads(line)["data"]["raw"] for line in (s.folder / "market.jsonl").read_bytes().splitlines()]
+        self.assertEqual((raw[0]["lastSequenceId"], raw[0]["globalSequenceId"]), (3, 10))
+        self.assertEqual([r["sequenceNumber"] for r in raw[5:7]], [60, 60])
+
+    def test_arcus_rollbacks_and_mixed_trade_batches_never_get_a_proposal(self):
+        for fault in ("book", "global", "missing", "trade", "mixed", "bool", "overflow", "stale", "version"):
+            with self.subTest(fault=fault):
+                s = self.fixture(arc=True)
+                rows = sequenced_market(s)
+                a, b, trade, _, _, batch = [row["frame"]["contents"] for row in rows[1:7]]
+                if fault == "book":
+                    b["lastSequenceId"] = a["lastSequenceId"] - 1
+                elif fault == "global":
+                    b["globalSequenceId"] = a["globalSequenceId"] - 1
+                elif fault == "missing":
+                    del b["globalSequenceId"]
+                elif fault == "trade":
+                    trade[0]["sequenceNumber"] = 61
+                elif fault == "mixed":
+                    batch[1]["sequenceNumber"] = 61
+                elif fault == "bool":
+                    b["lastSequenceId"] = True
+                elif fault == "stale":
+                    trade[0]["timestamp"] = b["timestamp"] - 1_000
+                elif fault == "version":
+                    b["lastSequenceId"] = a["lastSequenceId"]
+                else:
+                    b["lastSequenceId"] = 2**64
+                self.blocked(s, "market", pack(rows))
 
     def test_no_overwrite_no_resume_or_raw_errors(self):
         s = self.fixture()

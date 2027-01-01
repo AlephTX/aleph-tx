@@ -760,12 +760,12 @@ impl ReconcileSweepState {
 
 #[path = "pair_basis_portfolio_shutdown.rs"]
 mod shutdown;
-#[cfg(test)]
-pub(super) use shutdown::shutdown_and_verify_portfolio;
+pub(super) use shutdown::shutdown_and_verify_portfolio_observed;
 #[cfg(test)]
 pub(super) use shutdown::shutdown_and_verify_portfolio_since;
 pub(in crate::runtime) use shutdown::verify_single_after_shutdown;
-pub(super) use shutdown::{disarm_passive_dms_if_clean, shutdown_and_verify_portfolio_observed};
+#[cfg(test)]
+pub(super) use shutdown::{disarm_passive_dms, shutdown_and_verify_portfolio};
 
 /// One-shot helper for unit tests calling a single sweep pass at fixed timestamp `rec_now`.
 #[cfg(test)]

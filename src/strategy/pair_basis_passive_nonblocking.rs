@@ -167,46 +167,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.active_passive_exit.is_some()
     }
 
+    pub(crate) fn pending_rotation_qty(&self) -> Option<Decimal> {
+        let exit = &self.active_passive_exit.as_ref()?.active;
+        (self.has_resting_passive_exit_for_rotation()
+            && exit.req.reduce_only
+            && exit.progress.filled_qty.is_zero())
+        .then_some(exit.req.qty)
+    }
+
     pub fn next_passive_wake_at(&self) -> Option<Instant> {
         self.active_passive_exit
             .as_ref()
             .map(|p| p.active.next_wake_at())
-    }
-
-    /// Gracefully cancel, verify terminal settlement, journal, and hedge any resting non-blocking
-    /// passive exit before shutdown flatten/verification runs (failing closed on timeout).
-    pub(crate) async fn drain_active_passive_exit_for_shutdown(
-        &mut self,
-        now_ms_fn: &impl Fn() -> u64,
-        until: Instant,
-    ) -> Result<Option<PairStepOutcome>> {
-        while self.active_passive_exit.is_some() {
-            let res = self
-                .step_active_passive_exit_inner(
-                    now_ms_fn,
-                    &|| 0,
-                    Some("alo_shutdown_drain"),
-                    Some(until),
-                    None,
-                )
-                .await;
-            if self.active_passive_exit.is_none() {
-                self.log_route(&res);
-                return res.map(Some);
-            }
-            let _ = res?;
-            let now = Instant::now();
-            if now < until {
-                let wake = self.next_passive_wake_at().unwrap_or(until).min(until);
-                let sleep = wake
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(NONBLOCKING_FAST_WAKE_MS));
-                if !sleep.is_zero() {
-                    tokio::time::sleep(sleep).await;
-                }
-            }
-        }
-        Ok(None)
     }
 
     pub(in crate::strategy::pair_basis) async fn step_active_passive_exit(
@@ -267,7 +239,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         .await
     }
 
-    async fn step_active_passive_exit_inner(
+    pub(in crate::strategy::pair_basis) async fn step_active_passive_exit_inner(
         &mut self,
         now_ms_fn: &impl Fn() -> u64,
         mono_ns_fn: &impl Fn() -> u64,
@@ -301,6 +273,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let first_leg = pending.active.first_leg;
         let second_leg = first_leg.other();
         let leg2_guard_cfg = self.cfg.leg2_liquidity_guard;
+        let fences = self.passive_sweep();
         let core = &mut self.core;
         let book_order = &mut self.book_order;
         let leg2_jump = &mut self.leg2_jump_tracker;
@@ -339,6 +312,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     now_mono,
                     force_cancel_reason,
                     cancel_deadline_cap,
+                    &fences,
                     &mut on_second_book,
                 )
                 .await
@@ -352,11 +326,25 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     now_mono,
                     force_cancel_reason,
                     cancel_deadline_cap,
+                    &fences,
                     &mut on_second_book,
                 )
                 .await
             }
         };
+        let (p, h) = (self.cfg.primary.venue, self.cfg.hedge.venue);
+        let (first, second) = if first_leg == LegRole::Primary {
+            (p, h)
+        } else {
+            (h, p)
+        };
+        if let Some(venue) = self.passive_limit(&fences, first, second) {
+            self.active_passive_exit = Some(pending);
+            anyhow::bail!(
+                "{} venue passive exit rate limited (HTTP 429)",
+                venue.as_str()
+            );
+        }
         match step {
             Ok(PassiveStepResult::StillActive { .. }) => {
                 if !pending.had_initial_order_id
@@ -453,6 +441,27 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 }
 
+async fn cancel_passive(
+    fences: &crate::strategy::pair_basis::SweepFences,
+    port: &impl VenuePort,
+    state: &ActivePassiveExit,
+) -> bool {
+    let work = port.cancel_order(
+        &state.req.client_order_id,
+        state.progress.exchange_order_id.as_deref(),
+    );
+    fences.run(port.spec().venue, work).await.is_ok()
+}
+async fn query_passive(
+    fences: &crate::strategy::pair_basis::SweepFences,
+    port: &impl VenuePort,
+    state: &ActivePassiveExit,
+) -> Result<Option<VenueOrderResult>> {
+    let work =
+        port.query_passive_terminal_urgent(&state.req, state.progress.exchange_order_id.as_deref());
+    fences.run(port.spec().venue, work).await
+}
+
 /// Execute ONE strictly non-blocking supervision step (zero `tokio::time::sleep`).
 pub async fn poll_passive_exit_once<F: VenuePort, S: VenuePort>(
     state: &mut ActivePassiveExit,
@@ -470,6 +479,7 @@ pub async fn poll_passive_exit_once<F: VenuePort, S: VenuePort>(
         now_mono,
         None,
         None,
+        &crate::strategy::pair_basis::SweepFences::default(),
         &mut noop,
     )
     .await
@@ -484,14 +494,32 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
     now_mono: Instant,
     force_cancel_reason: Option<&'static str>,
     cancel_deadline_cap: Option<Instant>,
+    fences: &crate::strategy::pair_basis::SweepFences,
     on_second_book: &mut impl FnMut(u64, NormalizedLegBook),
 ) -> Result<PassiveStepResult> {
+    // A contradictory receipt can lose its original reason during validation.
+    // Latch the raw limit before validating IDs or cumulative quantity.
+    let venue = first_port.spec().venue;
+    let latch = |receipt: &VenueOrderResult| {
+        if receipt
+            .reason
+            .as_deref()
+            .is_some_and(crate::runtime::venue_port::looks_like_rate_limit)
+        {
+            fences.latch(venue);
+        }
+    };
+    let observe = |state: &mut ActivePassiveExit, update: VenueOrderResult| {
+        latch(&update);
+        observe_passive_receipt(&state.req, &mut state.progress, update)
+    };
+    latch(&state.progress);
     if state.progress.status != VenueOrderStatus::Resting {
         return Ok(PassiveStepResult::Settled(state.progress.clone()));
     }
     if let Some(update) = first_port
         .try_poll_passive_terminal_fast(&state.req, state.progress.exchange_order_id.as_deref())
-        && let Some(term) = observe_passive_receipt(&state.req, &mut state.progress, update)
+        && let Some(term) = observe(state, update)
     {
         return Ok(PassiveStepResult::Settled(term));
     }
@@ -518,7 +546,10 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
                 && now_mono.saturating_duration_since(state.last_dms_renew_at)
                     >= PASSIVE_DMS_RENEW_INTERVAL
             {
-                match first_port.ensure_passive_dms_armed(now_ms).await {
+                match fences
+                    .run(venue, first_port.ensure_passive_dms_armed(now_ms))
+                    .await
+                {
                     Ok(()) => state.last_dms_renew_at = now_mono,
                     Err(_) => cancel_trigger = Some("alo_dms_renew_failed"),
                 }
@@ -555,7 +586,10 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
                     } else if now_mono >= state.next_rest_book_poll_at {
                         state.next_rest_book_poll_at =
                             now_mono + Duration::from_millis(NONBLOCKING_REST_BOOK_POLL_MS);
-                        match second_port.fetch_book(now_ms).await {
+                        match fences
+                            .run(second_port.spec().venue, second_port.fetch_book(now_ms))
+                            .await
+                        {
                             Ok(sec_book) => {
                                 let allow = hedge_book_allows_exit(
                                     &sec_book,
@@ -582,13 +616,7 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
             if let Some(reason) = cancel_trigger {
                 state.cancel_reason = Some(reason);
                 let canceled_with_oid = state.progress.exchange_order_id.is_some();
-                let cancel_ok = first_port
-                    .cancel_order(
-                        &state.req.client_order_id,
-                        state.progress.exchange_order_id.as_deref(),
-                    )
-                    .await
-                    .is_ok();
+                let cancel_ok = cancel_passive(fences, first_port, state).await;
                 let mut cancel_deadline = now_mono + Duration::from_millis(CANCEL_SETTLE_GRACE_MS);
                 if let Some(cap) = cancel_deadline_cap {
                     cancel_deadline = cancel_deadline.min(cap);
@@ -604,19 +632,12 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
                 if let Some(update) = first_port.try_poll_passive_terminal_fast(
                     &state.req,
                     state.progress.exchange_order_id.as_deref(),
-                ) && let Some(term) =
-                    observe_passive_receipt(&state.req, &mut state.progress, update)
+                ) && let Some(term) = observe(state, update)
                 {
                     return Ok(PassiveStepResult::Settled(term));
                 }
-                if let Ok(Some(update)) = first_port
-                    .query_passive_terminal_urgent(
-                        &state.req,
-                        state.progress.exchange_order_id.as_deref(),
-                    )
-                    .await
-                    && let Some(term) =
-                        observe_passive_receipt(&state.req, &mut state.progress, update)
+                if let Ok(Some(update)) = query_passive(fences, first_port, state).await
+                    && let Some(term) = observe(state, update)
                 {
                     return Ok(PassiveStepResult::Settled(term));
                 }
@@ -636,14 +657,8 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
 
             if now_mono >= state.next_poll_at {
                 state.next_poll_at = now_mono + poll_interval;
-                if let Ok(Some(update)) = first_port
-                    .query_passive_terminal_urgent(
-                        &state.req,
-                        state.progress.exchange_order_id.as_deref(),
-                    )
-                    .await
-                    && let Some(term) =
-                        observe_passive_receipt(&state.req, &mut state.progress, update)
+                if let Ok(Some(update)) = query_passive(fences, first_port, state).await
+                    && let Some(term) = observe(state, update)
                 {
                     return Ok(PassiveStepResult::Settled(term));
                 }
@@ -664,14 +679,7 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
             }
             if !cancel_ok || (!canceled_with_oid && state.progress.exchange_order_id.is_some()) {
                 let has_oid = state.progress.exchange_order_id.is_some();
-                if first_port
-                    .cancel_order(
-                        &state.req.client_order_id,
-                        state.progress.exchange_order_id.as_deref(),
-                    )
-                    .await
-                    .is_ok()
-                {
+                if cancel_passive(fences, first_port, state).await {
                     cancel_ok = true;
                     canceled_with_oid |= has_oid;
                 }
@@ -684,18 +692,12 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
             if let Some(update) = first_port.try_poll_passive_terminal_fast(
                 &state.req,
                 state.progress.exchange_order_id.as_deref(),
-            ) && let Some(term) =
-                observe_passive_receipt(&state.req, &mut state.progress, update)
+            ) && let Some(term) = observe(state, update)
             {
                 return Ok(PassiveStepResult::Settled(term));
             }
-            if let Ok(Some(update)) = first_port
-                .query_passive_terminal_urgent(
-                    &state.req,
-                    state.progress.exchange_order_id.as_deref(),
-                )
-                .await
-                && let Some(term) = observe_passive_receipt(&state.req, &mut state.progress, update)
+            if let Ok(Some(update)) = query_passive(fences, first_port, state).await
+                && let Some(term) = observe(state, update)
             {
                 return Ok(PassiveStepResult::Settled(term));
             }

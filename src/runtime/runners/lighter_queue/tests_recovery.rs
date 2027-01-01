@@ -479,7 +479,6 @@ async fn shutdown_rechecks_young_missing_order_with_fresh_authoritative_count() 
         (false, false, true, false),
         (false, false, false, true),
     ] {
-        let clean = !(active || gap || stalled);
         let dir = temp_dir("young_missing");
         let cfg = sample_config(&dir);
         let api = MockVenueApi::new(50.0, (690.0, 690.2));
@@ -528,15 +527,9 @@ async fn shutdown_rechecks_young_missing_order_with_fresh_authoritative_count() 
         assert_eq!(start.elapsed(), Duration::from_millis(3409));
         assert_eq!(api.state.lock().order_reads, 4 + usize::from(ioc));
         assert_eq!(api.state.lock().iocs, usize::from(ioc));
-        assert_eq!(result.is_ok(), clean);
-        if clean {
-            assert_eq!(result.unwrap()["final_pos_qty"], 0.0);
-        }
-        assert_eq!(journal.unresolved_count(), usize::from(!clean));
-        assert_eq!(
-            ExecutionJournal::check_clean_restart(&cfg.journal_path).is_ok(),
-            clean
-        );
+        assert!(result.is_err());
+        assert_eq!(journal.unresolved_count(), 1);
+        assert!(ExecutionJournal::check_clean_restart(&cfg.journal_path).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -602,7 +595,7 @@ async fn flatten_once_converges_without_duplicate_ioc_on_lagging_rest_replica() 
 }
 
 #[tokio::test]
-async fn flatten_once_tolerates_evicted_accepted_ioc_when_verified_flat() {
+async fn flatten_once_rejects_missing_accepted_ioc_even_when_flat() {
     let dir = temp_dir("once_evicted_ioc");
     let cfg = sample_config(&dir);
     let clock = ManualClock::new(START);
@@ -613,10 +606,13 @@ async fn flatten_once_tolerates_evicted_accepted_ioc_when_verified_flat() {
         st.ioc_fill = true;
         st.lose_ioc_receipt = Some(clock.clone());
     }
-    let report = super::super::live::flatten_once_with_api(&cfg, &api, &clock, false)
+    let err = super::super::live::flatten_once_with_api(&cfg, &api, &clock, false)
         .await
-        .expect("flatten_once must tolerate NotFoundOnVenue for accepted IOC when flat");
-    assert_eq!(report["status"], "flat_verified");
+        .expect_err("flat account cannot settle a missing IOC");
+    assert!(
+        err.to_string()
+            .contains("cannot verify IOC terminal status")
+    );
     assert_eq!(api.state.lock().iocs, 1);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -797,3 +793,6 @@ async fn verify_late_fill(mode: &str, stale_zero: bool) {
 
 #[path = "tests_receipt.rs"]
 mod receipt;
+
+#[path = "tests_shutdown_limits.rs"]
+mod shutdown_limits;

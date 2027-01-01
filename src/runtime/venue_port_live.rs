@@ -463,6 +463,13 @@ impl VenuePort for LiveVenuePort {
         }
     }
 
+    fn observe_fenced_ioc(&self, query: &super::FencedIoc) -> Option<super::FencedObservation> {
+        match self {
+            Self::Arcus(port) => port.observe_fenced_ioc(query),
+            _ => None,
+        }
+    }
+
     fn try_poll_order_terminal_fast(
         &self,
         client_order_id: &str,
@@ -586,6 +593,15 @@ impl VenuePort for LiveVenuePort {
             Self::Hyperliquid(p) => p.supports_passive_dms(),
             Self::Bulk(p) => p.supports_passive_dms(),
             Self::Lighter(p) => p.supports_passive_dms(),
+        }
+    }
+
+    fn passive_dms_may_be_armed(&self) -> bool {
+        match self {
+            Self::Arcus(p) => p.passive_dms_may_be_armed(),
+            Self::Hyperliquid(p) => p.passive_dms_may_be_armed(),
+            Self::Bulk(p) => p.passive_dms_may_be_armed(),
+            Self::Lighter(p) => p.passive_dms_may_be_armed(),
         }
     }
 

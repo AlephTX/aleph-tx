@@ -3,13 +3,15 @@
 import json
 import sys
 import unittest
+from collections import Counter, defaultdict
 from copy import deepcopy
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from pair_basis_e4_journal import journal_proof
-from pair_basis_journal import identity
+import pair_basis_e4_residual as residual
+from pair_basis_e4_journal import _last_session, journal_proof
+from pair_basis_journal import identity, read_journal
 
 
 def sample():
@@ -164,6 +166,38 @@ class JournalTests(unittest.TestCase):
         self.assertTrue(journal_proof(slots, portfolio=config)["config_verified"])
         rows[-1] = dict(event="recovery_reconciled", recovered_epoch=2, resolved_client_ids=[])
         self.assertRaises(ValueError, journal_proof, slots, portfolio=config)
+
+    def test_receipt_conflict_survives_terminal_recovery_and_restart(self):
+        config, slots = sample()
+        pairs, portfolio = config["pairs"], config["portfolio_id"]
+        assert isinstance(pairs, list) and isinstance(portfolio, str)
+        name, rows = slots[15]
+        ack = dict(
+            event="intent_accepted202",
+            client_id=rows[1]["client_id"],
+            journal_ns=rows[1]["journal_ns"],
+            status="uncertain",
+            order_id=rows[2]["order_id"],
+        )
+        rows.insert(2, ack)
+        slot = residual._slot(config, pairs[15], rows, defaultdict(set))
+        self.assertEqual(len(read_journal(slot, portfolio, 0, 10, Counter(), set())), 4)
+        ack["status"] = "pair_basis_receipt_conflict_v1"
+        for without_id in (False, True):
+            if without_id:
+                ack.pop("order_id")
+            with self.assertRaisesRegex(ValueError, "^receipt_conflict$"):
+                read_journal(slot, portfolio, 0, 10, Counter(), set())
+            for ending in (
+                rows[3:],
+                [dict(event="recovery_reconciled", recovered_epoch=16, resolved_client_ids=[ack["client_id"]])],
+            ):
+                restarted = rows[:3] + ending + [dict(rows[0], session_epoch=17), dict(rows[-1], session_epoch=17)]
+                blob = "\n".join(map(json.dumps, restarted)).encode()
+                with self.assertRaisesRegex(ValueError, "^receipt_conflict$"):
+                    residual._tail(blob, name)
+                with self.assertRaisesRegex(ValueError, "^receipt_conflict$"):
+                    _last_session(restarted)
 
     def test_mixed_session_cannot_close_before_last_other_slot_order(self):
         config, slots = sample()

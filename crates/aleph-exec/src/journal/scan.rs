@@ -34,7 +34,8 @@ impl JournalPendingIntent {
         }
     }
 
-    pub(super) fn observe_oid(&mut self, oid: Option<&str>) {
+    pub(super) fn observe_ack(&mut self, oid: Option<&str>, status: Option<&str>) {
+        self.conflicting |= status == Some(super::PAIR_BASIS_RECEIPT_CONFLICT);
         if let Some(oid) = oid {
             if let Some(first) = &self.order_id {
                 self.conflicting |= first != oid;
@@ -225,6 +226,7 @@ fn scan_file(path: &Path, mut digest: Option<&mut dyn JournalDigest>) -> Result<
             ExecutionJournalRecord::IntentAccepted202 {
                 client_id,
                 order_id,
+                status,
                 ..
             } => {
                 ensure!(
@@ -235,7 +237,7 @@ fn scan_file(path: &Path, mut digest: Option<&mut dyn JournalDigest>) -> Result<
                     .unresolved
                     .entry(client_id)
                     .or_default()
-                    .observe_oid(order_id.as_deref());
+                    .observe_ack(order_id.as_deref(), status.as_deref());
             }
             ExecutionJournalRecord::IntentCancelledLocally { client_id, .. }
             | ExecutionJournalRecord::IntentTerminal { client_id, .. } => {

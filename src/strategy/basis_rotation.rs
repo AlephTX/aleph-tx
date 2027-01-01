@@ -393,6 +393,8 @@ pub(crate) struct RotationPlan {
     pub(crate) joint_net_rotation_gain_bps: f64,
     /// True once the first leg of a two-incumbent plan has dispatched/filled in the current tick.
     pub(crate) first_leg_fired: bool,
+    /// Available only for an exact, priced release executed by this plan.
+    pub(crate) first_sacrifice_bps: Option<f64>,
 }
 
 impl RotationPlan {
@@ -403,6 +405,7 @@ impl RotationPlan {
             legs: vec![dec],
             release_hurdle: None,
             first_leg_fired: false,
+            first_sacrifice_bps: None,
         }
     }
 
@@ -438,6 +441,50 @@ impl RotationPlan {
     #[must_use]
     pub(crate) fn is_pair(&self) -> bool {
         self.legs.len() > 1
+    }
+
+    /// Continue a split only with its original tranche weights. A pending release
+    /// keeps its worst-case cost. Attribution estimates must never buy more slack.
+    #[must_use]
+    pub(crate) fn after_dispatch(
+        mut self,
+        slot: usize,
+        before: Decimal,
+        dispatch: Option<(Decimal, Option<f64>)>,
+    ) -> Option<Self> {
+        if !self.is_pair() || self.first_leg_fired || before <= Decimal::ZERO {
+            return None;
+        }
+        let first = self.remove_incumbent(slot)?;
+        let second = self.legs.first()?;
+        if self
+            .release_hurdle?
+            .first_slot_for_second(second.incumbent_slot_idx)?
+            != slot
+            || first.challenger_slot_idx != second.challenger_slot_idx
+        {
+            return None;
+        }
+        let planned = first.max_close_qty.unwrap_or(before);
+        if planned <= Decimal::ZERO || planned > before {
+            return None;
+        }
+        let (qty, realized_edge) = dispatch?;
+        if qty != planned {
+            return None;
+        }
+        self.first_sacrifice_bps = match realized_edge {
+            Some(edge) if edge.is_finite() => {
+                let cost = first.eff_voluntary_exit_bp - edge;
+                if !cost.is_finite() {
+                    return None;
+                }
+                Some(cost.max(0.0))
+            }
+            _ => None,
+        };
+        self.first_leg_fired = true;
+        Some(self)
     }
 
     pub(crate) fn remove_incumbent(&mut self, slot_idx: usize) -> Option<RotationDecision> {

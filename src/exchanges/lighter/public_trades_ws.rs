@@ -16,6 +16,9 @@
 //! - Maps `is_maker_ask == true` -> `is_buy_aggressor = true` (taker bought resting ask) and
 //!   `is_maker_ask == false` -> `is_buy_aggressor = false` (taker sold resting bid), matching
 //!   AlephTX lakehouse and Bronze replay conventions bit-for-bit.
+//! - Rejects an unidentifiable snapshot or conflicting live trade before committing the frame.
+//!   Replayed prints are checked before rolling the FIFO. A new print needs a usable block
+//!   timestamp. An optional execution timestamp cannot precede the block.
 //! - Emits an explicit [`LighterPublicTradeEvent::StreamBarrier`] on disconnect, stale half-open
 //!   timeout, subscription ack timeout, protocol error, or bounded-queue lag overflow (forcing a
 //!   clean reconnect on lag so consumers never deadlock waiting for `Ready`).
@@ -135,6 +138,7 @@ pub struct LighterPublicTrade {
     pub size: f64,
     /// `true` when `is_maker_ask == true` (taker bought resting ask); `false` when taker sold bid.
     pub is_buy_aggressor: bool,
+    /// Normalized block-open time. Never use this as sequencer execution time.
     pub exchange_ts_ms: Option<u64>,
     pub received_at_ms: u64,
 }
@@ -639,3 +643,7 @@ where
 #[cfg(test)]
 #[path = "public_trades_ws_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "public_trades_ws_integrity_tests.rs"]
+mod integrity_tests;

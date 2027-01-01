@@ -509,7 +509,11 @@ impl<Op: Send + Sync + 'static> SharedState<Op> {
     }
 
     fn is_ws_healthy(&self) -> bool {
-        self.ws_submitter.is_some() && self.ws_connected.load(Ordering::Acquire)
+        self.ws_connected.load(Ordering::Acquire)
+            && self
+                .ws_submitter
+                .as_ref()
+                .is_some_and(|ws| !ws.metrics().worker_aborted.load(Ordering::Acquire))
     }
 
     /// Guarantee a queued unsent WS place cannot be written after this cancel goes over HTTP.

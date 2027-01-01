@@ -25,7 +25,8 @@ import (
 type Binance struct {
 	cfg         config.ExchangeConfig
 	matrix      *shm.Matrix
-	symMap      map[string]uint16 // "ETHUSDT" → 1002, "BTCUSDT" → 1001
+	symMap      map[string]uint16             // "ETHUSDT" → 1002, "BTCUSDT" → 1001
+	states      map[uint16]binanceSymbolState // owned by the single connection loop
 	framesCount atomic.Uint64
 	bboWrites   atomic.Uint64
 	reconnects  atomic.Uint64
@@ -55,6 +56,7 @@ func NewBinance(cfg config.ExchangeConfig, matrix *shm.Matrix) *Binance {
 		cfg:    cfg,
 		matrix: matrix,
 		symMap: BuildReverseSymbolMap(cfg.Symbols),
+		states: make(map[uint16]binanceSymbolState, len(cfg.Symbols)),
 	}
 }
 
@@ -546,7 +548,16 @@ func parseBinanceBookTicker(data []byte) (binanceBookTicker, bool, error) {
 	return ticker, true, nil
 }
 
+func (b *Binance) invalidateAll() {
+	if b.matrix != nil {
+		for _, symbolID := range b.symMap {
+			b.matrix.InvalidateBBO(ExchangeBinance, symbolID)
+		}
+	}
+}
+
 func (b *Binance) Run(ctx context.Context) error {
+	b.invalidateAll()
 	first := true
 	return RunConnectionLoop(ctx, "binance", func(ctx context.Context) error {
 		if !first {
@@ -568,13 +579,7 @@ func (b *Binance) connect(ctx context.Context) error {
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer c.CloseNow()
-	defer func() {
-		if b.matrix != nil {
-			for _, symbolID := range b.symMap {
-				b.matrix.InvalidateBBO(ExchangeBinance, symbolID)
-			}
-		}
-	}()
+	defer b.invalidateAll()
 
 	// Set read limit to 4KB (bookTicker messages are small)
 	c.SetReadLimit(4096)
@@ -588,7 +593,12 @@ func (b *Binance) connect(ctx context.Context) error {
 	var frameBuf bytes.Buffer
 	frameBuf.Grow(4096 + bytes.MinRead)
 
-	states := make(map[uint16]binanceSymbolState, len(b.symMap))
+	// A new stream can restart update IDs. Keep both source clocks and
+	// any dated halt so a delayed ticker cannot reopen the market.
+	for id, prior := range b.states {
+		prior.updateID = 0
+		b.states[id] = prior
+	}
 	for {
 		msgType, r, err := c.Reader(ctx)
 		if err != nil {
@@ -607,7 +617,7 @@ func (b *Binance) connect(ctx context.Context) error {
 		if b.onFrameRead != nil {
 			b.onFrameRead(ctx)
 		}
-		if err := b.processMessageAt(frameBuf.Bytes(), receivedAt, states); err != nil {
+		if err := b.processMessageAt(frameBuf.Bytes(), receivedAt, b.states); err != nil {
 			return err
 		}
 	}

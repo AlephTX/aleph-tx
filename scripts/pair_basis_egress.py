@@ -32,6 +32,7 @@ if __package__:
         ARCUS_POOLS,
         LIMIT,
         RESERVE,
+        UNVERIFIED_ARCUS_CHARGES,
         RollingCharges,
         validate_arcus_pool_proof,
         verified_history_billing,
@@ -50,6 +51,7 @@ else:
         ARCUS_POOLS,
         LIMIT,
         RESERVE,
+        UNVERIFIED_ARCUS_CHARGES,
         RollingCharges,
         validate_arcus_pool_proof,
         verified_history_billing,
@@ -347,6 +349,14 @@ def _compare_observations(capture: dict, sources: dict[str, int],
                 history_evidence=trial.get("history_billing"),
                 final_start_ns=first_final_ns,
             )
+            if capture["origin"] == "observed":
+                # AE45 can cover a longer span than the rolling IP minute.
+                # All producers can consume account quotas, even before it.
+                gaps.update(
+                    UNVERIFIED_ARCUS_CHARGES[code]
+                    for ns, _, code, _ in obs.rows
+                    if obs.start <= ns <= finish and code in UNVERIFIED_ARCUS_CHARGES
+                )
             for err_key in obs_summary["errors"]:
                 if err_key in COMPLETENESS_ERRORS:
                     gaps.add(err_key)

@@ -700,13 +700,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => &self.primary,
             LegRole::Hedge => &self.hedge,
         };
+        let limits = self.passive_sweep();
         let mut append = |record: &Record| -> Result<()> {
             if let Some(journal) = &mut self.journal {
                 journal.append(record)?;
             }
             Ok(())
         };
-        super::super::dispatch::submit_journaled_mode(port, &req, now_ms, urgent, |record| {
+        let journal = |record| {
             if !matches!(record, Record::IntentPendingCreate { .. }) {
                 return append(&record);
             }
@@ -767,8 +768,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
             self.route.note_submission(tif);
             Ok(())
-        })
-        .await
+        };
+        match &self.shutdown_state.passive {
+            Some(fences) => {
+                fences
+                    .submit_fenced_reduction(port, &req, now_ms, journal)
+                    .await
+            }
+            None => {
+                super::super::dispatch::submit_journaled_mode(
+                    port, &req, now_ms, urgent, journal, &limits,
+                )
+                .await
+            }
+        }
         .with_context(|| {
             format!(
                 "{} venue ({}) submit_order failed",

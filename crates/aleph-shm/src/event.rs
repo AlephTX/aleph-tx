@@ -242,14 +242,11 @@ fn try_read_v2_ring<R: V2RingAccess>(
     local_epoch: &mut u64,
     integrity_lost: &mut bool,
 ) -> Option<ShmPrivateEventV2> {
-    let current_epoch = ring.load_producer_epoch();
-    let mut epoch_changed = false;
-    if current_epoch != *local_epoch {
-        epoch_changed = true;
-        *integrity_lost = true;
-        *local_epoch = current_epoch;
-    }
-
+    // Report a restart immediately, but commit the new epoch only together
+    // with a stable write index. A busy first poll must not cause the next
+    // poll to mistake a reset for a same-epoch regression and skip its data.
+    let mut epoch = ring.load_producer_epoch();
+    *integrity_lost |= epoch != *local_epoch;
     for _ in 0..max_retries {
         let before = ring.load_generation();
         if before & 1 != 0 {
@@ -257,6 +254,19 @@ fn try_read_v2_ring<R: V2RingAccess>(
             continue;
         }
         let write_idx = ring.load_write_idx();
+        let read_idx = (*local_read_idx).max(write_idx.saturating_sub(ring_slots));
+        let words =
+            (read_idx < write_idx).then(|| ring.load_slot_words((read_idx % ring_slots) as usize));
+        sync_atomic::fence(sync_atomic::Ordering::Acquire);
+        let after_epoch = ring.load_producer_epoch();
+        if ring.load_generation() != before || after_epoch != epoch {
+            *integrity_lost |= after_epoch != epoch;
+            epoch = after_epoch;
+            sync_atomic::spin_loop();
+            continue;
+        }
+        let epoch_changed = epoch != *local_epoch;
+        *local_epoch = epoch;
         if write_idx < *local_read_idx {
             *integrity_lost = true;
             *local_read_idx = if epoch_changed {
@@ -266,23 +276,7 @@ fn try_read_v2_ring<R: V2RingAccess>(
             };
             return None;
         }
-        if *local_read_idx == write_idx {
-            return None;
-        }
-        let read_idx = (*local_read_idx).max(write_idx.saturating_sub(ring_slots));
-        let slot = (read_idx % ring_slots) as usize;
-        let event = ShmPrivateEventV2::from_words(ring.load_slot_words(slot));
-        sync_atomic::fence(sync_atomic::Ordering::Acquire);
-        let after_epoch = ring.load_producer_epoch();
-        if ring.load_generation() != before || after_epoch != *local_epoch {
-            if after_epoch != *local_epoch {
-                epoch_changed = true;
-                *integrity_lost = true;
-                *local_epoch = after_epoch;
-            }
-            sync_atomic::spin_loop();
-            continue;
-        }
+        let event = ShmPrivateEventV2::from_words(words?);
         if event.sequence != read_idx {
             *integrity_lost = true;
             if epoch_changed {
@@ -341,10 +335,18 @@ impl ShmEventReaderV2 {
         Self::new(crate::path::shm_dir().join("aleph-events-v2"))
     }
 
-    /// Open a V2 event ring buffer positioned atomically at the current producer tail.
+    /// Open at a stable producer tail. Returns an I/O `WouldBlock` error when
+    /// the producer is restarting or no even generation survives the bounded retries.
     pub fn open_at_tail<P: AsRef<Path>>(path: P) -> ShmResult<Self> {
         let mut reader = Self::new(path)?;
         reader.skip_to_end();
+        if reader.integrity_lost {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "V2 event producer tail is unstable",
+            )
+            .into());
+        }
         Ok(reader)
     }
 
@@ -378,6 +380,8 @@ impl ShmEventReaderV2 {
         Ok(Self::from_parts(backing, data))
     }
 
+    /// Skip to a published tail. A producer change raises the integrity alarm.
+    /// An unstable snapshot raises the same alarm and leaves the cursor intact.
     pub fn skip_to_end(&mut self) {
         let ring = RawV2Ring(self.data);
         for _ in 0..64 {
@@ -389,14 +393,14 @@ impl ShmEventReaderV2 {
             let epoch = ring.load_producer_epoch();
             let write_idx = ring.load_write_idx();
             if ring.load_generation() == gen_before && ring.load_producer_epoch() == epoch {
+                self.integrity_lost |= epoch != self.local_epoch || write_idx < self.local_read_idx;
                 self.local_epoch = epoch;
                 self.local_read_idx = write_idx;
                 return;
             }
             sync_atomic::spin_loop();
         }
-        self.local_epoch = ring.load_producer_epoch();
-        self.local_read_idx = ring.load_write_idx();
+        self.integrity_lost = true;
     }
 
     #[inline]

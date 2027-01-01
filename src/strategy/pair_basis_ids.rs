@@ -119,8 +119,18 @@ impl OrderNamespace {
         Ok(())
     }
 
-    /// Consume only canonical IDs in the exact session that wrote the intent.
+    #[cfg(test)]
     pub(crate) fn recover_leg(self, id: &str, epoch: u16, emergency: bool) -> Result<LegRole> {
+        Ok(self.recover_order(id, epoch, emergency)?.0)
+    }
+
+    /// Consume only canonical IDs in the exact session that wrote the intent.
+    pub(crate) fn recover_order(
+        self,
+        id: &str,
+        epoch: u16,
+        emergency: bool,
+    ) -> Result<(LegRole, OrderPurpose)> {
         use OrderPurpose::*;
         ensure!(
             id.is_ascii() && id.len() == 35,
@@ -146,7 +156,7 @@ impl OrderNamespace {
             emergency == matches!(op, Flatten) && self.client_id(epoch, leg, op, seq)? == id,
             "order does not belong to this pair and session"
         );
-        Ok(leg)
+        Ok((leg, op))
     }
 
     pub(crate) fn client_id(

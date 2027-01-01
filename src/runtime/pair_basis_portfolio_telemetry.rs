@@ -90,6 +90,16 @@ impl SlotPass {
     ) -> Vec<usize> {
         let mut order: Vec<usize> = (0..coords.len()).collect();
         self.rerank_tail_with_budget(&mut order, coords, now_ms, fx, budget);
+        // A reconcile checkpoint can resume a partially visited pass. Keep the same
+        // executable slots for initial rotation planning, tail replans and dispatch.
+        // Residuals and resting exits need supervision even after their regular turn.
+        order.retain(|&idx| {
+            !self.visited(idx)
+                || coords[idx]
+                    .confirmed_unplanned_residual_since_ms()
+                    .is_some()
+                || coords[idx].has_active_passive_exit()
+        });
         order
     }
 

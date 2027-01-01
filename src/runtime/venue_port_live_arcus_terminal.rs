@@ -249,6 +249,7 @@ impl ArcusLivePort {
             self.lineage_clear(exchange_order_id, Some(client_order_id)),
             super::lineage::CONFLICT
         );
+        let mut limit = None;
         let mut candidate =
             self.poll_arcus_order_terminal_fast(client_order_id, exchange_order_id, false);
         if candidate.is_none() {
@@ -267,6 +268,7 @@ impl ArcusLivePort {
                 self.observe_order(&ord, client_order_id),
                 super::lineage::CONFLICT
             );
+            limit = Some((ord.side, ord.price));
             candidate = self.verified_terminal(classify_arcus_order_lookup(
                 &ord,
                 client_order_id,
@@ -280,7 +282,17 @@ impl ArcusLivePort {
             && term.avg_fill_price.is_none()
             && let Some(oid) = term.exchange_order_id.as_deref()
         {
-            term.avg_fill_price = self.resolve_fill_vwap(oid, term.filled_qty).await;
+            let wire = self
+                .passive_witness
+                .as_ref()
+                .and_then(|w| w.bound_wire(self.market.market_id, client_order_id, oid));
+            let binding = wire.as_ref().map_or_else(
+                || super::vwap::FillBinding::recovered(client_order_id, limit),
+                super::vwap::FillBinding::submitted,
+            );
+            term.avg_fill_price = self
+                .resolve_bound_fill_vwap(oid, term.filled_qty, Some(binding))
+                .await;
             return self.verified_terminal(candidate);
         }
         Ok(candidate)

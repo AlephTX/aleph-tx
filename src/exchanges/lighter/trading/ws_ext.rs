@@ -591,12 +591,8 @@ impl LighterTrading {
                 Ok(LighterWsTxOutcome::Confirmed { .. }) => {
                     guard.disarm();
                     lane.increment_nonce();
-                    lane.lock_watchdog()
-                        .and_then(|mut wd| wd.mark_committed(nonce))
-                        .map_err(|err| PlaceOrderPreSendError::PostSign {
-                            err,
-                            identity: identity.clone(),
-                        })?;
+                    lane.commit_confirmed_ws_order(nonce)
+                        .map_err(|err| PlaceOrderPreSendError::PostSign { err, identity })?;
                     *lane.nonce_init.lock().await = true;
                     return Ok(crate::exchange::OrderResult {
                         tx_hash,

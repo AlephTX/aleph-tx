@@ -12,18 +12,20 @@ import os
 import stat
 import time
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 if __package__:
     from .pair_basis_e4_watch import LIMIT, MAX_BYTES, _snapshot
     from .pair_basis_evidence import HEX64, _unique, digest, label, natural, require
-    from .pair_basis_queue_join import _fields, _stage
+    from .pair_basis_queue_calibration import _decimal
+    from .pair_basis_queue_join import _depth_shape, _fields, _stage
     from .pair_basis_queue_wire import Lifecycle
 else:
     from pair_basis_e4_watch import LIMIT, MAX_BYTES, _snapshot
     from pair_basis_evidence import HEX64, _unique, digest, label, natural, require
-    from pair_basis_queue_join import _fields, _stage
+    from pair_basis_queue_calibration import _decimal
+    from pair_basis_queue_join import _depth_shape, _fields, _stage
     from pair_basis_queue_wire import Lifecycle
 
 ROLES = ("dispatch", "orders", "fills", "market")
@@ -129,6 +131,110 @@ def parse_plan(raw):
     return plan
 
 
+class PrivateCounters:
+    """Keep order, fill and public counters independent."""
+
+    def __init__(self):
+        self.last = {}
+
+    def observe(self, role, data):
+        if role not in ("orders", "fills") or data["venue"] != "arcus":
+            return
+        market = natural(data["raw"]["marketId"], zero=True)
+        for field in ("native_seq", "batch_seq"):
+            key = role, data["scope"], market, field
+            current = natural(data[field]) if field in data else None
+            previous = self.last.get(key, current)
+            # Repeated numbers can cover a batch. Forward jumps can include
+            # other markets or account events. Neither proves completeness.
+            require((current is None) == (previous is None))
+            if current is not None:
+                require(previous <= current)
+            self.last[key] = current
+
+
+class _SequenceWindow:
+    """One ordered channel. Keep only the delivery tail and its immediate predecessor."""
+
+    def __init__(self):
+        self.before = None
+        self.last_stamp = 0
+        self.pending = deque()
+
+    def _advance(self, stamp):
+        while self.pending and self.pending[0][0] < stamp:
+            self.before = self.pending.popleft()[2]
+
+    def add(self, stamp, sequence, earliest):
+        require(stamp >= self.last_stamp)
+        self.last_stamp = stamp
+        self._advance(earliest)
+        first = sequence
+        if self.pending and self.pending[-1][0] == stamp:
+            first = self.pending.pop()[1]
+        self.pending.append((stamp, first, sequence))
+
+    def neighbors(self, stamp):
+        # Both source clocks are ordered within their own channel. After this
+        # probe no later probe needs a value older than the last predecessor.
+        self._advance(stamp)
+        index = 1 if self.pending and self.pending[0][0] == stamp else 0
+        return self.before, self.pending[index][1] if index < len(self.pending) else None
+
+
+class ArcusWatermarks:
+    """Verify per-market source counters without treating snapshots as deltas."""
+
+    def __init__(self):
+        self.last = {}
+        self.sequenced = {}
+        self.channels = defaultdict(_SequenceWindow)
+        self.images = {}
+
+    def observe(self, market, kind, raw):
+        # Missing on every frame remains compatible with unsequenced fixtures.
+        # A reset or a disappearing counter cannot establish continuous coverage.
+        fields = ("lastSequenceId", "globalSequenceId") if kind == "book" else ("sequenceNumber",)
+        present = fields[-1] in raw
+        require(self.sequenced.setdefault(market, present) == present)
+        for field in fields:
+            key = (market, field)
+            current = natural(raw[field], zero=field == "lastSequenceId") if field in raw else None
+            previous = self.last.get(key, current)
+            require((current is None) == (previous is None))
+            if current is not None:
+                require(previous <= current)
+            self.last[key] = current
+
+    def check_event(self, market, kind, raw, earliest):
+        self.observe(market, kind, raw)
+        book = kind == "book"
+        if book and "lastSequenceId" in raw:
+            version = raw["lastSequenceId"]
+            # FX and capture clocks may advance without a change to the native book.
+            # Decimal normalization permits equivalent wire encodings such as 2 and 2.0.
+            previous = self.images.get(market)
+            if previous is not None and previous["lastSequenceId"] == version:
+                for side in ("bids", "asks"):
+                    require(len(raw[side]) == len(previous[side]))
+                    for (px, qty), (old_px, old_qty) in zip(raw[side], previous[side], strict=True):
+                        require(_decimal(px) == _decimal(old_px) and _decimal(qty) == _decimal(old_qty))
+            self.images[market] = raw
+        if not self.sequenced[market]:
+            return
+        stamp = natural(raw["source_ms"]) if book else natural(raw["timestamp"]) // 1000
+        require(stamp >= earliest)
+        sequence = raw["globalSequenceId" if book else "sequenceNumber"]
+        self.channels[market, kind].add(stamp, sequence, earliest)
+        before, after = self.channels[market, "trade" if book else "book"].neighbors(stamp)
+        # A later image can already include the print. A later print must be
+        # newer than the image. Tied clocks stay deferred by Order.print_qty.
+        if before is not None:
+            require(before <= sequence if book else before < sequence)
+        if after is not None:
+            require(sequence < after if book else sequence <= after)
+
+
 class Tape:
     """Slice by observation time only. All delivered prints, including the tail, remain auditable."""
 
@@ -140,12 +246,32 @@ class Tape:
         self.times = defaultdict(list)
         self.books = defaultdict(list)
         self.last = defaultdict(int)
+        self.arcus = ArcusWatermarks()
+
+    def _arcus_fields(self, now, market, kind, raw):
+        """Check signed native fields before projecting the common model input."""
+        self.arcus.check_event(market, kind, raw, now - self.tail)
+        raw = raw.copy()
+        if kind == "book":
+            if "marketId" in raw:
+                self.life.bind_arcus_market(market, natural(raw.pop("marketId"), zero=True))
+            raw.pop("lastSequenceId", None)
+            raw.pop("globalSequenceId", None)
+        else:
+            raw.pop("sequenceNumber", None)
+        return raw
 
     def append(self, now, row):
         _fields(row, "venue market kind raw")
         key = venue, market = label(row["venue"]), label(row["market"])
         require(venue in ("arcus", "hyperliquid", "trade_xyz", "entropy"))
         kind, raw = row["kind"], row["raw"]
+        if kind == "book":
+            # Check the entire retained tape before comparing native image
+            # versions or discarding superseded depth at the entry boundary.
+            _depth_shape(raw)
+        if venue == "arcus":
+            raw = self._arcus_fields(now, market, kind, raw)
         if kind == "book":
             _fields(raw, "source_ms fx_ms fx_usd bids asks")
             at = natural(raw["source_ms"]) * 1000
@@ -174,6 +300,10 @@ class Tape:
         index = bisect_left(books, before)
         require(index > 0)
         first = books[index - 1]
+        # A first OPEN update can lag creation. The selected image must
+        # predate possible self-display, even at millisecond resolution.
+        _, created_us, _, _ = self.life.opened[order["client_id"]]
+        require(natural(self.events[key][first]["book"]["source_ms"]) < created_us // 1000)
         events = [dict(event, seq=i) for i, event in enumerate(self.events[key][first:stop], 1)]
         window = dict(
             client_id=order["client_id"],
@@ -254,6 +384,7 @@ class Sources:
         first = natural(seal["first_seq"])
         previous = begin
         count = 0
+        counters = PrivateCounters()
         for line in blob.splitlines():
             record = _decode(line)
             _fields(record, "role collector seq observed_ms data")
@@ -263,6 +394,7 @@ class Sources:
             require(previous <= now <= through)
             count += 1
             previous = now
+            counters.observe(role, record["data"])
             yield now, record["data"]
         require(count == natural(seal["count"]))
 
@@ -286,7 +418,7 @@ class Sources:
             windows = [tape.window(order) for order in admitted]
             slots = {order["symbol"]: plan["slots"][order["symbol"]] for order in admitted}
         with _stage("fill_source_gap"):
-            fills = [life.fill(now, row) for now, row in self._events("fills", review)]
+            fills = [life.fill(now, row, slots) for now, row in self._events("fills", review)]
             life.check()
         base = {
             k: v for k, v in plan.items() if k not in ("schema", "collectors", "slots", "max_delivery_ms", "tooling")

@@ -63,12 +63,26 @@ def _scope(payload, account, market):
 
 def _check_empty(payload):
     _need(not _rows(payload, "orders"))
+    _empty_metadata(payload)
+
+
+def _empty_metadata(payload):
     for key in ("next_cursor", "cursor"):
         _need(payload.get(key) in (None, ""))
     for key in ("has_more", "has_next_page"):
         if key in payload:
             _need(not _flag(payload[key]))
-    for key in ("total", "count", "total_orders", "order_count", "total_order_count", "pending_order_count"):
+    for key in (
+        "total",
+        "count",
+        "total_orders",
+        "order_count",
+        "total_order_count",
+        "total_isolated_order_count",
+        "open_order_count",
+        "pending_order_count",
+        "position_tied_order_count",
+    ):
         if key in payload:
             _need(_uint(payload[key]) == 0)
 
@@ -94,6 +108,45 @@ def _state(payload, account):
             active.append((key, p["symbol"], size * p["sign"], avg))
     (position,) = active
     return position, stamp, idle
+
+
+def review_order_snapshots(*, account, before, ws_first, active, market_active, ws_last, after, elapsed_ms):
+    """Check a bounded Core incident sample with a single nonzero perpetual position.
+
+    The collector must authenticate the two independent subscriptions, bind
+    request scopes, check HTTP dates, reject duplicate keys and time the
+    complete bracket on one monotonic clock. Empty samples say nothing about
+    other accounts, pending local intents or events between observations.
+    """
+    blocked = dict(empty_at_samples=False, continuous_coverage=False, provenance_verified=False, live_authorized=False)
+    try:
+        _need(_uint(account) > 0 and 0 < _uint(elapsed_ms) <= 20_000)
+        initial = _state(before, account)
+        _need(initial == _state(after, account) and initial[-1])
+        market = initial[0][0]
+        for payload in (before, ws_first, active, ws_last, after, market_active):
+            _need(type(payload) is dict)
+            _scope(payload, account, market)
+            if payload is not market_active:
+                _need("market_id" not in payload and "market_index" not in payload)
+            for key in ("error", "errors", "partial", "truncated", "next_page"):
+                _need(key not in payload)
+            if "chain_id" in payload:
+                _need(_uint(payload["chain_id"]) == 304)
+        for payload in (active, market_active):
+            _check_empty(payload)
+        for frame in (ws_first, ws_last):
+            _need(frame["type"] == "subscribed/account_all_orders")
+            _need(frame["channel"] in (f"account_all_orders:{account}", f"account_all_orders/{account}"))
+            _need(type(frame["orders"]) is dict and not frame["orders"])
+            _empty_metadata(frame)
+            _need(_uint(frame.get("code", 200)) == 200)
+        _need(ws_first is not ws_last and active is not market_active and before is not after)
+        if "transaction_time" in ws_first or "transaction_time" in ws_last:
+            _need(_uint(ws_first["transaction_time"]) <= _uint(ws_last["transaction_time"]))
+        return dict(blocked, status="diagnostic_only", empty_at_samples=True)
+    except (ValueError, ArithmeticError, TypeError, LookupError, AttributeError):
+        return dict(blocked, status="unverified")
 
 
 def _replay(account, market, position, avg, trades, orders, cutoff, tick, lot):

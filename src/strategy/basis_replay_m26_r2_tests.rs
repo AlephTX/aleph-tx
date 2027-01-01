@@ -453,6 +453,42 @@ fn m26_r3_replay_second_leg_revalidation_enforces_pair_release_hurdle() {
     assert_eq!(plan.legs.len(), 2);
     assert!(plan.release_hurdle.is_some());
 
+    // A 0.2 release on each leg moves gross inventory by 0.4. It does not
+    // satisfy a 0.4 single-side tranche. Neither can a one-sided fill.
+    {
+        use crate::strategy::basis_replay::portfolio::PortfolioKernel;
+        let mut split = plan.clone();
+        let first = split
+            .legs
+            .iter_mut()
+            .find(|d| d.incumbent_slot_idx == 0)
+            .unwrap();
+        first.max_close_qty = Some(dec("0.4"));
+        let mut legacy = ReplaySession::new(&configs[0], None, 0).unwrap();
+        let mut same = same_kernel::SameKernelSession::open(&configs[0], None, 0).unwrap();
+        for (p, h, expected) in [
+            ("0.8", "-0.8", false),
+            ("0.6", "-0.8", false),
+            ("0.6", "-0.6", true),
+            ("-0.6", "0.6", false),
+        ] {
+            legacy.runner.inv_primary = dec(p);
+            legacy.runner.inv_hedge = dec(h);
+            same.inv_primary = dec(p);
+            same.inv_hedge = dec(h);
+            assert_eq!(
+                rotation::continue_split(Some(split.clone()), 0, Some(Decimal::ONE), &legacy)
+                    .is_some(),
+                expected
+            );
+            assert_eq!(
+                rotation::continue_split(Some(split.clone()), 0, Some(Decimal::ONE), &same)
+                    .is_some(),
+                expected
+            );
+        }
+    }
+
     // Simulate Leg 1 (slot 0) already executed & freed its $200 gross notional.
     plan.remove_incumbent(0);
     plan.first_leg_fired = true;
@@ -488,7 +524,7 @@ fn m26_r3_replay_second_leg_revalidation_enforces_pair_release_hurdle() {
         false,
         inp_keep,
         &mut sessions,
-        (&[], None),
+        &[],
         &mut plan_keep,
     );
     assert!(
@@ -534,7 +570,7 @@ fn m26_r3_replay_second_leg_revalidation_enforces_pair_release_hurdle() {
         false,
         inp_micro,
         &mut sessions,
-        (&[], None),
+        &[],
         &mut plan_tighten,
     );
     let tightened_target_b = plan_tighten
@@ -581,7 +617,7 @@ fn m26_r3_replay_second_leg_revalidation_enforces_pair_release_hurdle() {
         false,
         inp_abort,
         &mut sessions,
-        (&[], Some(4.0)),
+        &[],
         &mut plan_abort,
     );
     assert!(

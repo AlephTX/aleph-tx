@@ -138,7 +138,12 @@ impl ArcusLivePort {
                             // fully hedged (non-urgent complete fill); urgent or partial fills
                             // return immediately so hedging / orphan unwind / ADL never stalls.
                             let avg_fill_price = if !urgent && status == VenueOrderStatus::Filled {
-                                self.resolve_fill_vwap(oid, filled).await
+                                self.resolve_bound_fill_vwap(
+                                    oid,
+                                    filled,
+                                    Some(vwap::FillBinding::submitted(&wire)),
+                                )
+                                .await
                             } else {
                                 None
                             };

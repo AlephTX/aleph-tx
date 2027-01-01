@@ -279,10 +279,7 @@ impl HyperliquidLivePort {
             let res = trading.cancel_orders(&action).await;
             invalidate_hl_account_cache(&self.account_address, &self.dex).await;
             let statuses = res?;
-            ensure!(
-                statuses.len() == batch.len() && statuses.iter().all(is_hl_cancel_already_terminal),
-                "Hyperliquid cancel batch was not fully acknowledged"
-            );
+            terminal::require_cancel_ack(&statuses, batch.len())?;
             if statuses
                 .iter()
                 .any(|s| matches!(s, ExecutionStatus::Rejected { .. }))
@@ -701,12 +698,7 @@ impl VenuePort for HyperliquidLivePort {
         .await;
         invalidate_hl_account_cache(&self.account_address, &self.dex).await;
         let (statuses, _, _) = res?;
-        ensure!(
-            statuses.len() == 1 && is_hl_cancel_already_terminal(&statuses[0]),
-            "Hyperliquid cancel_order rejected: {:?}",
-            statuses
-        );
-        Ok(())
+        terminal::require_cancel_ack(&statuses, 1)
     }
 
     async fn query_order_terminal(
@@ -720,6 +712,10 @@ impl VenuePort for HyperliquidLivePort {
 
     fn supports_passive_dms(&self) -> bool {
         self.trading.is_some()
+    }
+
+    fn passive_dms_may_be_armed(&self) -> bool {
+        self.supports_passive_dms() && super::dms::hl_lease_may_exist(&self.account_address)
     }
 
     async fn ensure_passive_dms_armed(&self, now_ms: u64) -> Result<()> {
@@ -759,7 +755,6 @@ impl VenuePort for HyperliquidLivePort {
 
 #[path = "venue_port_live_hl_terminal.rs"]
 mod terminal;
-use terminal::is_hl_cancel_already_terminal;
 
 #[cfg(test)]
 #[path = "venue_port_live_hl_tests.rs"]

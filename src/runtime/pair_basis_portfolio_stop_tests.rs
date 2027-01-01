@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "pair_basis_portfolio_dms_tests.rs"]
+mod dms;
+
 #[path = "pair_basis_portfolio_stop_matrix_tests.rs"]
 mod matrix;
 

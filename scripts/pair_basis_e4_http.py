@@ -195,16 +195,25 @@ def _receive(listener: socket.socket, pid: int, uid: int, start: int) -> dict | 
     return dict(received_ns=now, frame_hex=data.hex())
 
 
-def _listen(listener: socket.socket, seconds: int, identity: tuple[int, int, str, str],
-            *, schema: str = SCHEMA, receive=None) -> dict:
+def _listen(
+    listener: socket.socket,
+    seconds: int,
+    identity: tuple[int, int, str, str],
+    *,
+    schema: str = SCHEMA,
+    receive=None,
+    full_window: bool = False,
+) -> dict:
     pid, uid, boot, epoch = identity
     if receive is None:
         receive = _receive
-    require(meter.runner_epoch_digest(boot, pid, meter._start_ticks(pid)) == epoch)
+    sender = orders._SenderWatch(pid, boot, epoch)
+    require(sender.matches() and not sender.gone)
     start = time.monotonic_ns()
     until = start + seconds * 1_000_000_000
     frames: list[dict] = []
     errors = 0
+    quiet_after_exit = False
     while (now := time.monotonic_ns()) < until:
         if len(frames) + errors >= meter.MAX_ATTEMPTS:
             errors += 1
@@ -213,40 +222,45 @@ def _listen(listener: socket.socket, seconds: int, identity: tuple[int, int, str
         try:
             frame = receive(listener, pid, uid, start)
             if frame is not None:
-                try:
-                    current = meter._start_ticks(pid)
-                except FileNotFoundError:
-                    # Already queued datagrams can outlive their sender. Only
-                    # the independent meter/journal pair can verify its exit.
-                    current = None
-                if current is not None and meter.runner_epoch_digest(boot, pid, current) != epoch:
+                if quiet_after_exit or not sender.matches():
                     errors += 1
                     break
                 frames.append(frame)
         except TimeoutError:
-            try:
-                current = meter._start_ticks(pid)
-            except FileNotFoundError:
-                break  # A quiet socket cannot establish clean exit. Meter and journal must do so.
-            if meter.runner_epoch_digest(boot, pid, current) != epoch:
+            if not sender.matches():
                 errors += 1
                 break
+            if sender.gone and not full_window:
+                break
+            quiet_after_exit = sender.gone
         except ValueError:
             errors += 1
+            if full_window:
+                break
     finish = time.monotonic_ns()
     if boot != meter._boot_domain():
         errors += 1
-    return dict(schema=schema, boot_domain=boot, runner_epoch_digest=epoch, start_ns=start, end_ns=finish,
-                clock="CLOCK_MONOTONIC", frames=frames, errors=errors)
+    return dict(
+        schema=schema,
+        boot_domain=boot,
+        runner_epoch_digest=epoch,
+        start_ns=start,
+        end_ns=finish,
+        clock="CLOCK_MONOTONIC",
+        frames=frames,
+        errors=errors,
+    )
 
 
-def _collect(path: Path, seconds: int, output: Path, *, schema: str, receive, witness: bool) -> dict:
+def _collect(
+    path: Path, seconds: int, output: Path, *, schema: str, receive, witness: bool, full_window: bool = False
+) -> dict:
     require(sys.platform == "linux" and 1 <= natural(seconds) <= 3600)
     require(path.is_absolute() and path.parent.resolve() == path.parent and path != output)
     require(not os.path.lexists(path))
     identity = orders._identity(path, http=not witness, witness=witness)
     with os.fdopen(meter._open_private(output), "wb") as dst, meter._boundary_socket(path) as listener:
-        record = _listen(listener, seconds, identity, schema=schema, receive=receive)
+        record = _listen(listener, seconds, identity, schema=schema, receive=receive, full_window=full_window)
         data = (canonical(record) + "\n").encode()
         info = os.fstat(dst.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600)
@@ -254,12 +268,13 @@ def _collect(path: Path, seconds: int, output: Path, *, schema: str, receive, wi
         dst.write(data)
         dst.flush()
         os.fsync(dst.fileno())
-    return dict(status="INCOMPLETE_EVIDENCE", live_authorized=False, received=len(record["frames"]),
-                errors=record["errors"])
+    return dict(
+        status="INCOMPLETE_EVIDENCE", live_authorized=False, received=len(record["frames"]), errors=record["errors"]
+    )
 
 
-def collect(path: Path, seconds: int, output: Path) -> dict:
-    return _collect(path, seconds, output, schema=SCHEMA, receive=_receive, witness=False)
+def collect(path: Path, seconds: int, output: Path, *, full_window: bool = False) -> dict:
+    return _collect(path, seconds, output, schema=SCHEMA, receive=_receive, witness=False, full_window=full_window)
 
 
 def _main(collector, description: str | None) -> int:
@@ -267,9 +282,14 @@ def _main(collector, description: str | None) -> int:
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--full-window",
+        action="store_true",
+        help="Listen through the requested duration after runner exit. Does not prove clean exit.",
+    )
     args = parser.parse_args()
     try:
-        print(canonical(collector(args.socket, args.seconds, args.output)))
+        print(canonical(collector(args.socket, args.seconds, args.output, full_window=args.full_window)))
     except (OSError, LookupError, TypeError, ValueError, meter.subprocess.SubprocessError):
         print('{"status":"capture_failed","live_authorized":false}')
         return 2

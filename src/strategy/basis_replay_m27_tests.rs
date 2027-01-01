@@ -400,3 +400,42 @@ fn m27_a_dual_kernel_replay_risk_cap_plan_tightens_high_vol_exposure_and_matches
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m27_window_controls_stay_independent_of_pair_enabled_manifests() {
+    let request = two_sym_risk_plan("MU", 10.0, "NVDA", 40.0, 200.0);
+    for count in [1, 2] {
+        let manifest = PortfolioReplayManifest {
+            cap_rotation: CapRotationConfig {
+                max_incumbents_per_rotation: count,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for include_pair in [false, true] {
+            let arms = crate::strategy::basis_replay::walkforward::build_window_ablation_arms(
+                &manifest,
+                &[],
+                &request,
+                include_pair,
+                true,
+            );
+            assert_eq!(arms.len(), if include_pair { 12 } else { 11 });
+            for arm in arms {
+                let pair = include_pair
+                    && matches!(
+                        arm.name.as_str(),
+                        "m26a_cap_rotation_pair"
+                            | "m19_m26_joint_full_stack"
+                            | "m19_m27_joint_risk_capped"
+                    );
+                assert_eq!(
+                    arm.cap_rotation.max_incumbents_per_rotation,
+                    if pair { 2 } else { 1 },
+                    "{}",
+                    arm.name
+                );
+            }
+        }
+    }
+}

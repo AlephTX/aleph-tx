@@ -101,12 +101,17 @@ async fn paired_reads_after_limit(limit: &'static str, deferred: &'static str) -
 }
 
 /// Exercise adapters with a contradictory typed result after the matcher filled.
+pub(super) fn receive_429() -> Result<()> {
+    let response = tokio_tungstenite::tungstenite::http::Response::builder()
+        .status(429)
+        .body(Vec::<u8>::new())?;
+    crate::order_budget::rest_load::ArcusHttp::default().received(&response.into());
+    Ok(())
+}
+
 pub(super) fn limited_ack(fault: &str, mut ack: VenueOrderResult) -> Result<VenueOrderResult> {
     if fault == "limit_header" {
-        let response = tokio_tungstenite::tungstenite::http::Response::builder()
-            .status(429)
-            .body(Vec::<u8>::new())?;
-        crate::order_budget::rest_load::ArcusHttp::default().received(&response.into());
+        receive_429()?;
         return Ok(ack);
     }
     ack.reason = Some("HTTP 429 Too Many Requests".into());

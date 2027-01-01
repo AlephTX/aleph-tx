@@ -567,6 +567,22 @@ impl VenuePort for ArcusLivePort {
         self.has_fast_terminal_feed_inner()
     }
 
+    fn observe_fenced_ioc(
+        &self,
+        query: &super::super::FencedIoc,
+    ) -> Option<super::super::FencedObservation> {
+        if query.market != u32::from(self.market.market_id) {
+            return None;
+        }
+        let blocked = self.conflicts.try_lock().ok()?;
+        self.passive_witness.as_ref()?.observe_fenced(
+            self.account.address(),
+            self.account.index(),
+            query,
+            |oid, cid| !blocked.blocks(Some(oid), Some(cid)),
+        )
+    }
+
     fn try_poll_order_terminal_fast(
         &self,
         client_order_id: &str,
@@ -657,6 +673,10 @@ impl VenuePort for ArcusLivePort {
 
     fn supports_passive_dms(&self) -> bool {
         self.trading.is_some()
+    }
+
+    fn passive_dms_may_be_armed(&self) -> bool {
+        self.supports_passive_dms() && super::dms::arcus_lease_may_exist(&self.account)
     }
 
     async fn ensure_passive_dms_armed(&self, _now_ms: u64) -> Result<()> {

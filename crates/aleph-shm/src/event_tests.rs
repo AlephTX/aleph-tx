@@ -187,6 +187,106 @@ mod std_tests {
 
     #[cfg(not(miri))]
     #[test]
+    fn v2_open_at_tail_rejects_unpublished_write_index() {
+        let path = std::env::temp_dir().join(format!("aleph_shm_tail_{}", uuid::Uuid::new_v4()));
+        let mut raw = vec![0u8; V2_TOTAL_SIZE];
+        raw[0..8].copy_from_slice(&7u64.to_ne_bytes());
+        raw[8..16].copy_from_slice(&13u64.to_ne_bytes());
+        raw[16..24].copy_from_slice(&4u64.to_ne_bytes());
+        std::fs::write(&path, raw).unwrap();
+        let opened = ShmEventReaderV2::open_at_tail(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            matches!(opened, Err(ShmError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn v2_tail_seek_retains_cursor_on_exhaustion_and_flags_restart() {
+        let mut reader = ring_v2(7, 13, ShmPrivateEventV2::default());
+        reader.local_read_idx = 5;
+        reader.local_epoch = 1;
+        reader.skip_to_end();
+        assert_eq!((reader.local_read_idx(), reader.local_epoch), (5, 1));
+        assert!(reader.take_integrity_loss());
+
+        let mut reader = ring_v2(7, 14, ShmPrivateEventV2::default());
+        reader.local_epoch = 1;
+        reader.skip_to_end();
+        assert_eq!((reader.local_read_idx(), reader.local_epoch), (7, 0));
+        assert!(reader.take_integrity_loss());
+        reader.skip_to_end();
+        assert!(!reader.take_integrity_loss());
+        reader.local_read_idx = 8;
+        reader.skip_to_end();
+        assert!(reader.take_integrity_loss());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn v2_epoch_reset_during_contention_retains_first_surviving_event() {
+        // Two snapshots of the same replacement ring before and after
+        // publication. The old reader was far ahead of its reset index.
+        let publishing = ring_v2(1, 1, ShmPrivateEventV2::default());
+        let published = ring_v2(1, 2, ShmPrivateEventV2::default());
+        let (mut idx, mut epoch, mut lost) = (100, 1, false);
+        let mut read = |reader: &ShmEventReaderV2| {
+            let event = try_read_v2_ring(
+                &RawV2Ring(reader.data),
+                V2_RING_BUFFER_SLOTS,
+                64,
+                &mut idx,
+                &mut epoch,
+                &mut lost,
+            );
+            (event.map(|e| e.sequence), idx, std::mem::take(&mut lost))
+        };
+        assert_eq!(read(&publishing), (None, 100, true));
+        assert_eq!(read(&published), (None, 0, true));
+        assert_eq!(read(&published), (Some(0), 1, false));
+        assert_eq!(read(&published), (None, 1, false));
+    }
+
+    #[test]
+    fn v2_index_regression_and_idle_polls_revalidate_the_epoch() {
+        // The writer restarts after the first epoch read but before the
+        // cursor check. A poll with no readable slot still needs validation.
+        struct Restart(std::cell::Cell<u64>);
+        impl V2RingAccess for Restart {
+            fn load_producer_epoch(&self) -> u64 {
+                self.0.replace(2)
+            }
+            fn load_generation(&self) -> u64 {
+                2
+            }
+            fn load_write_idx(&self) -> u64 {
+                1
+            }
+            fn load_slot_words(&self, _: usize) -> [u64; 16] {
+                panic!("no readable slot at the old cursor")
+            }
+        }
+        for (mut idx, expected) in [(1, 1), (100, 0)] {
+            let (mut epoch, mut lost) = (1, false);
+            let ring = Restart(std::cell::Cell::new(1));
+            assert!(
+                try_read_v2_ring(
+                    &ring,
+                    V2_RING_BUFFER_SLOTS,
+                    2,
+                    &mut idx,
+                    &mut epoch,
+                    &mut lost
+                )
+                .is_none()
+            );
+            assert_eq!((idx, epoch, lost), (expected, 2, true));
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
     fn v2_open_at_tail_skips_preexisting_events_without_integrity_loss() {
         let dir = std::env::temp_dir().join(format!(
             "aleph_shm_tail_{}_{}",

@@ -388,14 +388,12 @@ impl RotationStepCtx<'_> {
     ) -> anyhow::Result<crate::strategy::pair_basis::PairStepOutcome> {
         coords[idx].set_funding_carry_ranking(self.policy.funding_carry_ranking);
         let now_ms = clock.now_unix_ms();
-        if let Some(leg_b) = rot_plan
-            .as_ref()
-            .filter(|p| p.first_leg_fired)
-            .and_then(|p| p.leg_for_slot(idx))
+        if let Some(plan) = rot_plan.as_ref().filter(|p| p.first_leg_fired)
+            && let Some(leg_b) = plan.leg_for_slot(idx)
         {
             if let Some(tightened) = rotation_state.is_second_leg_still_needed(
                 leg_b,
-                rot_plan.as_ref().and_then(|p| p.release_hurdle),
+                plan,
                 coords,
                 self.telemetry,
                 self.daily_loss,
@@ -429,6 +427,8 @@ impl RotationStepCtx<'_> {
             .as_ref()
             .and_then(|p| p.leg_for_slot(idx))
             .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
+        let before_primary = coords[idx].core().inv_primary();
+        let balanced_before = before_primary == -coords[idx].core().inv_hedge();
         let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
         let before_rot_preempts = coords[idx].metrics().cap_rotation_passive_preempts;
         let before_open_ntl = coords[idx].open_notional_usd();
@@ -501,19 +501,48 @@ impl RotationStepCtx<'_> {
             settle_ms,
             self.policy.cap_rotation.cooldown_ms,
         );
-        if let Some(plan) = rot_plan.as_mut()
-            && plan.contains_incumbent(idx)
-        {
-            if leg_dispatched {
-                plan.remove_incumbent(idx);
-                if plan.legs.is_empty() {
-                    *rot_plan = None;
-                } else {
-                    plan.first_leg_fired = true;
+        if rot_plan.as_ref().is_some_and(|p| p.contains_incumbent(idx)) {
+            use crate::strategy::pair_basis::PairStepOutcome as Outcome;
+            let after = coords[idx].core();
+            let released = match step.as_ref() {
+                Ok(Outcome::PairedExecuted {
+                    kind: "exit",
+                    first_filled,
+                    second_filled,
+                    orphan_unwound,
+                    residual,
+                    realized_edge_bps,
+                    ..
+                }) if first_filled == second_filled
+                    && orphan_unwound.is_zero()
+                    && residual.is_zero()
+                    && after.inv_primary() == -after.inv_hedge()
+                    && (after.inv_primary().is_zero()
+                        || before_primary.is_sign_negative()
+                            == after.inv_primary().is_sign_negative())
+                    && before_inv_abs - after.inv_primary().abs() == *first_filled =>
+                {
+                    Some((*first_filled, *realized_edge_bps))
                 }
-            } else if plan.is_pair() || plan.first_leg_fired {
-                *rot_plan = None;
-            }
+                Ok(Outcome::ShadowSignal {
+                    action_kind: "exit_pair_ioc",
+                    qty: Some(q),
+                    ..
+                }) => Some((*q, None)),
+                _ if coords[idx].has_active_passive_exit()
+                    && before_primary == after.inv_primary()
+                    && after.inv_primary() == -after.inv_hedge() =>
+                {
+                    coords[idx].pending_rotation_qty().map(|qty| (qty, None))
+                }
+                _ => None,
+            };
+            // A zero-fill preemption may have replaced the pair with a freshly
+            // scored single exit. Only the dispatched plan can fund a sibling.
+            let emitted = coords[idx].metrics().cap_rotation_exits_emitted > before_rot_emitted;
+            *rot_plan = step_rot_plan
+                .filter(|_| leg_dispatched && emitted && balanced_before)
+                .and_then(|p| p.after_dispatch(idx, before_inv_abs, released));
         }
         step
     }

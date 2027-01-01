@@ -77,10 +77,9 @@ async fn check_shutdown_evidence(
             "shutdown_unverified"
         }
     );
-    // Order evidence can resolve the missing order independently of the position read.
-    let allow_local = missing_order && orders == Some(0);
-    assert_eq!(local, usize::from(allow_local));
-    assert_eq!(pending, usize::from(missing_order && !allow_local));
+    // Neither an empty order book nor a flat account can settle missing history.
+    assert_eq!(local, 0);
+    assert_eq!(pending, usize::from(missing_order));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -100,14 +99,14 @@ async fn shutdown_rejects_both_final_reads_failing() {
 }
 
 #[tokio::test]
-async fn shutdown_missing_order_requires_final_drain_evidence() {
-    check_shutdown_evidence(Some(0), Some(0.0), true, true).await;
+async fn shutdown_missing_order_remains_unresolved_after_final_drain() {
+    check_shutdown_evidence(Some(0), Some(0.0), true, false).await;
     check_shutdown_evidence(Some(1), Some(0.0), true, false).await;
     check_shutdown_evidence(None, Some(0.0), true, false).await;
 }
 
 #[tokio::test]
-async fn shutdown_verified_drain_can_resolve_order_even_if_position_read_fails() {
+async fn shutdown_missing_order_stays_reserved_when_position_read_fails() {
     check_shutdown_evidence(Some(0), None, true, false).await;
 }
 

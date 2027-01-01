@@ -662,10 +662,11 @@ async fn shutdown_ws_helpers_handle_open_orders_cancel_and_history_under_waf_lat
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].order_index, 888);
 
-    let hist = bundle
-        .lighter_historical_orders_ws_or_rest(&lt, &[556, 999], 1_010)
-        .await
-        .unwrap();
+    let (source, result) = bundle
+        .lighter_history_with_route(&lt, &[556, 999], 1_010)
+        .await;
+    assert_eq!(source.diagnostic(&result, &[556, 999], 42, 110), "ws_gap");
+    let hist = result.unwrap();
     assert_eq!(hist.len(), 1);
     assert_eq!(hist[0].client_order_index, 556);
     assert_eq!(hist[0].filled_base_amount, Decimal::new(1, 1));
@@ -690,6 +691,10 @@ async fn shutdown_ws_helpers_handle_open_orders_cancel_and_history_under_waf_lat
         .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
+    // A reconciling lane also disqualifies an otherwise warm WS cache.
+    let (source, result) = bundle.lighter_history_with_route(&lt, &[556], 1_021).await;
+    assert!(result.is_err());
+    assert_eq!(source.diagnostic(&result, &[556], 42, 110), "rest_blocked");
     // When WS is absent and WAF is tripped, historical lookup fails closed without HTTP hits.
     bundle.lighter_ws = None;
     assert!(

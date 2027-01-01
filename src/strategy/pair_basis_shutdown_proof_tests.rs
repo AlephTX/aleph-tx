@@ -3,14 +3,12 @@
 use super::*;
 use crate::runtime::venue_port::{
     BeforeSend, RecoveryLookup, VenueAccountState, VenueOrderReq, VenueOrderResult,
-    VenueOrderStatus, VenuePort,
+    VenueOrderStatus, VenuePort, quantize_price_for_tick,
 };
+use crate::strategy::pair_basis::floor_stop_qty;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use std::sync::Mutex;
-
-#[path = "pair_basis_shutdown_guard_tests.rs"]
-mod guards;
 
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
@@ -18,7 +16,10 @@ mod guards;
 ))]
 #[path = "pair_basis_shutdown_e4_tests.rs"]
 mod e4;
-
+#[path = "pair_basis_shutdown_guard_tests.rs"]
+mod guards;
+#[path = "pair_basis_shutdown_handoff_tests.rs"]
+mod handoff;
 #[path = "pair_basis_shutdown_pool_tests.rs"]
 mod pool;
 
@@ -36,6 +37,9 @@ struct LostReply {
 impl VenuePort for LostReply {
     fn spec(&self) -> &VenueMarketSpec {
         self.inner.spec()
+    }
+    fn quantize_limit_price(&self, _: Decimal, buy: bool) -> Option<Decimal> {
+        (self.fault == "tick_worse").then_some(Decimal::new(if buy { 1004 } else { 995 }, 1))
     }
     async fn fetch_book(&self, now: u64) -> Result<NormalizedLegBook> {
         self.wait_for_peer_limit("defer_book").await;
@@ -111,6 +115,7 @@ impl VenuePort for LostReply {
             return Ok(ack);
         }
         ack.filled_qty = Decimal::ZERO;
+        ack.avg_fill_price = None; // Lost receipt hides the fill price as well as the quantity.
         ack.status = VenueOrderStatus::UncertainTimeout;
         if self.fault == "no_oid" {
             ack.exchange_order_id = None
@@ -123,16 +128,19 @@ impl VenuePort for LostReply {
         before: &mut BeforeSend<'_>,
     ) -> Result<VenueOrderResult> {
         let mut wire = req.clone();
-        wire.limit_price = if self.fault == "wire_cap" {
-            Decimal::from(150)
-        } else {
-            wire.limit_price.round_dp(1)
+        wire.limit_price = match self.fault {
+            "wire_cap" => Decimal::from(150),
+            "wire_worse" if req.is_buy => Decimal::new(10039, 2),
+            "wire_worse" => Decimal::new(995, 1),
+            _ => quantize_price_for_tick(req.limit_price, Decimal::new(1, 1), req.is_buy),
         };
         if self.fault == "exit_before_pending" {
             std::process::exit(73)
         }
-        if self.fault == "slow_prepare" {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        match self.fault {
+            "slow_prepare" => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
+            "prepare_header" => guards::receive_429()?,
+            _ => (),
         }
         before(&wire, Some(42))?;
         if self.fault == "exit_after_pending" {
@@ -226,12 +234,7 @@ async fn replay(
     p.set_book(book(T, "100.07", "100.09"));
     h.set_book(book(T, "100", "100.1"));
     p.push_outcome(SimOrderOutcome::FillRatio(Decimal::new(ratio, 2)));
-    let lost = LostReply {
-        inner: p.clone(),
-        other: h.clone(),
-        fault,
-        response: Mutex::default(),
-    };
+    let lost = lose(&p, &h, fault);
     let (dir, journal) = if with_journal {
         let (dir, j) = temp_journal("proof", T);
         (Some(dir), Some(j))
@@ -348,8 +351,7 @@ fn shutdown_target_never_increases_or_reverses_net_exposure() {
                         let qty = if target < step.into() {
                             Decimal::ZERO
                         } else {
-                            crate::strategy::basis_core::quantize_step_qty(target, step.into())
-                                .unwrap()
+                            floor_stop_qty(target, step.into()).unwrap()
                         };
                         assert_eq!(qty, Decimal::from(expected));
                         let after = net + sign * expected;

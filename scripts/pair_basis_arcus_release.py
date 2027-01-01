@@ -32,6 +32,7 @@ SOURCES = {
     "end": ROOT,
 }
 VERSION = r"production-v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9]+)?"
+BUILD = r"[0-9a-f]{7,40}"
 TARGET = "production-v1.23.0"
 BASELINE = "production-v1.22.2"
 PLANNED_MS = 1798495200000
@@ -40,10 +41,13 @@ PLANNED_MS = 1798495200000
 def engine_rules(section: str) -> bool:
     # Match the two stated changes together, in the same single release.
     line = " ".join(section.replace("`", "").lower().split())
-    return all(
+    match_first = (
+        "non-alo orders match before in-flight cancels apply",
+        "ioc, fok and gtt orders now match before in-flight cancels apply",
+    )
+    return any(clause in line for clause in match_first) and all(
         text in line
         for text in (
-            "non-alo orders match before in-flight cancels apply",
             "ioc and fok orders are no longer cancelable",
             "acknowledged but has no effect",
         )
@@ -54,7 +58,7 @@ def runtime(raw: bytes) -> str | None:
     if not raw:
         return None
     obj = json.loads(raw, object_pairs_hook=_unique)
-    require(obj["status"] == "running" and re.fullmatch(VERSION, obj["version"]))
+    require(obj["status"] == "running" and re.fullmatch(f"(?:{VERSION}|{BUILD})", obj["version"]))
     return obj["version"]
 
 
@@ -66,14 +70,16 @@ def classify(bodies: dict[str, bytes]) -> dict:
     announced = re.search(r"Planned for `(" + VERSION + r")`", plan)
     upcoming = announced[1] if announced else None
     parts = re.split(r"(?m)^(" + VERSION + r")\s*$", live)
-    matches = bool(first and first == last == documented and len(parts) > 2 and parts[1] == documented)
+    current_section = bool(documented and len(parts) > 2 and parts[1] == documented)
+    matches = bool(first and first == last == documented and current_section)
+    documented_rules = current_section and engine_rules(parts[2])
     planned = bool(upcoming == TARGET and "not yet live on mainnet" in plan and engine_rules(plan))
     status = "UNRESOLVED"
-    if matches and first == BASELINE and planned and not engine_rules(parts[2]):
+    if matches and first == BASELINE and planned and not documented_rules:
         status = "PLANNED_NOT_LIVE"
-    elif matches and first == TARGET and engine_rules(parts[2]) and not planned:
+    elif matches and first == TARGET and documented_rules and upcoming != TARGET:
         status = "DOCUMENTED_AS_LIVE"
-    return dict(
+    report = dict(
         status=status,
         runtime_before=first,
         runtime_after=last,
@@ -89,6 +95,15 @@ def classify(bodies: dict[str, bytes]) -> dict:
         live_authorized=False,
         scorable=False,
     )
+    # A build identifier cannot be joined to a release name by proximity.
+    # Retain that distinction without changing older tagged reports.
+    if any(value and re.fullmatch(BUILD, value) for value in (first, last)):
+        report.update(
+            build_to_release_verified=False,
+            same_runtime_build=bool(first and first == last),
+            mainnet_doc_engine_rules=documented_rules,
+        )
+    return report
 
 
 def fetch(url):

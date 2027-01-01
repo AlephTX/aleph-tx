@@ -21,6 +21,12 @@ _PHASES = ("calibration", "holdout")
 _MILLION = 1_000_000
 
 
+class _MakerEvidence(TypedDict):
+    attempts: int
+    first_local_blocker: dict[str, int]
+    remaining_orders_needing_proof: dict[str, int]
+
+
 class _JournalAudit(TypedDict):
     schema: str
     status: str
@@ -29,6 +35,7 @@ class _JournalAudit(TypedDict):
     files: int
     errors: dict[str, int]
     gaps: list[str]
+    maker_evidence: dict[str, _MakerEvidence]
     phases: dict[str, dict[str, dict[str, int | list[int] | None]]]
 
 
@@ -53,6 +60,14 @@ class _BaselineReport(TypedDict):
     gaps: list[str]
     phases: dict[str, _BaselinePhase]
     validation: dict[str, float] | None
+
+
+class _SlotSensitivity(TypedDict):
+    slots: int
+    ranges: dict[str, list[float]]
+    error_sign_can_flip: bool
+    queue_fitted: bool
+    live_authorized: bool
 
 
 class _FrozenPhase(TypedDict):
@@ -118,7 +133,46 @@ def _outcome(row, qty):
     return outcome
 
 
-def _read_file(lines, bounds, counts, errors, slots):
+def _maker_bucket(order, outcome):
+    """Necessary local conditions only, in the same clock units as the four-stream join."""
+    if order.get("repeated_ack"):
+        return "repeated_ack"
+    if outcome in ("conflict", "unresolved", "local_cancel"):
+        return outcome
+    if order["ns"] % _MILLION or order["last_ns"] % _MILLION:
+        return "non_ms_journal_clock"
+    if order.get("price_conflict"):
+        return "maker_price_conflict"
+    if not order["resting"]:
+        if order.get("uncertain"):
+            return "uncertain_ack"
+        return "needs_rejection" if outcome == "zero" else "fill_without_resting_ack"
+    if not order["terminal_oid"]:
+        return "missing_terminal_order_id"
+    # There must be room for intent_ms < arrival_ms < terminal_ms <= local_terminal_ms.
+    if order["last_ns"] - order["ns"] < 2 * _MILLION:
+        return "no_admission_interval"
+    return "needs_" + outcome
+
+
+def _maker_evidence(buckets: Counter) -> _MakerEvidence:
+    """Count orders, never inferred execution fragments. Proof requirements can overlap."""
+    rejected, zero, partial, full = (buckets["needs_" + k] for k in ("rejection", "zero", "partial", "full"))
+    resting = zero + partial + full
+    return _MakerEvidence(
+        attempts=sum(buckets.values()),
+        first_local_blocker={k: v for k, v in buckets.items() if not k.startswith("needs_")},
+        remaining_orders_needing_proof=dict(
+            dispatch_and_terminal=resting + rejected,
+            native_rejection=rejected,
+            entry_depth_and_prints=resting,
+            private_fills_and_public_matches=partial + full,
+            effective_cancellation=zero + partial,
+        ),
+    )
+
+
+def _read_file(lines, bounds, counts, errors, slots, evidence):
     start, split, end = bounds
     orders = {}
     owners = {}
@@ -176,6 +230,8 @@ def _read_file(lines, bounds, counts, errors, slots):
                     oid=None,
                 )
                 order["route"] = _route(row, epoch)
+                if order["route"] == "post_only_exit":
+                    order["price"] = _decimal(row["price"])
                 order["qty"] = _decimal(row["qty"])
                 _check(order["qty"] > 0)
                 continue
@@ -190,18 +246,32 @@ def _read_file(lines, bounds, counts, errors, slots):
             _check(ns >= order["last_ns"] and epoch == order["epoch"] and not order["outcome"])
             order["last_ns"] = ns
             oid = row.get("order_id")
+            maker = order["route"] == "post_only_exit"
+            if maker and event == "intent_accepted202" and order["oid"] is not None:
+                # An uncertain observation followed by a resting one cannot
+                # be condensed to a single unambiguous admission.
+                errors["repeated_maker_ack"] += 1
+                order["repeated_ack"] = order["invalid"] = True
+                continue
             if oid is not None:
                 _check(isinstance(oid, str) and oid and order["oid"] in (None, oid))
+                if maker:
+                    _check(oid.strip() == oid and len(oid) <= 256)
                 role = _ID.fullmatch(cid)
                 _check(role and owners.setdefault((epoch, role[2], oid), cid) == cid)
                 order["oid"] = oid
             if event == "intent_accepted202":
                 _check(oid and row["status"] in ("resting", "uncertain"))
                 _check(row["status"] != "resting" or order["route"] == "post_only_exit")
+                order["uncertain"] = row["status"] == "uncertain"
                 order["resting"] |= row["status"] == "resting"
             elif event == "intent_terminal":
                 order["outcome"] = _outcome(row, order["qty"])
                 order["same_stamp"] = ns == order["ns"]
+                if maker:
+                    order["terminal_oid"] = oid is not None
+                    if row.get("avg_price") is not None:
+                        order["price_conflict"] = _decimal(row["avg_price"]) != order["price"]
             elif event == "intent_cancelled_locally":
                 _check(order["oid"] is None)
                 order["outcome"] = "local_cancel"
@@ -215,8 +285,11 @@ def _read_file(lines, bounds, counts, errors, slots):
         errors["missing_or_duplicate_slot"] += 1
     slots.add(symbol)
     for order in orders.values():
-        stats = counts[_PHASES[int(order["ns"] >= split)]][order["route"]]
+        phase = _PHASES[int(order["ns"] >= split)]
+        stats = counts[phase][order["route"]]
         outcome = "conflict" if order["invalid"] else order["outcome"] or "unresolved"
+        if order["route"] == "post_only_exit":
+            evidence[phase][_maker_bucket(order, outcome)] += 1
         stats["attempts"] += 1
         stats[outcome] += 1
         if order.get("same_stamp"):
@@ -243,16 +316,29 @@ def _rates(stats) -> dict[str, int | list[int] | None]:
 
 def audit_journals(journals, *, start_ms, split_ms, end_ms, expected_files=38) -> _JournalAudit:
     """One iterable of JSON lines per main slot journal; UTC millisecond half-open windows."""
+    return _audit(journals, start_ms, split_ms, end_ms, expected_files, None)
+
+
+def _audit(journals, start_ms, split_ms, end_ms, expected_files, contributions) -> _JournalAudit:
     _check(_int(start_ms) < _int(split_ms) < _int(end_ms) and _int(expected_files))
     bounds = tuple(t * _MILLION for t in (start_ms, split_ms, end_ms))
     counts = {phase: {route: Counter() for route in _ARMS} for phase in _PHASES}
+    evidence = {phase: Counter() for phase in _PHASES}
     errors = Counter()
     slots = set()
     files = 0
     try:
         for lines in journals:
             files += 1
-            _read_file(lines, bounds, counts, errors, slots)
+            if contributions is None or files > expected_files:
+                _read_file(lines, bounds, counts, errors, slots, evidence)
+                continue
+            local = {phase: {route: Counter() for route in _ARMS} for phase in _PHASES}
+            _read_file(lines, bounds, local, errors, slots, evidence)
+            for phase in _PHASES:
+                for route in _ARMS:
+                    counts[phase][route].update(local[phase][route])
+            contributions.append(tuple(local[phase]["post_only_exit"] for phase in _PHASES))
     except OSError:
         errors["unreadable_input"] += 1
     if files != expected_files or len(slots) != expected_files:
@@ -264,6 +350,7 @@ def audit_journals(journals, *, start_ms, split_ms, end_ms, expected_files=38) -
         fitted=False,
         files=files,
         errors=dict(errors),
+        maker_evidence={phase: _maker_evidence(buckets) for phase, buckets in evidence.items()},
         gaps=["unverified_submission_coverage", "missing_exchange_queue_clocks", "missing_joined_books_and_prints"],
         phases={p: {r: _rates(stats) for r, stats in subset.items()} for p, subset in counts.items()},
     )
@@ -278,6 +365,55 @@ def _wilson(hits: int, n: int) -> list[float] | None:
     center = (hits + z * z / 2) / (n + z * z)
     radius = z * math.sqrt(n * p * (1 - p) + z * z / 4) / (n + z * z)
     return [round(max(0, center - radius), 8), round(min(1, center + radius), 8)]
+
+
+def _baseline_score(train_hits: int, train_n: int, hits: int, n: int) -> dict[str, float]:
+    p = train_hits / train_n
+    observed = hits / n
+    return dict(
+        frozen_probability=round(p, 8),
+        observed_probability=round(observed, 8),
+        prediction_minus_observed_bp=round((p - observed) * 10_000, 4),
+        brier=round((hits * (1 - p) ** 2 + (n - hits) * p**2) / n, 8),
+    )
+
+
+def audit_slot_sensitivity(
+    journals, *, start_ms, split_ms, end_ms, expected_files=38
+) -> tuple[_JournalAudit, _BaselineReport, _SlotSensitivity | None]:
+    """Leave each slot out of BOTH windows. Never publish individual contributions."""
+    contributions = []
+    audit = _audit(journals, start_ms, split_ms, end_ms, expected_files, contributions)
+    base = journal_baseline(audit)
+    if base["gaps"]:
+        return audit, base, None
+    scores = []
+    directions = []
+    for slot in contributions:
+        totals = []
+        for phase, local in zip(_PHASES, slot, strict=True):
+            full = base["phases"][phase]
+            n = full["n"] - local["resting_ack"]
+            if n <= 0:
+                return audit, base, None
+            hits = n - (full["zero"] - local["resting_zero"])
+            totals.extend((hits, n))
+        train_hits, train_n, test_hits, test_n = totals
+        scores.append(_baseline_score(train_hits, train_n, test_hits, test_n))
+        # Cross products preserve the error sign even for tiny differences.
+        directions.append(train_hits * test_n - test_hits * train_n)
+    bounds = {k: [min(s[k] for s in scores), max(s[k] for s in scores)] for k in scores[0]}
+    return (
+        audit,
+        base,
+        _SlotSensitivity(
+            slots=len(scores),
+            ranges=bounds,
+            error_sign_can_flip=min(directions) < 0 < max(directions),
+            queue_fitted=False,
+            live_authorized=False,
+        ),
+    )
 
 
 def journal_baseline(audit) -> _BaselineReport:
@@ -326,14 +462,8 @@ def journal_baseline(audit) -> _BaselineReport:
     validation = None
     if not gaps:
         train, test = phases["calibration"], phases["holdout"]
-        p = (train["full"] + train["partial"]) / train["n"]
-        hits = test["full"] + test["partial"]
-        observed = hits / test["n"]
-        validation = dict(
-            frozen_probability=round(p, 8),
-            observed_probability=round(observed, 8),
-            prediction_minus_observed_bp=round((p - observed) * 10_000, 4),
-            brier=round((hits * (1 - p) ** 2 + test["zero"] * p**2) / test["n"], 8),
+        validation = _baseline_score(
+            train["full"] + train["partial"], train["n"], test["full"] + test["partial"], test["n"]
         )
     return _BaselineReport(
         schema="pair_basis_queue_journal_baseline_v1",

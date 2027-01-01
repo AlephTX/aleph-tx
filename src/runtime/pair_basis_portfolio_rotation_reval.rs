@@ -364,7 +364,7 @@ impl PortfolioRotationState {
     pub(in crate::runtime::pair_basis_portfolio) fn is_second_leg_still_needed<P, H, F>(
         &self,
         leg_b: RotationDecision,
-        hurdle: Option<crate::strategy::basis_rotation::PairReleaseHurdle>,
+        plan: &crate::strategy::basis_rotation::RotationPlan,
         coords: &[PairBasisCoordinator<P, H>],
         telemetry: &PortfolioTelemetry,
         daily_loss: &DailyLossGuard,
@@ -380,7 +380,7 @@ impl PortfolioRotationState {
         H: VenuePort,
         F: FnMut(&str, &str, u64) -> Option<FxQuote>,
     {
-        let h = hurdle?;
+        let h = plan.release_hurdle?;
         let (inc_idx, chal_idx) = (leg_b.incumbent_slot_idx, leg_b.challenger_slot_idx);
         let inc_coord = coords.get(inc_idx)?;
         if !inc_coord.has_open_position()
@@ -484,12 +484,9 @@ impl PortfolioRotationState {
         {
             return None;
         }
-        let first_sac = h
-            .first_slot_for_second(inc_idx)
-            .and_then(|first_slot| self.settled_first_leg_sacrifice_for(first_slot, chal_idx));
         h.tighten_second_leg_target(
             leg_b,
-            first_sac,
+            plan.first_sacrifice_bps,
             score.executable_notional_usd.min(post_cap),
             score.net_edge_bp,
         )

@@ -1,4 +1,5 @@
 use super::arcus_exec::execute_arcus_leg;
+use super::shutdown::LighterStopTrace;
 use super::venues::{ArcusLighterHandles, fetch_live_books, fetch_live_refresh_snapshot};
 use super::{FlattenOutcome, ShmBookFeed};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
@@ -266,6 +267,15 @@ pub(crate) async fn execute_live_leg_monitored(
     order_req: &LiveLegOrder<'_>,
     monitor: Option<PassiveArcusMonitor<'_>>,
 ) -> Result<(Decimal, Decimal, Option<String>, String)> {
+    dispatch_leg(ctx, order_req, monitor, &mut LighterStopTrace::default()).await
+}
+
+async fn dispatch_leg(
+    ctx: &mut LiveExecCtx<'_>,
+    order_req: &LiveLegOrder<'_>,
+    monitor: Option<PassiveArcusMonitor<'_>>,
+    stop: &mut LighterStopTrace,
+) -> Result<(Decimal, Decimal, Option<String>, String)> {
     let mut trace = LatencyTrace::new();
     let rel_clock = RelativeMonotonicClock::new(ctx.clock, ctx.started_mono_ns);
     trace.set_strategy_decision(ctx.clock.now_monotonic_ns());
@@ -343,6 +353,7 @@ pub(crate) async fn execute_live_leg_monitored(
                 norm_px,
                 &mut trace,
                 &mut transport,
+                stop,
             )
             .await
         }
@@ -382,16 +393,7 @@ pub(crate) async fn execute_live_leg_monitored(
             Ok(res)
         }
         Err(LegDispatchError::PreSubmit(err)) => {
-            let _ = dispatched.release_terminal("pre_submit_not_sent");
-            let _ = ctx.journal.append(&ExecutionJournalRecord::IntentTerminal {
-                client_id: order_req.client_id.to_owned(),
-                order_id: None,
-                status: "pre_submit_failed".to_owned(),
-                filled_qty: "0".to_owned(),
-                avg_price: None,
-                journal_ns: JournalNs(ctx.clock.now_unix_ns()),
-                positions: Some(ctx.engine.position_audit()),
-            });
+            stop.finish_pre_submit(ctx, order_req, dispatched)?;
             Err(err)
         }
         Err(LegDispatchError::Uncertain { err, meta }) => {
@@ -415,13 +417,14 @@ async fn execute_lighter_leg(
     norm_px: Decimal,
     trace: &mut LatencyTrace,
     transport: &mut &'static str,
+    stop: &mut LighterStopTrace,
 ) -> std::result::Result<(Decimal, Decimal, Option<String>, String), LegDispatchError> {
     let before_ev = ctx
         .handles
         .lt_ws
         .lighter_position_ws_or_rest(ctx.lighter_trading, order_req.now_ms)
         .await
-        .map_err(LegDispatchError::PreSubmit)?;
+        .map_err(|err| stop.position_read(err))?;
     let side = if order_req.is_buy {
         LighterSide::Buy
     } else {
@@ -473,7 +476,7 @@ async fn execute_lighter_leg(
             clock,
             trace,
             |id| {
-                journal.append(&ExecutionJournalRecord::IntentAccepted202 {
+                let result = journal.append(&ExecutionJournalRecord::IntentAccepted202 {
                     client_id: order_req.client_id.to_owned(),
                     order_id: Some(id.tx_hash.clone()),
                     journal_ns: JournalNs(clock.now_unix_ns()),
@@ -482,7 +485,8 @@ async fn execute_lighter_leg(
                         "signed_pre_send:coi={};qty={};price={}",
                         id.client_order_index, id.normalized_size_dec, id.normalized_price_dec
                     )),
-                })
+                });
+                stop.signed_append(result)
             },
         )
         .await;
@@ -555,8 +559,9 @@ async fn execute_lighter_leg(
                 confirmed.status,
             ))
         }
-        Err(PlaceOrderPreSendError::PreSubmit(err)) => Err(LegDispatchError::PreSubmit(err)),
+        Err(PlaceOrderPreSendError::PreSubmit(err)) => Err(stop.pre_submit(err, trace)),
         Err(PlaceOrderPreSendError::PostSign { err, identity }) => {
+            stop.post_sign();
             if looks_like_rate_limit_error(&format!("{err:#}")) {
                 let _ = ctx.engine.budget_mut().record_rate_limit(
                     SequentialLeg::Lighter,
@@ -579,13 +584,14 @@ async fn execute_lighter_leg(
     }
 }
 
-pub(crate) async fn flatten_residual_positions_live(
+pub(super) async fn flatten_residual_positions_live(
     ctx: &mut LiveExecCtx<'_>,
     cfg: &EntropyLighterConfig,
     e_book: Option<&NormalizedLegBook>,
     l_book: Option<&NormalizedLegBook>,
     now_ms: u64,
     outcome: &mut FlattenOutcome,
+    stop: &mut LighterStopTrace,
 ) {
     let e_tol = flat_tol_for_step(ctx.handles.constraints.entropy_step_size());
     let l_tol = flat_tol_for_step(ctx.handles.constraints.lighter_step_size());
@@ -640,7 +646,7 @@ pub(crate) async fn flatten_residual_positions_live(
                         daily_loss_breached: false,
                         dms_valid: true,
                     };
-                    match execute_live_leg(ctx, &leg_order).await {
+                    match dispatch_leg(ctx, &leg_order, None, stop).await {
                         Ok((filled, _, _, _)) => {
                             if filled > Decimal::ZERO {
                                 let signed = if flatten_buy { filled } else { -filled };
@@ -660,7 +666,7 @@ pub(crate) async fn flatten_residual_positions_live(
                         }
                         Err(err) => {
                             outcome.flatten_errors += 1;
-                            tracing::error!(leg = ?leg, error = %err, "shutdown flatten error");
+                            stop.log_failure(leg, &err);
                         }
                     }
                 }

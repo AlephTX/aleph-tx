@@ -7,7 +7,7 @@ use crate::exchanges::arcus::{Order, order_reason_consistent};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 
-pub(super) const CONFLICT: &str = "arcus_order_lineage_conflict";
+pub(super) use crate::runtime::venue_port::ARCUS_LINEAGE_CONFLICT as CONFLICT;
 const MAX_CONFLICTS: usize = 512;
 const MAX_CONFLICT_MARKETS: usize = 256;
 

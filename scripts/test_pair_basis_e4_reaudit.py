@@ -14,8 +14,10 @@ from pair_basis_stop_capacity import CASES
 from pair_basis_stop_capture import NS_PER_MS, WINDOW_NS
 from test_pair_basis_stop_capture import capture
 
+INVENTORY = (("arcus", 2), ("arcus", 2), ("arcus", 40), ("hl", 2), ("hl", 20))
 
-def _with_pool_reads(rows):
+
+def _with_pool_reads(rows, *, recover_primary=False):
     result = []
     seen = set()
     for row in rows:
@@ -24,11 +26,24 @@ def _with_pool_reads(rows):
             result.append(dict(ns=at, kind="runner", venue="arcus", weight=2, synthetic_pool=True))
             if row["slot"] in seen:
                 # The second pair includes both inventory reads before it.
-                for venue, weight in (("arcus", 2), ("arcus", 2), ("arcus", 40), ("hl", 2), ("hl", 20)):
+                for venue, weight in INVENTORY:
                     at += 1_000_000
                     result.append(dict(ns=at, kind="runner", venue=venue, weight=weight))
             seen.add(row["slot"])
         result.append(row)
+    fault = next((i for i, r in enumerate(result) if r.get("fault") in ("lost_receipt", "timeout")), None)
+    if fault is not None:
+        # _arcus_gaps moves the synthetic gap from the hedge to its primary.
+        # Reserve space for the reads before _time_order offsets both legs.
+        if recover_primary:
+            fault -= 1
+        if result[fault]["leg"] == "primary":
+            result[fault + 1]["ns"] += 4000
+        at = result[fault]["ns"] + 2000
+        result[fault + 1:fault + 1] = [
+            dict(ns=at + 100 * i, kind="runner", venue=venue, weight=weight)
+            for i, (venue, weight) in enumerate(INVENTORY, 1)
+        ]
     return result
 
 

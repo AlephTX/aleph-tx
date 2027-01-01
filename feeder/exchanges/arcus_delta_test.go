@@ -188,8 +188,8 @@ func TestArcusDeltaDriftDetectionDuplicatePriceAndDepletion(t *testing.T) {
 	if states[1003].deltaBook.inSync {
 		t.Fatal("depleted delta book stayed inSync")
 	}
-	if d, _ := depth.ReadDepth(1003, ExchangeArcus); d.TimestampNs != 1798499999300000_000 {
-		t.Fatalf("depleted delta published truncated depth: %+v", d)
+	if _, ok := depth.ReadDepth(1003, ExchangeArcus); ok {
+		t.Fatal("depleted delta must withdraw the obsolete depth")
 	}
 
 	// 4. L2 drift at identical lastSequenceId immediately overwrites SHM with authoritative snapshot.

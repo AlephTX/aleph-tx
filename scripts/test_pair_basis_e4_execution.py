@@ -71,6 +71,48 @@ class ExecutionTests(unittest.TestCase):
                 else:
                     self.check_gap(data, "normal", "overlapping_stop_orders")
 
+    def test_original_slot_is_not_the_dispatch_rank(self):
+        # The portfolio can put the larger matched HL position first.
+        # The independent trial and AE43 must still agree on each original
+        # slot. Journal rows are grouped per slot, not by portfolio rank.
+        data = copy.deepcopy(self.seed)
+        record = data["records"]["normal"]
+        trial = data["capture"]["trials"]["normal"]
+        for event in trial["streams"][0]["events"]:
+            if event.get("slot") in (0, 1):
+                event["slot"] = 1 - event["slot"]
+        self.check_gap(data, "normal", "missing_or_inconsistent_chain")
+        for item in record["orders"]["frames"]:
+            raw = bytes.fromhex(item["frame_hex"])
+            if len(raw) == orders.ORDER.size:
+                frame = list(orders.ORDER.unpack(raw))
+                if frame[5] in (0, 1):
+                    frame[5] = 1 - frame[5]
+                    item["frame_hex"] = orders.ORDER.pack(*frame).hex()
+        report = chain.audit(data)
+        self.assertIn("normal", report["consistent_cases"], report["coverage_gaps"]["normal"])
+        self.assertFalse(report["dispatch_priority_verified"])
+        self.assertFalse(report["live_authorized"] or report["provenance_verified"])
+        self.assertIn("unreachable_post_429", report["coverage_gaps"]["rate_limit"])
+
+    def test_serial_pass_cannot_return_to_an_earlier_partial_slot(self):
+        # Each slot alone would satisfy the fill and residual quantities.
+        # A released slot must not be revisited after switching slots.
+        first = [(16, 0, 2, 1), (16, 1, 1, 1)]
+        residual = [(16, 0, 1, 1), (16, 1, 1, 1)]
+        pair = [(15, 0, 1, 1), (15, 1, 1, 1)]
+
+        def gap(steps):
+            groups, quantities = {}, {}
+            for seq, (slot, leg, qty, fill) in enumerate(steps, 1):
+                groups[seq] = [(2 * seq, 5, seq, 2 * seq - 1, 2 if leg else 12, slot, leg, qty, fill)]
+                quantities[seq] = qty
+            return chain._execution_gap(groups, quantities)
+
+        self.assertIsNone(gap(first + residual + pair))
+        self.assertEqual(gap(first + pair + residual), "unreachable_stop_order_sequence")
+        self.assertEqual(gap(pair[:1] + first + residual + pair[1:]), "unreachable_stop_order_sequence")
+
     def test_partial_primary_pairs_once_and_matches_relative_hedge_sizes(self):
         data = copy.deepcopy(self.seed)
         case = "partial_fill"

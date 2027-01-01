@@ -613,3 +613,51 @@ async fn arcus_rest_zero_cancel_cannot_replace_ws_filled_without_fill_details() 
     assert_eq!(err.to_string(), CONFLICT);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn live_fenced_ioc_observation_waits_for_passive_fills_with_no_reads() {
+    use crate::runtime::venue_port::{FencedIoc, FencedObservation};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let on_read = reads.clone();
+    let (mut exchange, adapter) =
+        PassiveExchange::connect(ADDR_FAST, "limited", "cid-ioc", move |_| {
+            on_read.fetch_add(1, Ordering::SeqCst);
+            json!({"error":"unexpected"})
+        })
+        .await;
+    let mut req = post_only_req("cid-ioc", true, "1", "100");
+    req.tif = OrderTimeInForce::Ioc;
+    let t = Instant::now();
+    assert!(exchange.witness.record_submission(53, &req, t));
+    let mut query = FencedIoc {
+        wire: req,
+        market: 53,
+        oid: None,
+        reported_average: None,
+        reported_fill: Decimal::ZERO,
+        submission: t..=t,
+    };
+    let mut frame = order_frame("limited", "cid-ioc", "FILLED", 11);
+    let row = &mut frame["contents"]["orders"][0];
+    row["timeInForce"] = json!("IOC");
+    row["reduceOnly"] = json!(true);
+    exchange.send(frame).await;
+    wait_for_fast_state(|| adapter.try_poll_order_terminal_fast("cid-ioc", None)).await;
+    assert!(adapter.observe_fenced_ioc(&query).is_none());
+    exchange.send(json!({"type":"channel_data","channel":"userFills","contents":{"isSnapshot":false,
+        "fills":[{"tradeId":"ioc-trade","orderId":"limited","marketId":53,"side":"BUY",
+        "size":"1","price":"99","fee":"0","role":"TAKER","createdAt":1700000000111u64,"sequenceNumber":12}]}})).await;
+    assert_eq!(
+        wait_for_fast_state(|| adapter.observe_fenced_ioc(&query)).await,
+        FencedObservation::Filled
+    );
+    query.reported_fill = Decimal::ONE;
+    query.reported_average = Some(dec("99"));
+    assert_eq!(
+        adapter.observe_fenced_ioc(&query),
+        Some(FencedObservation::Filled)
+    );
+    query.reported_average = Some(dec("98"));
+    assert_eq!(adapter.observe_fenced_ioc(&query), None);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}

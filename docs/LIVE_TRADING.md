@@ -278,9 +278,18 @@ The runner never sets leverage on connection or during recovery.
    rename, reset epochs, reuse an open recovery session or downgrade to a
    reader that ignores the emergency journal.
 4. Authorized one-shot flatten can cancel scoped orders and submit reduce-only
-   IOC orders. It journals new attempts separately. Verification rounds only
-   read venue state. `FLAT_RECONCILIATION_REQUIRED` blocks restart. Even
+   IOC orders. It journals new attempts separately. A rate limit during
+   prior-order lookup, cancellation or reduction blocks subsequent writes
+   in that shared domain for the run. Preserve the paired exposure and
+   review both journals before considering another attempt. Verification
+   rounds only read venue state. `FLAT_RECONCILIATION_REQUIRED` blocks restart. Even
    `VERIFIED_FLAT` requires a fresh route preflight and restart authorization.
+   Check both account timestamps against their own post-cancel round.
+   Reject a zero timestamp, an earlier round, a time after the request or a
+   clock rollback. Venue preparation must preserve the client ID, side,
+   quantity, IOC and reduce-only flag. It may only tighten the protective
+   price. A contradictory fill leaves the original intent unresolved.
+   A final order lookup that reports throttling cannot settle that intent.
    With `--reconcile-journal`, check independent terminal evidence for every
    unresolved order. After any failure, re-inspect all files. Appends across
    journals cannot commit atomically. Both positions must be exactly zero.
@@ -302,6 +311,86 @@ The runner never sets leverage on connection or during recovery.
    `operator_unwitnessed_ioc_v1` evidence and `manual_attestations` count.
    Halt on any contradictory evidence, including a late fill.
 
+#### Before a separate recovery involving an unresolved Arcus IOC
+
+A submitted 429 still ends writes in that domain for the original run.
+An unrelated successful read, an elapsed wait or the release of an editor
+lock gives no permission to start a new attempt. Keep the service stopped.
+Check the shared exit, limits, accounts, other writers and authorization
+independently before any separate manual recovery.
+
+For a reduction-capable invocation the [recovery check](../src/runtime/pair_basis_recovery.rs)
+scans **both journals across the portfolio** before the first cancellation.
+An outstanding Arcus IOC requires explicit journal reconciliation. The
+bounded preflight must find a consistent positive terminal record with a
+nonempty native order ID for every such intent. A complete negative search
+still fails this check. A changed journal, an inconclusive result, a timeout
+or a throttle blocks the invocation. Never retry on a timer.
+
+When that preflight finds an old Arcus IOC, it requires a unique positive
+terminal for **every** unresolved intent in the main and emergency journals.
+A mixed unresolved leg outside this lookup or a reused client ID stops the
+whole attempt before the first cancellation. Preserve all files and resolve
+the other intent independently. A flat inventory does not remove this gate.
+
+After scoped cancellation the same recovery must finish two portfolio-wide
+account reads before pricing any reduction. Every first-round leg must be
+authoritative, have no open orders and have a position exactly divisible
+by its reduction step. The second round must start behind a new read
+barrier. It must confirm the same signed positions and zero open orders
+on every leg. Both rounds enforce their own timestamp bounds. Recheck the
+original journal snapshots again before reducing. Budget for 76 extra
+logical reads on a 38-slot roster. Adapters may share physical requests
+within one round. Verify actual charges from the shared exit independently.
+
+When an old Arcus IOC is present and any position remains, the
+recovery checks all dirty main and emergency journals again before the first
+reduction quote, including journals for slots that already look flat.
+Every lookup draws from the original shared budget. A changed terminal,
+429, timeout or exhausted budget in the last slot vetoes the entire
+reduction pass. Cancellations may already have occurred. Once all proofs
+and original files agree, only slots with residual positions can close
+their previous emergency attempt and prepare a new one. These appends
+are per file. If any append or preparation fails, preserve the files
+and inspect each one before another authorized attempt.
+
+An incomplete new reduction interrupts this recovery before any further
+slot. A peer that has already entered dispatch can still fill. Retain its
+acknowledgement and check both legs and both journals before considering
+a separately authorized attempt. Only the normal final verification and
+reconciliation can establish a clean result. These checks leave the
+original stop outcome and E4 deadlines unchanged.
+
+Budget each lookup separately for every unresolved Arcus IOC. A known
+order ID reserves up to two direct GETs per lookup. Without one, each
+lookup allows one page of order history. A full page is inconclusive.
+All slots share the original budget. Count the preflight, the recheck
+before any reduction, and final reconciliation. Skip the middle pass
+if all slots were already flat. A renewed emergency uses its second
+proof to close the old attempt before the new one starts.
+
+Before committing any staged proofs, the recovery checks that the
+remaining read allowance and recent load can accommodate every required
+final lookup. For example, four main intents without order IDs would
+require twelve 70-unit pages across three passes. The 750-unit budget
+cannot cover that. The check blocks reductions before any quote. It
+does not reserve future venue capacity. Actual probes still recheck
+and debit the budget.
+The separate reconciliation lookup must agree. For main journals this
+happens after the final flat checks. An old emergency journal on an
+already flat slot also requires final reconciliation, even if its
+terminal was checked again before another slot's reduction. Budget for
+that extra lookup in mixed portfolios. The attestation
+path cannot create a reduction attempt. Its existing cancellation and
+verification requirements still apply.
+
+Final account reads share the same per-venue throttle latch as the
+cancellation and reduction steps. A physical Arcus 429 invalidates that
+read even if a fallback snapshot looks flat. A failed verification read
+prevents a clean close of the affected emergency journal in this invocation.
+Keep it for review. A successful read showing a nonzero balance can still
+be followed by another verification round within the original limits.
+
 #### Interpreting a bounded portfolio stop
 
 Before a planned upgrade confirm flat accounts, no open orders and no
@@ -317,9 +406,14 @@ venue and concurrently across venues. The runner reserves half of the time
 remaining in each sweep for account reads and subsequent work. It starts
 a fresh verification round after cancellations. A timed-out request and
 any requests skipped in its lane lack proof. Healthy slots may verify
-independently. A partial success still fails the portfolio stop. The 30 s
-write deadline and 40 s final deadline both run from the original stop.
-These budgets describe application behavior and do not guarantee venue latency.
+independently. A partial success still fails the portfolio stop.
+The [application deadlines](../src/strategy/pair_basis_shutdown_budget.rs)
+both run from the original stop. Up to two slots have 30 s for writes and
+40 s for verification. Larger portfolios, including 38 slots, have 65 s
+and 80 s respectively. The [unit](../deploy/oasis/aleph-tx-pair-basis.service)
+sets `TimeoutStopSec=90`. Venue latency can exhaust any of these budgets.
+The [strict E4 audit](../scripts/pair_basis_e4_timing.py) still uses 30 s
+and 40 s. A later clean application exit cannot qualify a release.
 
 If a receipt is lost, retain the pending record until the exact terminal
 and both authoritative positions agree. The last verification sweep cannot
@@ -338,6 +432,12 @@ The additional checks may use at most 750 ms of the remaining shared
 The second pair uses fresh order IDs. Never repeat the attempt after
 another partial, an ambiguous response, a rate limit or a failed check.
 The final account sweep must still verify every slot.
+
+Flat positions and active account protection are separate checks.
+Before writing a clean shutdown, verify the complete roster and any
+required passive dead man's switch disarms. Treat
+`passive_dms_disarm_unverified` as a restart blocker. See the
+[account protection checks](PAIR_BASIS_E4_FENCE.md#account-protection-at-the-end-of-a-stop).
 
 Before reducing an opposite-sign pair with an Arcus leg, the live adapter
 checks the address and account index returned by a single `GET /v1/rateLimit`.
@@ -638,11 +738,27 @@ python3 -B -S scripts/pair_basis_e4_watch.py \
   placement sequence, matching slot and leg, and a prior 200 or 202
   response to that submission. Scope 0 has no parent (0), slot (255)
   or leg (255). It cannot establish an order association.
+  For a given placement, sort receipt GETs by dispatch sequence.
+  Each subsequent attempt must start at or after the previous header.
+  Reject overlapping polls even when AE46 and AE47 agree on a 200.
+  Independent receiver arrival order may differ.
+  The [direct receipt check](../scripts/pair_basis_e4_witness.py) allows
+  up to six serial polls per placement. After the first poll, the minimum
+  waits are 35, 75, 150, 300 and 500 ms. Compare each runner attempt to
+  the prior runner header on the same monotonic clock. Time spent reading
+  the body can increase that interval. A 404 means the order was absent
+  at that read. A 408 also permits another poll within the same budget.
+  Any other 4xx ends direct polling for that placement. A later success
+  cannot repair that sequence. A distinct recovery lookup still needs
+  its own phase and order binding.
 * The strict reader requires matching AE41 attempts and both headers for
   each runner Arcus request during the stop. It checks times, request
   kinds, endpoints, statuses, account-free order bindings and AE43 phases.
   An apparent direct positive fill requires a successful bound receipt
   lookup. A transport error with no response leaves coverage incomplete.
+  If the supervisor observed a timeout on that specific GET, its HTTP
+  200 headers cannot prove the direct fill or a subsequent recovery.
+  Keep that lookup distinct from the parent POST and earlier probes.
   A request pending at listener startup retains its original clock. A
   response spanning the stop boundary raises `pending_http_at_stop`.
   Pre-stop responses cannot supply a missing in-stop event.
@@ -662,6 +778,21 @@ python3 -B -S scripts/pair_basis_e4_watch.py \
   A lookup completed before the gap, an unbound history scan, a later
   position snapshot or a shared timestamp cannot prove that recovery.
   The observer never creates a lookup to fill an evidence gap.
+* After a phase 6 recovery, check fresh account and open-order reads for
+  both legs before the next order, pool probe or final cancellation.
+  Never reuse the final sweep. A timed-out body with HTTP 200 headers
+  cannot prove a successful account read or pool admission.
+* The current 38-slot runner reserves 65 seconds for writes. Its earliest
+  AE43 phase 3 occurs 62.75 seconds after the latch, allowing 750 ms for
+  proof and two further 750 ms reserves for the hedge. The independent
+  stop starts no later than the latch. An observed phase 3 inside the
+  40-second verification window is inconsistent with this build
+  (`unreachable_portfolio_deadline`). A transport error can produce
+  phase 2. Preserve that classification and any independently observed
+  non-order timeout. Neither proves an expired order deadline. Recheck
+  the [budget](../src/strategy/pair_basis_shutdown_budget.rs) and
+  [send deadline](../src/strategy/pair_basis_shutdown_proof.rs) together
+  when changing the runner.
 * For `rate_limit` the chain requires a matching AE46 header for every
   runner Arcus attempt during the stop. The `pair_basis_e4_http_v1`
   format cannot establish an observed 429 case for this runner. A
@@ -673,6 +804,9 @@ python3 -B -S scripts/pair_basis_e4_watch.py \
   (`unreachable_receipt_429_terminal`). An unbound read cannot prove
   it came from the stop task (`unverified_get_429_stage`). Background
   requests may overlap the stop. These outcomes remain `INCOMPLETE_EVIDENCE`.
+  A [joint passive receipt](PAIR_BASIS_E4_FENCE.md#bind-the-placement-response-to-a-later-private-terminal)
+  can document the disputed IOC independently. Preserve the original
+  phase 4 and its unresolved intent even when the private terminal is full.
   Keep the fence intact. Synthetic sequences are exercise controls only.
 * Preserve separate independent timing, account, capacity and fault
   records. Bind each trial to its actual outcome only after reviewing
@@ -841,6 +975,16 @@ rolling estimate includes history debits through their receipt time and
 excludes unpriced calls. It covers only the selected interval. Inventory
 other consumers of the same IP separately, including other machines.
 
+The [archive sync service](../deploy/oasis/aleph-tx-flywheel.service)
+can own TLS connections outside these eight producers. For a separate
+socket survey, match each observed owner to its service cgroup and
+executable inode at sampling time. Keep unmatched observations and
+record gaps. A running timer, an overlapping service lifetime or a later
+snapshot cannot establish earlier socket ownership. Even a confirmed
+storage process does not establish the destination or prove the absence
+of exchange traffic between samples. Keep these counts separate from
+AE41 requests and from the exchange's billing evidence.
+
 The maintenance reader also checks pending history counts outside the
 first and last idle counters against the original AE41/AE42 order. These
 checks cannot extend the measured interval. Inspect `peak_coverage`
@@ -938,6 +1082,21 @@ charges conflict. Arming or refreshing a scheduled cancellation draws from
 the cancel pool and has separate quotas. Neither zero IP weight nor an
 attempt count proves headroom. See the [429 stop analysis](PAIR_BASIS_E4_FENCE.md)
 for the conflicting sources and the offline failed-stop diagnostic.
+
+For each Arcus action pool, use `initial_available` from before the first
+covered action. Include additional debits absent from the measured streams
+once in `external_used` for the full observation interval. Deduct all
+measured attempts, including pre-stop activity and residual reductions.
+The v1 `window_ms` field remains required for compatibility. It grants
+no refill. Account debits persist beyond the rolling IP minute.
+
+For a point check, `order_pool_snapshot` in
+[the capacity audit](../scripts/pair_basis_stop_capacity.py) verifies
+the echoed account and signed usage of both pools. It ignores bonus
+credits and requires an observation under 750 ms. After other assumed
+debits, compare against 23 primaries, 24 actions with one residual, or
+46 with one residual per slot. These bounds do not reserve quota,
+predict shared IP availability or release a prior fence.
 
 The [Hyperliquid rate table](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)
 assigns `fundingHistory` a base of 20 plus a charge per 20 returned rows.
@@ -1115,6 +1274,24 @@ route-specific admission. These behaviors apply to them and are not specific to
   (`src/exchanges/lighter/trading/ws_ext.rs`,
   `src/exchanges/hyperliquid/ws_exec.rs`). A shared `RestWafCircuitBreaker`
   trips on WAF or `405` responses and gates the REST path until it recovers.
+- **Reconnects and worker exits.** The [WS transport](../src/transport/ws_exec.rs)
+  checks the session generation captured before waiting for queue capacity.
+  A failed connection invalidates queued submissions and blocked producers.
+  The worker reports a stale command as unsent even if it first reads the
+  command after reconnecting. A planned rollover preserves eligible queued
+  commands. A write with no definitive outcome still requires reconciliation.
+  An aborted worker sets `worker_aborted` and the missing-event alarm
+  `event_overflow`. Preserve reservations, reconcile open orders and replace
+  the worker before relying on that transport again.
+- **WS write timing.** The [per-lane metrics](../src/transport/ws_exec.rs)
+  cover completed frame writes. `capacity_wait_ns` ends at channel admission,
+  `command_wait_ns` ends when the worker receives the command, `lane_wait_ns`
+  ends at priority dispatch, and `encode_write_ns` ends after the socket write.
+  These monotonic intervals travel with each command. The optional
+  `ws_frame_dispatch` trace emits them together. Each `max_*` counter can
+  come from a different frame. Keep the maxima separate. The seven-field
+  transport trace still uses Unix time and records enqueue after capacity
+  becomes available. Neither clock proves a venue acknowledgement or fill.
 - **Hyperliquid fast cancel.** Shutdown, uncertain-order and reconciliation
   cancels set the venue `fast` flag through
   `CancelByCloidAction::with_fast(true)`.

@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 if sys.flags.isolated and not __package__:
@@ -38,6 +39,29 @@ BOUNDARY = "type role collector plan_sha256 "
 VENUES = ("arcus", "hyperliquid", "trade_xyz", "entropy")
 ORDER_ARRAYS = {"orders", "orderUpdates", "updates", "data"}
 WRAPPERS = ORDER_ARRAYS | {"order", "fill", "fills", "openOrders", "recentClosedOrders"}
+# Execution identity and constraints belong to a single order or fill.
+# A conflicting envelope must not project to the same bytes as a clean row.
+ARCUS_PRIVATE_FIELDS = {
+    "clientId",
+    "orderId",
+    "tradeId",
+    "role",
+    "status",
+    "side",
+    "price",
+    "size",
+    "createdAt",
+    "updatedAt",
+    "cancelReason",
+    "rejectionReason",
+    "state",
+    "liquidation",
+    "positionEffect",
+    "originalSize",
+    "remainingSize",
+    "reduceOnly",
+    "timeInForce",
+}
 
 
 def _registration(root: Path, registration: Path, authority: Path):
@@ -89,20 +113,25 @@ def _batch(payload, arcus, orders):
     """Reject ambiguous wrappers before dropping surplus fields from the wire."""
     if isinstance(payload, dict):
         keys = WRAPPERS.intersection(payload)
-        if arcus and ("tradeId" in payload or "orderId" in payload):
-            # A single native fill carries both tradeId and orderId.
-            require(not keys and ("tradeId" in payload) != orders)
+        if arcus and not keys:
             payload = [payload]
         else:
             (key,) = keys
-            if arcus and orders:
-                require("cancelReason" not in payload and "state" not in payload)
+            if arcus:
+                require(ARCUS_PRIVATE_FIELDS.isdisjoint(payload))
             if arcus and key == ("order" if orders else "fill"):
                 payload = [payload[key]]
             else:
                 require(key in ORDER_ARRAYS if orders and arcus else key == ("orders" if orders else "fills"))
                 payload = payload[key]
     require(isinstance(payload, list) and payload)
+    if arcus:
+        # Apply the same rules to single updates and every batch member.
+        # A fill carries both IDs, an order carries only the order ID.
+        for item in payload:
+            require(isinstance(item, dict) and WRAPPERS.isdisjoint(item))
+            require("orderId" in item and ("tradeId" in item) != orders)
+            require(not orders or "role" not in item)
     return payload
 
 
@@ -121,6 +150,33 @@ def _trade(raw, arcus, observed):
     require(_decimal(price) > 0 and _decimal(size) > 0 and 0 < stamp <= observed)
 
 
+def _arcus_execution(item):
+    # A maker can be the counterparty of an ADL. Do not treat that as
+    # ordinary queue depletion, or persist the liquidation account metadata.
+    require(item.get("liquidation") is None)
+    require(item.get("reduceOnly", True) is True and item.get("timeInForce", "ALO") == "ALO")
+    effect = item.get("positionEffect")
+    if effect is not None:
+        require(effect == {"BUY": "CLOSE_SHORT", "SELL": "CLOSE_LONG"}[item["side"]])
+
+
+def _arcus_fill(item):
+    # Order states have no place in the independent userFills projection.
+    require(item.get("status") is None and item.get("state") is None)
+    require(item.get("rejectionReason") is None and item.get("cancelReason") is None)
+    # These native fields can arrive independently. Preserve each present
+    # amount until the join can compare it with the order and every slice.
+    fields = "tradeId orderId clientId marketId side size price role createdAt"
+    for key in ("originalSize", "remainingSize"):
+        if item.get(key) is not None:
+            fields += " " + key
+    raw = _pick(item, fields)
+    left = _decimal(raw.get("remainingSize", 0))
+    if "originalSize" in raw:
+        require(Fraction(_decimal(raw["size"])) + Fraction(left) <= _decimal(raw["originalSize"]))
+    return raw
+
+
 def _arcus_order(item):
     # Match order_reason_consistent before stripping exchange-only fields.
     # A modify cancels and replaces the same OID. Its first leg is not final.
@@ -130,6 +186,12 @@ def _arcus_order(item):
         "timeInForce reduceOnly",
     )
     status = raw["status"]
+    rejection = item.get("rejectionReason")
+    if rejection is not None:
+        # Rejected amendments and cancellations say nothing about admission.
+        require(status == "REJECTED" and rejection in ("POST_ONLY_WOULD_CROSS", "REDUCE_ONLY_WOULD_INCREASE"))
+    if item.get("positionEffect") is not None:
+        require(_decimal(raw["remainingSize"]) < _decimal(raw["originalSize"]))
     reason = item.get("cancelReason")
     require(reason is None or (reason == "MARKET_HALTED" and status == "CANCELED"))
     state = item.get("state", status)
@@ -142,15 +204,68 @@ def _arcus_order(item):
     return raw
 
 
-def _arcus_market(frame, items):
+# HL-family orders carry optional constraints at the order itself. A fill
+# can also state its position effect. Validate before the privacy projection.
+HL_EXECUTION_FIELDS = {
+    "reduceOnly",
+    "tif",
+    "orderType",
+    "isTrigger",
+    "isPositionTpsl",
+    "dir",
+    "startPosition",
+    "crossed",
+    "liquidation",
+    "twapId",
+}
+
+
+def _hl_execution(item, *, fill):
+    require(item.get("liquidation") is None and item.get("twapId") is None)
+    require(item.get("reduceOnly", True) is True and item.get("tif", "Alo") in ("Alo", "ALO"))
+    require(item.get("orderType", "Limit") == "Limit")
+    require(item.get("isTrigger", False) is False and item.get("isPositionTpsl", False) is False)
+    require(item.get("crossed", False) is False)
+    if not fill:
+        require("dir" not in item and "startPosition" not in item)
+        return
+    close = {"B": "Close Short", "A": "Close Long"}[item["side"]]
+    require(item.get("dir", close) == close)
+    if "startPosition" in item:
+        # A zero position, increasing its magnitude or crossing flat cannot
+        # be a reduce-only execution. Compare magnitudes without rounding.
+        position = item["startPosition"]
+        require(type(position) in (str, int))
+        text = str(position)
+        require(text.startswith("-") == (item["side"] == "B"))
+        require(_decimal(text.removeprefix("-")) >= _decimal(item["sz"]) > 0)
+
+
+def _arcus_market(frame, payload, items):
     # orders and userFills channel_data are per-market even when subscribing
     # without a filter. Never retain the private subscription identifier.
     ids = {natural(item["marketId"], zero=True) for item in items}
     require(len(ids) == 1 and max(ids) < 2**16)
-    names = {label(item["marketDisplayName"]) for item in items if "marketDisplayName" in item}
-    if "market" in frame:
-        names.add(label(frame["market"]))
+    names = {label(item[k]) for item in items for k in ("market", "marketDisplayName") if k in item}
+    for layer in (frame, payload):
+        if isinstance(layer, dict):
+            if "marketId" in layer:
+                require(natural(layer["marketId"], zero=True) in ids)
+            for key in ("market", "marketDisplayName"):
+                if key in layer:
+                    names.add(label(layer[key]))
     require(len(names) <= 1)
+    # Bind any explicit public market name to the dispatch in Lifecycle.
+    # Never use the private subscription ID or expose surplus frame fields.
+    return sources._sha(names.pop().encode()) if names else None
+
+
+def _sequence(value):
+    # Arcus private updates can carry decimal strings, including on individual rows.
+    if isinstance(value, str):
+        require(value.isascii() and value.isdecimal() and len(value) <= 20)
+        value = int(value)
+    return natural(value)
 
 
 def _private(row, arcus, payload, channel):
@@ -159,15 +274,40 @@ def _private(row, arcus, payload, channel):
     needs_matches = arcus and not orders
     _fields(row, BASE + "venue frame scope" + (" matches" if needs_matches else ""))
     scope = sources._check_id(row["scope"])
-    if arcus and orders:
-        require("cancelReason" not in row["frame"] and "state" not in row["frame"])
-    payload = _batch(payload, arcus, orders)
     if arcus:
-        _arcus_market(row["frame"], payload)
+        require(ARCUS_PRIVATE_FIELDS.isdisjoint(row["frame"]) and WRAPPERS.isdisjoint(row["frame"]))
+    else:
+        for layer in (row["frame"], payload):
+            if isinstance(layer, dict):
+                require(HL_EXECUTION_FIELDS.isdisjoint(layer))
+    items = _batch(payload, arcus, orders)
+    market_digest = _arcus_market(row["frame"], payload, items) if arcus else None
+    batch = set()
+    if arcus:
+        # Do not treat a batch watermark as an individual order/fill counter.
+        for layer in (row["frame"], payload):
+            if isinstance(layer, dict):
+                if "sequenceNumber" in layer and layer is not items[0]:
+                    batch.add(_sequence(layer["sequenceNumber"]))
+                if "lastSequenceId" in layer:
+                    batch.add(_sequence(layer["lastSequenceId"]))
+        require(len(batch) <= 1)
     if needs_matches:
-        require(isinstance(row["matches"], list) and len(row["matches"]) == len(payload))
-    for i, item in enumerate(payload):
+        require(isinstance(row["matches"], list) and len(row["matches"]) == len(items))
+    for i, item in enumerate(items):
         entry = dict(venue=row["venue"], scope=scope)
+        if arcus:
+            _arcus_execution(item)
+            if "sequenceNumber" in item:
+                entry["native_seq"] = _sequence(item["sequenceNumber"])
+            if batch:
+                entry["batch_seq"] = next(iter(batch))
+            if market_digest is not None:
+                entry["market_sha256"] = market_digest
+        else:
+            _hl_execution(item, fill=not orders)
+            if orders:
+                _hl_execution(item["order"], fill=False)
         if orders:
             if arcus:
                 raw = _arcus_order(item)
@@ -183,7 +323,7 @@ def _private(row, arcus, payload, channel):
             require(status != "partial" or remainder < original)
             require(0 < at // 1000 <= row["observed_ms"])
         elif arcus:
-            raw = _pick(item, "tradeId orderId clientId marketId side size price role createdAt")
+            raw = _arcus_fill(item)
             require(raw["role"] == "MAKER" and label(raw["orderId"]) and label(raw["clientId"]))
             matches = row["matches"][i]
             require(isinstance(matches, list) and matches and len({label(m) for m in matches}) == len(matches))
@@ -215,16 +355,33 @@ def _levels(rows, arcus, *, asks):
     return levels
 
 
+def _public_market(frame, item):
+    market = label(frame["id"])
+    ids = set()
+    for layer in (frame, item):
+        for field in ("market", "marketDisplayName"):
+            if field in layer:
+                require(layer[field] == market)
+        if "marketId" in layer:
+            ids.add(natural(layer["marketId"], zero=True))
+    require(len(ids) <= 1 and (not ids or max(ids) < 2**16))
+    return market, next(iter(ids), None)
+
+
 def _market(row, arcus, payload, channel):
     frame = row["frame"]
     if channel == "trades":
         _fields(row, BASE + "venue frame")
         require(isinstance(payload, list) and payload)
+        if arcus:
+            # One Arcus batch represents one taker match, possibly many fills.
+            require(len({item.get("sequenceNumber") for item in payload}) == 1)
         for item in payload:
             if arcus:
                 raw = _pick(item, "tradeId marketId marketDisplayName timestamp side price size")
-                market = label(raw["marketDisplayName"])
-                require(frame["id"] == market)
+                if "sequenceNumber" in item:
+                    raw["sequenceNumber"] = natural(item["sequenceNumber"])
+                market, _ = _public_market(frame, item)
             else:
                 raw = _pick(item, "tid time coin px sz side")
                 market = label(raw["coin"])
@@ -235,8 +392,10 @@ def _market(row, arcus, payload, channel):
     require(channel == ("l2Orderbook" if arcus else "l2Book"))
     for obj in (frame, payload):
         require(all(obj.get(key) is None for key in ("sigFigs", "roundStep", "nSigFigs", "mantissa")))
+    mid = None
     if arcus:
-        market, stamp = label(frame["id"]), natural(payload["timestamp"]) // 1000
+        market, mid = _public_market(frame, payload)
+        stamp = natural(payload["timestamp"]) // 1000
         bids, asks = payload["bids"], payload["asks"]
     else:
         market, stamp = label(payload["coin"]), natural(payload["time"])
@@ -246,6 +405,12 @@ def _market(row, arcus, payload, channel):
     bids, asks = _levels(bids, arcus, asks=False), _levels(asks, arcus, asks=True)
     require(_decimal(bids[0][0]) < _decimal(asks[0][0]))
     book = dict(source_ms=stamp, bids=bids, asks=asks, fx_ms=row["fx_ms"], fx_usd=row["fx_usd"])
+    if arcus:
+        if mid is not None:
+            book["marketId"] = mid
+        for field in ("lastSequenceId", "globalSequenceId"):
+            if field in payload:
+                book[field] = natural(payload[field], zero=field == "lastSequenceId")
     yield dict(venue=row["venue"], market=market, kind="book", raw=book)
 
 
@@ -396,6 +561,8 @@ def _receive(stream, clock, plan, head, output):
     first, previous = head["first_seq"], head["begin_ms"]
     count = size = 0
     digest = hashlib.sha256()
+    arcus = sources.ArcusWatermarks()
+    counters = sources.PrivateCounters()
     while True:
         row = _read(stream)
         require(row["role"] == role and row["collector"] == collector)
@@ -409,6 +576,9 @@ def _receive(stream, clock, plan, head, output):
         require(isinstance(row["seqs"], list) and row["seqs"])
         for seq, data in zip(row["seqs"], _project(row), strict=True):
             require(natural(seq) == first + count)
+            counters.observe(role, data)
+            if role == "market" and data["venue"] == "arcus":
+                arcus.check_event(data["market"], data["kind"], data["raw"], observed - plan["max_delivery_ms"])
             record = dict(role=role, collector=collector, seq=seq, observed_ms=observed, data=data)
             raw = (canonical(record) + "\n").encode()
             size += len(raw)

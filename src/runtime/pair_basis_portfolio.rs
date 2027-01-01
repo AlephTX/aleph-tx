@@ -362,13 +362,15 @@ where
 
         let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
         let mut rot_plan = if !draining && !sweep_active && !any_confirmed_residual {
-            rotation_state.plan_tick_plan(
+            rotation_state.plan_tick_plan_with_overlay_and_allowed(
                 &coords,
                 &telemetry,
                 &portfolio_daily_loss,
                 caps,
                 policy,
                 &slot_retry_after_ms,
+                None,
+                (order.len() != coords.len()).then_some(order.as_slice()),
                 now_ms,
                 &mut fx_provider,
             )
@@ -400,9 +402,6 @@ where
                 break;
             }
             if !is_confirmed_residual && !is_active_passive {
-                if pass.visited(idx) {
-                    continue;
-                }
                 if Instant::now() >= due {
                     yield_to_sweep = true;
                     break;
@@ -739,10 +738,10 @@ where
         shutdown.shutdown_start(),
         Some(&telemetry),
         observe_e4_stop,
+        expected_pair_count,
     )
     .await;
     let all_clean = unverified_errs.is_empty() && slot_reports.len() == expected_pair_count;
-    reconcile::disarm_passive_dms_if_clean(&coords, all_clean).await;
     if observe_e4_stop {
         crate::order_budget::rest_load::e4_boundary(if all_clean { 2 } else { 3 });
     }

@@ -16,10 +16,26 @@ from itertools import combinations
 
 if __package__:
     from .pair_basis_evidence import natural, require, run_stdin
-    from .pair_basis_stop_capacity import ARCUS_POOLS, CASES, LIMIT, SLOTS, _check_capacity, arcus_pool_action
+    from .pair_basis_stop_capacity import (
+        ARCUS_POOLS,
+        CASES,
+        LIMIT,
+        SLOTS,
+        UNVERIFIED_ARCUS_CHARGES,
+        _check_capacity,
+        arcus_pool_action,
+    )
 else:
     from pair_basis_evidence import natural, require, run_stdin
-    from pair_basis_stop_capacity import ARCUS_POOLS, CASES, LIMIT, SLOTS, _check_capacity, arcus_pool_action
+    from pair_basis_stop_capacity import (
+        ARCUS_POOLS,
+        CASES,
+        LIMIT,
+        SLOTS,
+        UNVERIFIED_ARCUS_CHARGES,
+        _check_capacity,
+        arcus_pool_action,
+    )
 
 
 NS_PER_MS = 1_000_000
@@ -310,9 +326,9 @@ def _merge(trial: dict, sources: set[int], *, observed: bool,
                     codes = (row.get("pool_code"), wire_code)
                     if 14 in codes or (row["kind"] == "final_cancel" and row["venue"] == "arcus"
                                        and row.get("pool_units") == ARCUS_POOLS[14][1]):
-                        gaps.add("unverified_arcus_cancel_all_charge")
+                        gaps.add(UNVERIFIED_ARCUS_CHARGES[14])
                     if 15 in codes:
-                        gaps.add("unverified_arcus_schedule_cancel_charge")
+                        gaps.add(UNVERIFIED_ARCUS_CHARGES[15])
                 # The aggregate "no unproven writes" counter cannot establish
                 # the dependency for an individual observed slice or retry.
                 if observed and row.get("leg") == "primary" and "terminal_proof_ms" not in row:

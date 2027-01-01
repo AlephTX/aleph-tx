@@ -35,9 +35,20 @@ impl SweepFences {
         Self(Mutex::new(budget.write_fences.clone()))
     }
 
-    pub(super) fn apply(self, budget: &mut ShutdownBudget) {
-        for venue in self.0.into_inner() {
+    pub(super) fn apply(&self, budget: &mut ShutdownBudget) {
+        for &venue in self.0.lock().iter() {
             budget.rate_limited(venue);
+        }
+    }
+
+    pub(crate) fn blocked(&self, venue: VenueKind) -> bool {
+        fenced(&self.0.lock(), venue)
+    }
+
+    pub(in crate::strategy::pair_basis) fn latch(&self, venue: VenueKind) {
+        let mut venues = self.0.lock();
+        if !fenced(&venues, venue) {
+            venues.push(venue);
         }
     }
 
@@ -67,6 +78,15 @@ impl SweepFences {
         // Never correlate a sweep to a placement. Keep the physical Arcus
         // header latch even if the response body never arrives.
         let watch = StopOrderTrace::new(None, false, venue == VenueKind::Arcus);
+        self.run_watched(venue, &watch, work).await
+    }
+
+    pub(super) async fn run_watched<T>(
+        &self,
+        venue: VenueKind,
+        watch: &StopOrderTrace,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let mut call = std::pin::pin!(watch.scope(work));
         std::future::poll_fn(|cx| {
             if fenced(&self.0.lock(), venue) {
@@ -111,27 +131,17 @@ impl Reads {
         bulk: 300,
     };
     fn venue(v: VenueKind, hl: u32, arcus: u32, bulk: u32) -> Result<Self> {
+        let mut cost = Self::default();
         if v.is_hyperliquid_family() {
-            Ok(Self {
-                hl,
-                arcus: 0,
-                bulk: 0,
-            })
+            cost.hl = hl;
         } else if v == VenueKind::Arcus {
-            Ok(Self {
-                hl: 0,
-                arcus,
-                bulk: 0,
-            })
+            cost.arcus = arcus;
         } else if v == VenueKind::Bulk {
-            Ok(Self {
-                hl: 0,
-                arcus: 0,
-                bulk,
-            })
+            cost.bulk = bulk;
         } else {
             bail!("shutdown recovery has no bounded read contract")
         }
+        Ok(cost)
     }
     pub(super) fn plus(self, other: Self) -> Self {
         Self {
@@ -184,6 +194,9 @@ impl Reads {
     }
 }
 
+#[cfg(test)]
+type RecentSample = Box<dyn Fn() -> (u32, u32, u32) + Send + Sync>;
+
 /// The entire portfolio shares one stop signal, proof deadline and read pool.
 /// No concurrent reservation is possible: the active slot borrows this mutably
 /// through both orders. Check worst case before exposing the first leg; debit
@@ -197,7 +210,7 @@ pub(crate) struct ShutdownBudget {
     pub(crate) last_fence: Option<Instant>,
     pub(super) e4_slot: Option<u8>,
     #[cfg(test)]
-    recent_override: Option<(u32, u32, u32)>,
+    pub(super) recent_override: Option<RecentSample>,
 }
 impl ShutdownBudget {
     // Core and both HIP-3 DEXes (including list + account) plus unified spot.
@@ -239,22 +252,44 @@ impl ShutdownBudget {
                     <= Self::BULK_60S_CEILING - Self::BULK_SWEEP_RESERVE)
     }
 
+    /// A locked Arcus primary skips pair admission. Preserve the HL sweep
+    /// reserve for the whole portfolio even on this excess-only path.
+    pub(super) fn admit_locked_excess(&self, hedge: VenueKind, needs_book: bool) -> Result<()> {
+        if !self.write_fenced(VenueKind::Arcus) || !hedge.is_hyperliquid_family() {
+            return Ok(());
+        }
+        // A single-order HL action costs one. Allow a REST book even when
+        // SHM is configured. The adapters meter each actual attempt.
+        let mut cost = Reads {
+            hl: 1,
+            ..Reads::default()
+        };
+        if needs_book {
+            cost = cost.plus(Reads::reprice(hedge)?);
+        }
+        ensure!(
+            Self::fits_recent_probe(cost, self.recent_load()),
+            "insufficient HL headroom for shutdown excess"
+        );
+        Ok(())
+    }
+
     fn recent_load(&self) -> (u32, u32, u32) {
         #[cfg(test)]
-        if let Some(load) = self.recent_override {
-            return load;
+        if let Some(load) = &self.recent_override {
+            return load();
         }
         crate::order_budget::rest_load::recent_all()
     }
 
     #[cfg(test)]
     pub(crate) fn set_recent_load(&mut self, load: (u32, u32)) {
-        self.recent_override = Some((load.0, load.1, 0));
+        self.set_recent_load_all((load.0, load.1, 0));
     }
 
     #[cfg(test)]
     pub(crate) fn set_recent_load_all(&mut self, load: (u32, u32, u32)) {
-        self.recent_override = Some(load);
+        self.recent_override = Some(Box::new(move || load));
     }
 
     pub(crate) fn mono_now() -> Instant {
@@ -437,6 +472,22 @@ impl ShutdownBudget {
             }
             anyhow::Error::msg(detail)
         })
+    }
+    /// Fail before reductions if reconciliation already cannot fit. Only
+    /// the actual final probes debit this budget, each with a fresh check.
+    pub(crate) fn admit_arcus_final(&self, known_oids: &[bool]) -> Result<()> {
+        let mut cost = Reads::default();
+        for &known in known_oids {
+            cost = cost.plus(Reads::lookup(VenueKind::Arcus, known)?);
+        }
+        ensure!(
+            !self.remaining.is_zero()
+                && Self::mono_now() < self.write_until
+                && self.reads.covers(cost)
+                && Self::fits_recent_probe(cost, self.recent_load()),
+            "insufficient budget for final Arcus reconciliation"
+        );
+        Ok(())
     }
     pub(super) async fn probe<T>(
         &mut self,

@@ -33,6 +33,41 @@ pub(super) use priority::{
     sort_fifo_batch,
 };
 
+// A pending passive preemption belongs to an earlier decision. A later
+// settlement of that order cannot fund a new two-incumbent plan.
+pub(super) fn fresh_position<'a, K: portfolio::PortfolioKernel<'a>>(
+    session: &K,
+) -> Option<Decimal> {
+    if session.has_in_flight_exit() || session.has_latched_passive_rotation() {
+        return None;
+    }
+    session.balanced_primary()
+}
+
+// The accounting metric abs_inv sums both legs. The release hurdle is single-sided.
+pub(super) fn continue_split<'a, K: portfolio::PortfolioKernel<'a>>(
+    plan: Option<RotationPlan>,
+    idx: usize,
+    before: Option<Decimal>,
+    session: &K,
+) -> Option<RotationPlan> {
+    let plan = plan?;
+    let before = before?;
+    let after = session.balanced_primary()?;
+    let qty = if session.has_in_flight_exit() {
+        if before != after {
+            return None;
+        }
+        session.pending_rotation_qty()?
+    } else {
+        if !after.is_zero() && before.is_sign_negative() != after.is_sign_negative() {
+            return None;
+        }
+        before.abs() - after.abs()
+    };
+    plan.after_dispatch(idx, before.abs(), Some((qty, None)))
+}
+
 impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
     fn open(
         cfg: &'a BasisReplayConfig,
@@ -59,6 +94,18 @@ impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
     }
     fn has_in_flight_exit(&self) -> bool {
         self.runner.has_in_flight_exit()
+    }
+    fn balanced_primary(&self) -> Option<Decimal> {
+        (self.runner.inv_primary == -self.runner.inv_hedge).then_some(self.runner.inv_primary)
+    }
+    fn pending_rotation_qty(&self) -> Option<Decimal> {
+        let r = &self.runner;
+        let first = |p: &PendingLegExecution| p.is_exit && p.reduce_only && !p.is_sequential_leg2;
+        match r.pending_legs.as_slice() {
+            [p] if first(p) && r.seq_pending_leg2.is_some() => Some(p.qty),
+            [p, h] if first(p) && first(h) && p.leg != h.leg && p.qty == h.qty => Some(p.qty),
+            _ => None,
+        }
     }
     fn settled_exit_abs_inv(&self) -> Option<Decimal> {
         self.runner.settled_exit_abs_inv

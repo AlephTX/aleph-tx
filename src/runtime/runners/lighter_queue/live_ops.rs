@@ -1,6 +1,7 @@
+use super::super::venue::limits::{self, ioc_limited, stop_if_limited};
 use super::reconcile::{
-    FlattenReceipt, ShutdownFills, no_private_updates, quiet_snapshot, resolve_missing,
-    resolve_terminal, resolve_tracked_cois_at_shutdown, shutdown_position,
+    FlattenReceipt, ShutdownFills, no_private_updates, quiet_snapshot, resolve_terminal,
+    resolve_tracked_cois_at_shutdown, shutdown_position,
 };
 use super::*;
 
@@ -135,7 +136,7 @@ pub(super) async fn dispatch_command(
                     budget.record_success();
                     let _ =
                         oms.record_place_pending(side, coi, price, qty, reduce_only, false, now_ms);
-                    journal.tracked.insert(coi, clock.now_unix_ms());
+                    journal.track(coi, clock.now_unix_ms());
                     journal.outcome(&ExecutionJournalRecord::IntentAccepted202 {
                         client_id: coi.to_string(),
                         order_id: None,
@@ -193,7 +194,7 @@ pub(super) async fn dispatch_command(
                             true,
                             now_ms,
                         );
-                        journal.tracked.insert(c, clock.now_unix_ms());
+                        journal.track(c, clock.now_unix_ms());
                     }
                 }
             }
@@ -242,7 +243,7 @@ pub(super) async fn dispatch_command(
                 PlaceOutcome::Accepted { coi } => {
                     budget.record_success();
                     oms.record_inflight_ioc(coi, side, qty, false, now_ms);
-                    journal.tracked.insert(coi, clock.now_unix_ms());
+                    journal.track(coi, clock.now_unix_ms());
                     journal.outcome(&ExecutionJournalRecord::IntentAccepted202 {
                         client_id: coi.to_string(),
                         order_id: None,
@@ -290,7 +291,7 @@ pub(super) async fn dispatch_command(
                     tracing::error!(?coi, reason, %message, "uncertain reduce-only IOC");
                     if let Some(c) = coi.or(signed_coi) {
                         oms.record_inflight_ioc(c, side, qty, true, now_ms);
-                        journal.tracked.insert(c, clock.now_unix_ms());
+                        journal.track(c, clock.now_unix_ms());
                     }
                 }
             }
@@ -329,6 +330,7 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     let mut fills = carried.unwrap_or_else(|| ShutdownFills::new(oms));
     let now_ms = clock.now_unix_ms();
     if let Err(err) = api.cancel_all(now_ms).await {
+        stop_if_limited(&err)?;
         tracing::error!(error = %err, "cancel_all error during shutdown");
     }
 
@@ -338,7 +340,7 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
         let t = clock.now_unix_ms();
         let drain = api.drain_private(t).await;
         fills.apply(&drain, cfg, oms, journal, t)?;
-        if matches!(api.active_orders_count(t).await, Ok(0)) {
+        if limits::drained(api.active_orders_count(t).await)? {
             drained = true;
             break;
         }
@@ -375,17 +377,15 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             let t = clock.now_unix_ms();
-            drained = matches!(api.active_orders_count(t).await, Ok(0));
+            drained = limits::drained(api.active_orders_count(t).await)?;
             resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, &mut fills, false, clock)
                 .await?;
             continue;
         }
         // Confirm once via REST before the first IOC, even if WS reported zero.
         if !verified_ioc_drain {
-            verified_ioc_drain = matches!(
-                api.final_active_orders_count(clock.now_unix_ms()).await,
-                Ok(0)
-            );
+            verified_ioc_drain =
+                limits::drained(api.final_active_orders_count(clock.now_unix_ms()).await)?;
             if !verified_ioc_drain {
                 break;
             }
@@ -393,15 +393,18 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
         // Always prefer fresh REST BBO during emergency flatten; fall back to cached SHM BBO only if fresh.
         let bbo = match api.latest_bbo_rest(t).await {
             Ok(b) => b,
-            Err(rest_err) => match oms.fresh_target_bbo(t) {
-                Some(b) => b,
-                None => {
-                    let reason = format!(
-                        "shutdown flatten BBO unavailable (rest_err={rest_err:#}, no fresh SHM BBO)"
-                    );
-                    bail!("{reason}");
+            Err(rest_err) => {
+                stop_if_limited(&rest_err)?;
+                match oms.fresh_target_bbo(t) {
+                    Some(b) => b,
+                    None => {
+                        let reason = format!(
+                            "shutdown flatten BBO unavailable (rest_err={rest_err:#}, no fresh SHM BBO)"
+                        );
+                        bail!("{reason}");
+                    }
                 }
-            },
+            }
         };
         let fresh_mid = 0.5 * (bbo.0 + bbo.1);
         let flatten_band_bps = cfg.max_price_band_bps.max(cfg.arm.ioc_slippage_bps * 2.0);
@@ -446,10 +449,11 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
             .place_reduce_only_ioc(side, limit_px, qty, t, &mut on_signed)
             .await;
         let t = clock.now_unix_ms();
+        let limited = ioc_limited(&res);
         match res {
             PlaceOutcome::Accepted { coi } => {
                 oms.record_inflight_ioc(coi, side, qty, false, t);
-                journal.tracked.insert(coi, t);
+                journal.track(coi, t);
                 journal.outcome(&ExecutionJournalRecord::IntentAccepted202 {
                     client_id: coi.to_string(),
                     order_id: None,
@@ -473,12 +477,15 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
                 tracing::error!(?coi, attempt, %message, "uncertain shutdown flatten IOC");
                 if let Some(c) = coi.or(signed_coi) {
                     oms.record_inflight_ioc(c, side, qty, true, t);
-                    journal.tracked.insert(c, t);
+                    journal.track(c, t);
                 } else {
                     unidentified_ioc = true;
-                    break;
                 }
             }
+        }
+        ensure!(!limited, "Lighter shutdown IOC rate limited");
+        if unidentified_ioc {
+            break;
         }
         if sleep_step {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -493,11 +500,14 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     // Discard the entire count/lookup pass if an intent is too young.
     // Never use an earlier zero after waiting, or wait again on a stalled clock.
     let mut waited = false;
-    let (open_orders, missing, orders_quiet) = loop {
+    let (open_orders, orders_quiet) = loop {
         let t = clock.now_unix_ms();
         let first = api.drain_private(t).await;
         fills.apply(&first, cfg, oms, journal, t)?;
         let count = api.final_active_orders_count(t).await;
+        if let Err(err) = &count {
+            stop_if_limited(err)?;
+        }
         let after = api.drain_private(clock.now_unix_ms()).await;
         fills.apply(&after, cfg, oms, journal, clock.now_unix_ms())?;
         let lookups = resolve_tracked_cois_at_shutdown(
@@ -516,7 +526,7 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
             && quiet_snapshot(&after)
             && (!waited || quiet_snapshot(&first));
         if waited || !quiet || unidentified_ioc || !saw_flat || lookups.wait_until_ms == 0 {
-            break (count, lookups.missing, quiet);
+            break (count, quiet);
         }
         waited = true;
         let wait_ms = lookups
@@ -552,12 +562,6 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
         && orders_quiet
         && quiet_snapshot(&last)
         && last.position.is_none_or(|p| p.abs() <= dust);
-    if quiet {
-        for coi in missing {
-            resolve_missing(oms, journal, coi, end_ms, "shutdown_not_found_on_venue")?;
-        }
-    }
-
     journal.check()?;
     let unresolved = journal.wal.unresolved_count();
     if orders_empty
@@ -628,7 +632,7 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
         let t = clock.now_unix_ms();
         let snap = api.drain_private(t).await;
         cold_start &= !snap.ws_ready && no_private_updates(&snap);
-        if let Ok(0) = api.active_orders_count(t).await {
+        if limits::drained(api.active_orders_count(t).await)? {
             drained = true;
             break;
         }
@@ -701,23 +705,23 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
             Ok(())
         };
         ioc_attempts += 1;
-        let pending = match api
+        let outcome = api
             .place_reduce_only_ioc(side, limit_px, qty, clock.now_unix_ms(), &mut on_signed)
-            .await
-        {
+            .await;
+        ensure!(!ioc_limited(&outcome), "Lighter flatten IOC rate limited");
+        let pending = match outcome {
             PlaceOutcome::Accepted { coi } => {
                 after_ioc = true;
                 last_ioc_error = None;
-                Some((coi, false))
+                Some(coi)
             }
             PlaceOutcome::Uncertain { coi, message } => {
                 tracing::warn!(attempt, %message, "--flatten-once IOC outcome uncertain");
                 after_ioc = true;
-                Some((
+                Some(
                     coi.or(signed)
                         .context("uncertain flatten IOC without order id")?,
-                    true,
-                ))
+                )
             }
             PlaceOutcome::Rejected { message, .. } | PlaceOutcome::RateLimited { message, .. } => {
                 tracing::warn!(attempt, %message, "--flatten-once IOC attempt did not confirm");
@@ -730,18 +734,13 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
         }
         let post_drain = api.drain_private(clock.now_unix_ms()).await;
         cold_start &= !post_drain.ws_ready && no_private_updates(&post_drain);
-        if let Some((coi, is_uncertain)) = pending {
+        if let Some(coi) = pending {
             match api.lookup_order_status(coi, clock.now_unix_ms()).await? {
                 OrderLookupStatus::Terminal {
                     filled_qty: Some(filled),
                     ..
                 } => {
                     receipt = Some(FlattenReceipt::new(coi, side, pos, qty, filled, dust)?);
-                }
-                OrderLookupStatus::NotFoundOnVenue if !is_uncertain => {
-                    // No quantity proof. Only independent flat verification remains.
-                    receipt = None;
-                    break;
                 }
                 _ => {
                     bail!("--flatten-once cannot verify IOC terminal status");

@@ -3,8 +3,8 @@ use super::super::leg2::slices::{SlicePlanRequest, is_slice_venue_legal};
 use super::{PairBasisCoordinator, fresh_monotonic_fence};
 use crate::order_budget::rest_load::{ReceiptGap, StopOrderTrace};
 use crate::runtime::venue_port::{
-    LegRole, OrderTimeInForce, RecoveryLookup, VenueKind, VenueOrderReq, VenueOrderStatus,
-    VenuePort, looks_like_rate_limit, verification_error,
+    FencedIoc, FencedObservation, LegRole, OrderTimeInForce, RecoveryLookup, VenueKind,
+    VenueOrderReq, VenueOrderStatus, VenuePort, looks_like_rate_limit, verification_error,
 };
 use crate::strategy::pair_basis::{dispatch, ids::OrderPurpose};
 use aleph_domain::JournalNs;
@@ -14,9 +14,12 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(in crate::strategy::pair_basis::exec) struct StopState {
+    pub(super) fenced: Option<Box<(LegRole, FencedIoc, Option<FencedObservation>)>>,
     pub(super) dispatched: bool,
     pub(super) unverified: bool,
     pub(super) journal_error: bool,
+    pub(super) prior_passive: std::sync::Arc<super::SweepFences>,
+    pub(in crate::strategy::pair_basis::exec) passive: Option<std::sync::Arc<super::SweepFences>>,
 }
 
 #[derive(Debug)]
@@ -36,6 +39,24 @@ impl std::error::Error for LocalPreSendAbort {
 
 use super::budget::{Reads, ShutdownBudget};
 
+impl ShutdownBudget {
+    /// A separate, explicitly invoked manual recovery. Share the bounded
+    /// history weight, per-probe deadline and sweep reserve across all slots.
+    pub(crate) async fn probe_arcus_prior<T>(
+        &mut self,
+        known_oid: bool,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let mut allowance = self.begin_slot();
+        self.probe(
+            &mut allowance,
+            Reads::lookup(VenueKind::Arcus, known_oid)?,
+            work,
+        )
+        .await
+    }
+}
+
 pub(super) struct StopOrder {
     pub leg: LegRole,
     pub limits: SlicePlanRequest,
@@ -48,6 +69,7 @@ impl StopOrder {
     /// both edges of the configured per-currency USD band on both legs. Never
     /// claim that the band proves the current peg.
     pub(super) fn check_price(&self, px: Decimal) -> Result<()> {
+        dispatch::check_shutdown_limit(self.limits.is_buy, self.px, px)?;
         let wire = SlicePlanRequest {
             cap_px_usd: px
                 .checked_mul(Decimal::ONE + self.depeg)
@@ -146,8 +168,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             bail!("shutdown order identity already pending")
         }
         let mut local_pre_send_abort = false;
+        let mut abort_reason = "shutdown_order_or_quote_expired_before_send";
         let mut pending_persisted = false;
         let venue = port.spec().venue;
+        // Every unpaired HL reduction competes for the same sweep reserve,
+        // including the primary in an unrelated slot after an Arcus fence.
+        let check_excess = || {
+            if !pass.paired {
+                pass.budget.admit_locked_excess(venue, false)?;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        // A quote or another producer can have consumed the remaining
+        // headroom. Check again around the durable journal append below.
+        check_excess()?;
         let trace = StopOrderTrace::new(
             pass.budget
                 .e4_slot
@@ -158,6 +192,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let mut observation = dispatch::ShutdownEvidence {
             trace: &trace,
             prepared: None,
+            reported_average: None,
+            reported_fill: rust_decimal::Decimal::ZERO,
             inconsistent: false,
             limited: false,
         };
@@ -186,6 +222,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         .parse::<Decimal>()
                         .map_err(anyhow::Error::from)
                         .and_then(|px| order.check_price(px))
+                        .and_then(|()| check_excess())
                         .and_then(|()| check_fresh("before journal"))
                     {
                         local_pre_send_abort = true;
@@ -203,7 +240,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     aleph_exec::journal::ExecutionJournalRecord::IntentPendingCreate { .. }
                 ) {
                     pending_persisted = true;
-                    if let Err(err) = check_fresh("before send") {
+                    let headroom = check_excess();
+                    if headroom.is_err() {
+                        abort_reason = "shutdown_excess_headroom_lost_before_send";
+                    }
+                    if let Err(err) = headroom.and_then(|()| check_fresh("before send")) {
                         // Do NOT write IntentCancelledLocally until submit_observed returns
                         // our exact sentinel, so a buggy port that ignores before_send Err
                         // can never cancel an actually-transmitted order on disk.
@@ -221,7 +262,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             },
             Some(&mut observation),
         );
+        let submit_start = Instant::now();
         let result = tokio::time::timeout_at(deadline.into(), trace.scope(submit)).await;
+        let submit_end = Instant::now();
         let sign = if req.is_buy {
             Decimal::ONE
         } else {
@@ -232,6 +275,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             || matches!(&result, Ok(Err(e)) if looks_like_rate_limit(&verification_error(e)));
         if limited {
             pass.budget.rate_limited(venue);
+            if observation.inconsistent && observation.prepared.is_some() {
+                trace.gap(ReceiptGap::Limited);
+            }
         }
         let mut clean_pre_send_abort = local_pre_send_abort
             && matches!(&result, Ok(Err(err)) if err.chain().any(|e| e.is::<LocalPreSendAbort>()))
@@ -244,7 +290,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 .append(
                     &aleph_exec::journal::ExecutionJournalRecord::IntentCancelledLocally {
                         client_id: req.client_order_id.clone(),
-                        reason: "shutdown_order_or_quote_expired_before_send".to_owned(),
+                        reason: abort_reason.to_owned(),
                         journal_ns: JournalNs(pass.now().saturating_mul(1_000_000)),
                     },
                 )
@@ -307,14 +353,35 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         });
         let uncertain_ms = pass.now();
         tracing::warn!(pair_id=%self.cfg.pair_id,leg=order.leg.as_str(),uncertain_ms,"pair_basis_shutdown_receipt_unknown");
-        // A placement limit isn't a rejection. Leave the journal pending,
-        // without even starting lookup, irrespective of probe weight.
-        ensure!(!limited, "shutdown submission rate limited");
+        if limited {
+            // AE43 is closed. A received limit may be on the placement or
+            // a receipt read. Never label it a placement based on this flag.
+            if venue == VenueKind::Arcus
+                && trace.saw_arcus_limit()
+                && self
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| j.is_unresolved(&wire.client_order_id))
+            {
+                let query = FencedIoc {
+                    wire,
+                    market,
+                    oid: ack.and_then(|a| a.exchange_order_id),
+                    submission: submit_start..=submit_end,
+                    reported_average: observation.reported_average,
+                    reported_fill: observation.reported_fill,
+                };
+                let seen = port.observe_fenced_ioc(&query);
+                self.shutdown_state.fenced = Some(Box::new((order.leg, query, seen)));
+            }
+            bail!("shutdown submission rate limited");
+        }
         let oid = ack.as_ref().and_then(|r| r.exchange_order_id.as_deref());
 
         // Preserve a separate header latch even if the probe times out.
         // Only a matching direct receipt can carry the placement binding.
         let lookup = trace.recovery_latch(oid.is_some());
+        let mut conflict = None;
         let confirmed = pass
             .budget
             .probe(
@@ -328,23 +395,52 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             market,
                             JournalNs(now.saturating_mul(1_000_000)),
                         )
-                        .await?
+                        .await
+                        .inspect_err(|err| {
+                            if dispatch::arcus_lineage_error(venue, err) {
+                                conflict = Some(aleph_exec::journal::ExecutionJournalRecord::pair_basis_conflict(
+                                    &wire.client_order_id, None, JournalNs(uncertain_ms.saturating_mul(1_000_000)),
+                                ));
+                            }
+                        })?
                     else {
                         bail!("shutdown order lacks positive terminal evidence")
                     };
+                    conflict = dispatch::shutdown_conflict(
+                        &wire,
+                        oid,
+                        &res,
+                        ack.as_ref().map_or(Decimal::ZERO, |r| r.filled_qty),
+                        uncertain_ms,
+                    );
                     ensure!(
                         !res.reason.as_deref().is_some_and(looks_like_rate_limit),
                         "shutdown lookup rate limited"
                     );
+                    // A missing initial ID requires an exact positive history
+                    // match. Two absent IDs cannot establish native identity.
                     ensure!(
-                        dispatch::terminal_matches(&wire, oid, &res)
-                            && ack.as_ref().is_none_or(|r| r.filled_qty <= res.filled_qty),
+                        venue != VenueKind::Arcus
+                            || res
+                                .exchange_order_id
+                                .as_deref()
+                                .is_some_and(|id| !id.trim().is_empty()),
+                        "shutdown Arcus lookup missing native order ID"
+                    );
+                    ensure!(
+                        conflict.is_none() && dispatch::terminal_matches(&wire, oid, &res),
                         "contradictory shutdown terminal"
                     );
                     Ok(res)
                 }),
             )
             .await;
+        if let Some(record) = conflict
+            && let Some(j) = self.journal.as_mut()
+            && j.append(&record).is_err()
+        {
+            self.shutdown_state.journal_error = true;
+        }
         if lookup.saw_arcus_limit() {
             pass.budget.rate_limited(venue);
             bail!("shutdown lookup rate limited");

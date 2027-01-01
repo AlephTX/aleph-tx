@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-fn temp_dir(name: &str) -> PathBuf {
+pub(super) fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "aleph_lqm_test_{name}_{}_{}",
         std::process::id(),
@@ -188,6 +188,8 @@ struct MockState {
     entry_blocked: bool,
     reject_next_as_alo: bool,
     fail_next_cancel: bool,
+    cancel_error: Option<anyhow::Error>,
+    ioc_outcome: Option<PlaceOutcome>,
     fail_flatten: bool,
     uncertain_flatten_ioc: bool,
     order_counts: VecDeque<Result<usize>>,
@@ -196,6 +198,7 @@ struct MockState {
     position_reads: usize,
     missing_cancel_receipt: Option<(i64, ManualClock)>,
     lookup_delay_ms: u64,
+    lookup_script: VecDeque<Result<OrderLookupStatus>>,
     ioc_fill: bool,
     first_ioc_receipt: Option<f64>,
     ioc_drains: VecDeque<PrivateDrainSnapshot>,
@@ -219,6 +222,12 @@ struct MockVenueApi {
     next_coi: AtomicI64,
 }
 
+pub(super) fn scripted_lookups(lookups: Vec<Result<OrderLookupStatus>>) -> impl QueueVenueApi {
+    let api = MockVenueApi::new(50.0, (690.0, 690.2));
+    api.state.lock().lookup_script = lookups.into();
+    api
+}
+
 impl MockVenueApi {
     fn new(equity_usd: f64, bbo: (f64, f64)) -> Self {
         Self {
@@ -232,6 +241,8 @@ impl MockVenueApi {
                 entry_blocked: false,
                 reject_next_as_alo: false,
                 fail_next_cancel: false,
+                cancel_error: None,
+                ioc_outcome: None,
                 fail_flatten: false,
                 uncertain_flatten_ioc: false,
                 order_counts: VecDeque::new(),
@@ -240,6 +251,7 @@ impl MockVenueApi {
                 position_reads: 0,
                 missing_cancel_receipt: None,
                 lookup_delay_ms: 4000,
+                lookup_script: VecDeque::new(),
                 ioc_fill: false,
                 first_ioc_receipt: None,
                 ioc_drains: VecDeque::new(),
@@ -380,9 +392,12 @@ impl QueueVenueApi for MockVenueApi {
     }
     async fn lookup_order_status(&self, coi: i64, _now_ms: u64) -> Result<OrderLookupStatus> {
         let mut st = self.state.lock();
+        if let Some(status) = st.lookup_script.pop_front() {
+            return status;
+        }
         if let Some((_, clock)) = st.missing_cancel_receipt.take_if(|(id, _)| *id == coi) {
             // Simulate a lost receipt and a slow lookup. Only the next lookup
-            // is old enough to resolve NotFoundOnVenue as a local cancel.
+            // occurs after the retry window. Absence still has no terminal meaning.
             assert!(st.terminals.remove(&coi).is_some());
             clock.advance(st.lookup_delay_ms);
         }
@@ -492,6 +507,9 @@ impl QueueVenueApi for MockVenueApi {
         }
         let mut st = self.state.lock();
         st.iocs += 1;
+        if let Some(outcome) = st.ioc_outcome.take() {
+            return outcome;
+        }
         if st.uncertain_flatten_ioc {
             return PlaceOutcome::Uncertain {
                 coi: Some(coi),
@@ -569,6 +587,9 @@ impl QueueVenueApi for MockVenueApi {
     async fn cancel_all(&self, _now_ms: u64) -> Result<()> {
         let mut st = self.state.lock();
         st.cancel_all_calls += 1;
+        if let Some(err) = st.cancel_error.take() {
+            return Err(err);
+        }
         let keys: Vec<i64> = st.orders.keys().copied().collect();
         for k in keys {
             st.orders.remove(&k);

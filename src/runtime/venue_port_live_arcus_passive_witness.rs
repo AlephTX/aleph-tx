@@ -162,6 +162,19 @@ impl ArcusPassiveWsWitness {
             .recorded_submission(market_id, client_order_id)
     }
 
+    /// A stream gap disables affirmative WS proof but does not change what was sent.
+    pub(crate) fn bound_wire(
+        &self,
+        market_id: u16,
+        client_id: &str,
+        order_id: &str,
+    ) -> Option<super::VenueOrderReq> {
+        let ledger = self.ledger.lock().ok()?;
+        let sent = ledger.submission(market_id, client_id)?;
+        (sent.oid.as_deref() == Some(order_id) && sent.wire.client_order_id == client_id)
+            .then(|| sent.wire.clone())
+    }
+
     pub fn lookup_recorded_order_fast(
         &self,
         expected_address: &str,
@@ -222,5 +235,112 @@ impl ArcusPassiveWsWitness {
                 return self.lookup_order(expected_address, expected_account_index, q);
             }
         }
+    }
+}
+
+use crate::runtime::venue_port::{FencedIoc, FencedObservation, OrderTimeInForce};
+
+impl ArcusPassiveWsWitness {
+    /// A non-blocking observation of the existing account stream, never a
+    /// substitute for the independently timed and sequenced private capture.
+    pub(crate) fn observe_fenced(
+        &self,
+        address: &str,
+        index: u8,
+        query: &FencedIoc,
+        lineage_clear: impl FnOnce(&str, &str) -> bool,
+    ) -> Option<FencedObservation> {
+        use std::sync::atomic::Ordering::Acquire;
+        let ledger = self.ledger.try_lock().ok()?;
+        let connected = || {
+            let metrics = self._client.metrics();
+            !self.consumer.is_finished()
+                && metrics.connection_epoch.load(Acquire) == ledger.connection_epoch
+                && metrics
+                    .stream_lost_count
+                    .load(Acquire)
+                    .checked_add(metrics.graceful_reconnects.load(Acquire))
+                    .and_then(|v| v.checked_add(1))
+                    == Some(ledger.connection_epoch)
+        };
+        if !connected() {
+            return None;
+        }
+        let observed = ledger.fenced_snapshot(address, index, query, lineage_clear)?;
+        connected().then_some(observed)
+    }
+}
+
+impl ArcusPassiveWsLedger {
+    pub(super) fn fenced_snapshot(
+        &self,
+        address: &str,
+        index: u8,
+        query: &FencedIoc,
+        lineage_clear: impl FnOnce(&str, &str) -> bool,
+    ) -> Option<FencedObservation> {
+        use super::ArcusTimeInForce;
+        let market = u16::try_from(query.market).ok()?;
+        let req = &query.wire;
+        let cid = req.client_order_id.as_str();
+        let sent = self.submission(market, cid)?;
+        let oid = sent.oid.as_deref()?;
+        if !req.reduce_only
+            || req.tif != OrderTimeInForce::Ioc
+            || cid.trim().is_empty()
+            || oid.trim().is_empty()
+            || query.oid.as_deref().is_some_and(|expected| expected != oid)
+            || !query.submission.contains(&sent.at)
+            || sent.wire != *req
+            || !lineage_clear(oid, cid)
+        {
+            return None;
+        }
+        let tracked = self.orders.get(oid)?;
+        let order = &tracked.order;
+        if tracked.first_observed_instant <= sent.at
+            || order.time_in_force != Some(ArcusTimeInForce::Ioc)
+            || order.reduce_only != Some(true)
+            || order.rejection_reason.is_some()
+            || tracked.sequence_ambiguous
+            || !matches!((order.status.as_str(), order.cancel_reason.as_deref()),
+                ("FILLED", None) if order.remaining_size.is_zero())
+                && !matches!((order.status.as_str(), order.cancel_reason.as_deref()),
+                ("CANCELED", None | Some("MARKET_HALTED")) if order.remaining_size > Decimal::ZERO)
+        {
+            return None;
+        }
+        let PassiveTerminalOutcome::Terminal(seen) =
+            self.lookup_recorded_order_fast(address, index, market, cid, Some(oid), true)
+        else {
+            return None;
+        };
+        let result = &seen.result;
+        if !crate::strategy::pair_basis::dispatch::terminal_matches(req, Some(oid), result)
+            || sent
+                .terminal
+                .is_some_and(|prior| prior != (result.status, result.filled_qty))
+            || query.reported_fill < Decimal::ZERO
+            || result.filled_qty < query.reported_fill
+            || query.reported_average.is_some_and(|avg| {
+                result.filled_qty != query.reported_fill || result.avg_fill_price != Some(avg)
+            })
+        {
+            return None;
+        }
+        if result.filled_qty.is_zero() {
+            return (seen.proof.trade_count == 0).then_some(FencedObservation::CanceledZero);
+        }
+        if result.avg_fill_price.is_none()
+            || seen.proof.trade_count == 0
+            || !self.fills.get(oid)?.sequenced_after(sent.at)
+        {
+            return None;
+        }
+        Some(if result.filled_qty == req.qty {
+            FencedObservation::Filled
+        } else {
+            FencedObservation::Partial
+        })
     }
 }

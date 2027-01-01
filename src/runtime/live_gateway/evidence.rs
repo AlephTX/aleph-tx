@@ -105,7 +105,16 @@ impl<C: Clock + 'static> LiveVenueGateway<C> {
                 .map_or(0, |w| w.events_dropped.load(Ordering::Acquire)),
         );
         let overflowed = m.any_event_overflow();
-        if drops > self.seen_transport_drops || (overflowed && !self.seen_overflow_latch) {
+        // A dead worker can leave a second gap after an earlier overflow
+        // was reconciled. It cannot know the number of undelivered events.
+        let aborted = m
+            .ws_metrics()
+            .is_some_and(|w| w.worker_aborted.load(Ordering::Acquire));
+        if drops > self.seen_transport_drops
+            || (overflowed && !self.seen_overflow_latch)
+            || (aborted && !self.seen_worker_abort)
+        {
+            self.seen_worker_abort |= aborted;
             self.seen_transport_drops = drops;
             self.seen_overflow_latch = overflowed;
             let now = self.clock.now_unix_ns();

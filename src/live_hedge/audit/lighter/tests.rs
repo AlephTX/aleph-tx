@@ -231,6 +231,8 @@ fn contradictory_history_and_account_are_invalid() {
     foreign_account["owner_account_index"] = json!(8);
     let mut foreign_market = order(41, "filled", "0.01", 70);
     foreign_market["market_index"] = json!(4096);
+    let mut conflicting_fill = order(41, "canceled", "0", 0);
+    conflicting_fill["filled_quote_amount"] = json!("9");
     let cases = [
         (
             vec![
@@ -241,6 +243,7 @@ fn contradictory_history_and_account_are_invalid() {
         ),
         (vec![foreign_account], "foreign_account"),
         (vec![foreign_market], "foreign_market"),
+        (vec![conflicting_fill], "inconsistent_fill_amounts"),
         (
             vec![order(41, "filled", "0.01", 0)],
             "fill_without_watermark",

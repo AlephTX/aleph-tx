@@ -3,8 +3,8 @@
 set -euo pipefail
 
 sudo -n apt-get update
-sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 -y --no-remove upgrade
-sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 -y --no-remove install \
+# Schedule OS upgrades separately. Package upgrades can restart trading dependencies.
+sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 -y --no-remove --no-upgrade install \
   build-essential ca-certificates curl git golang-go jq libssl-dev pkg-config \
   python3 ripgrep rsync rustup tmux unzip zsh
 

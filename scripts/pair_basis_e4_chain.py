@@ -82,47 +82,68 @@ def _match_journal(journal: dict, rows: dict, groups: dict) -> dict:
     return quantities
 
 
-def _read_gap(rows: dict, groups: dict, record: dict, frames: dict, begin: int) -> str | None:
+def _inventory_between(reads: list, primary: str, lower: int, upper: int) -> bool:
+    # HL legs may share a snapshot. A matching request class alone does not
+    # prove the response contents, account or market.
+    counts = Counter((venue, key) for at, until, venue, key in reads if lower < at and until < upper)
+    return all(
+        counts[venue, meter.wire.ACCOUNT_READ[venue]] >= (2 if venue == "arcus" else 1)
+        and counts[venue, meter.wire.OPEN_ORDERS_READ[venue]] >= 1
+        for venue in {"hl", primary}
+    )
+
+
+def _read_gap(rows: dict, groups: dict, record: dict, frames: dict, begin: int, cancel: int) -> str | None:
     """Enforce minimum physical reads, never infer account identity or headroom.
 
-    A residual pair requires a new pool check (Arcus), followed by new
-    position and open-order checks on both legs. Do not borrow other slots'
-    reads, an earlier inventory sweep, or a lookup for the original receipt.
+    Rust emits phase 6 before fresh_stop_positions. Recovery must then
+    recheck both legs, even after the last hedge. A residual pair needs its
+    own inventory check after the new Arcus pool read. Never borrow the
+    final sweep, an earlier slot's reads or the original receipt lookup.
     """
     responses = headers.replay(record["http"])
     previous = begin
     completed = None
     reads = []
     prior_slot = None
+    recovery_primary = None
     for seq, row in rows.items():
         if row["kind"] == "order":
+            if recovery_primary and not _inventory_between(reads, recovery_primary, previous, row["ns"]):
+                return "missing_recovery_inventory"
             if row["venue"] == "arcus" and (completed is None or completed >= row["ns"]):
                 return "missing_arcus_pool_read"
             if row["leg"] == "primary" and prior_slot == row["slot"]:
                 lower = completed if row["venue"] == "arcus" else previous
-                counts = Counter(
-                    (venue, key) for at, until, venue, key in reads if lower < at and until < row["ns"]
-                )
-                # HL legs may share a snapshot. A matching request class
-                # alone does not prove the venue's response or the market.
-                for venue in {"hl", row["venue"]}:
-                    if (counts[venue, meter.wire.ACCOUNT_READ[venue]] < (2 if venue == "arcus" else 1)
-                            or not counts[venue, meter.wire.OPEN_ORDERS_READ[venue]]):
-                        return "missing_residual_inventory"
+                if lower is None or not _inventory_between(reads, row["venue"], lower, row["ns"]):
+                    return "missing_residual_inventory"
             previous, completed, prior_slot = groups[seq][-1][0], None, row["slot"]
+            recovery_primary = (
+                record["journal"]["venue_buckets"][prior_slot]["primary"] if groups[seq][-1][1] == 6 else None
+            )
             reads.clear()
-        elif row["kind"] == "runner" and row["ns"] > previous:
+        elif row["kind"] == "runner" and previous < row["ns"] < cancel:
             until = row["ns"]
             if row["venue"] == "arcus":
                 response = responses[seq]
-                if response.status != 200:
+                if response.endpoint == 5 and recovery_primary:
+                    if not _inventory_between(reads, recovery_primary, previous, row["ns"]):
+                        return "missing_recovery_inventory"
+                    recovery_primary = None
+                # HTTP 200 only covers the headers. A timed-out body
+                # cannot establish pool capacity or inventory.
+                if response.status != 200 or row.get("fault"):
                     continue
                 until = response.observed_ns
                 if response.endpoint == 5 and (completed is None or until < completed):
                     completed = until
                 if response.endpoint != 3:
                     continue
+            elif row.get("fault"):
+                continue
             reads.append((row["ns"], until, row["venue"], (frames[seq][1], row["weight"])))
+    if recovery_primary and not _inventory_between(reads, recovery_primary, previous, cancel):
+        return "missing_recovery_inventory"
     return None
 
 
@@ -131,6 +152,9 @@ def _execution_gap(groups: dict, quantities: dict) -> str | None:
 
     AE43 normalizes each order separately. The already matched journal gives
     the common quantity scale within a leg, but not across different legs.
+    Its slot is the original portfolio index. The runner sorts by risk before
+    dispatch, so only contiguity is observable here. Ranking would also need
+    independently bound pre-dispatch positions and notionals.
     """
     slots = defaultdict(list)
     previous_slot, previous_terminal = -1, -1
@@ -140,7 +164,7 @@ def _execution_gap(groups: dict, quantities: dict) -> str | None:
             return "zero_fill_stop_order"
         if previous_terminal >= attempt_ns:
             return "overlapping_stop_orders"
-        if slot < previous_slot:
+        if slot != previous_slot and slot in slots:
             return "unreachable_stop_order_sequence"
         previous_slot, previous_terminal = slot, terminal_ns
         requested = quantities[seq]
@@ -232,7 +256,7 @@ def _has_arcus_final_reads(trial: dict, frames: dict) -> bool:
             and counts["final_verify", listing] >= 1)
 
 
-def _join(trial: dict, record: dict, frames: dict, *, live_execution: bool) -> tuple[dict, str | None]:
+def _join(trial: dict, record: dict, frames: dict, *, live_execution: bool) -> tuple[dict, str | None, bool]:
     require(set(record) - {"http", "witness", "timing"} == {"meter", "orders", "journal", "faults"})
     raw, side, journal = record["meter"], record["orders"], record["journal"]
     diag, window = raw["diagnostics"], raw["window"]
@@ -273,8 +297,16 @@ def _join(trial: dict, record: dict, frames: dict, *, live_execution: bool) -> t
     methods = headers.cross_check(record, start, end, marks, rows, frames, groups) if "http" in record else {}
     gap = _execution_gap(groups, quantities) if live_execution else None
     if live_execution and not gap and "http" in record:
-        gap = _read_gap(rows, groups, record, frames, begin)
-    return methods, gap
+        gap = _read_gap(rows, groups, record, frames, begin, cancel)
+    # AE43 phase 3 is expiration of timeout_at(send_deadline), not a
+    # venue transport error (phase 2). For the 38-slot runner even the
+    # first primary reserves only 750 ms for proof and 2 x 750 ms for
+    # the hedge from the 65 s write budget. See pair_basis_shutdown_proof.
+    earliest_deadline = start + 62_750_000_000
+    premature = live_execution and any(
+        len(group) >= 2 and group[1][1] == 3 and group[1][0] < earliest_deadline for group in groups.values()
+    )
+    return methods, gap, premature
 
 
 def _reused_identities(records: dict) -> dict[str, list[str]]:
@@ -330,6 +362,7 @@ def audit(data: dict) -> dict:
     missing_http = capture["origin"] == "observed" and (not isinstance(rate, dict) or "http" not in rate)
     http_counts, stage_gaps = {}, []
     final_read_gaps = set()
+    premature_deadlines = set()
     execution_gaps = {}
     witness_counts, witness_gaps = {}, {}
     times, timing_gaps = {}, {}
@@ -366,7 +399,9 @@ def audit(data: dict) -> dict:
             if strict or "witness" in record:
                 require(set(trial).isdisjoint(trial["summary"]), "ambiguous_stop_summary")
             live_execution = timed and capture["origin"] == "observed"
-            methods[name], gap = _join(trial, record, frames, live_execution=live_execution)
+            methods[name], gap, premature = _join(trial, record, frames, live_execution=live_execution)
+            if premature:
+                premature_deadlines.add(name)
             if gap:
                 execution_gaps[name] = gap
             if live_execution and not _has_arcus_final_reads(trial, frames):
@@ -412,6 +447,8 @@ def audit(data: dict) -> dict:
             gaps.append(execution_gaps[name])
         if name in final_read_gaps:
             gaps.append("missing_arcus_final_reads")
+        if name in premature_deadlines:
+            gaps.append("unreachable_portfolio_deadline")
         if name in witness_gaps:
             gaps.append(witness_gaps[name])
         elif strict and name not in witness_counts:
@@ -433,7 +470,8 @@ def audit(data: dict) -> dict:
         stats["stage_unbound"] = stats["headers"] - stats["stage_bound"]
     return dict(result, http_429_consistent=any(counts.values()), http_429_by_method=counts,
                 http_429_diagnostics=http_counts, witness_diagnostics=witness_counts,
-                timing_diagnostics=times, provenance_verified=False, live_authorized=False)
+                timing_diagnostics=times, dispatch_priority_verified=False,
+                provenance_verified=False, live_authorized=False)
 
 
 if __name__ == "__main__":

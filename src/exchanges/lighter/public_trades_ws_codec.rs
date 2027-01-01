@@ -6,7 +6,7 @@ use crate::exchanges::ws_json_fast::{ZeroCopyCowStr, deserialize_seeded, is_vali
 use anyhow::{Result, ensure};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 const EPOCH_SECS_MIN: i64 = 1_000_000_000;
@@ -14,9 +14,32 @@ const EPOCH_SECS_MAX: i64 = 10_000_000_000;
 const EPOCH_MS_MIN: i64 = 1_000_000_000_000;
 const EPOCH_MS_MAX: i64 = 10_000_000_000_000;
 
+#[derive(Clone, Copy)]
+struct PrintFacts {
+    price: f64,
+    size: f64,
+    buy: bool,
+    block_ms: u64,
+    execution_us: Option<u64>,
+}
+
+impl PrintFacts {
+    fn conflicts(self, other: Self) -> bool {
+        self.price != other.price
+            || self.size != other.size
+            || self.buy != other.buy
+            || self.block_ms != other.block_ms
+            || matches!((self.execution_us, other.execution_us), (Some(a), Some(b)) if a != b)
+    }
+}
+
 /// Bounded FIFO deduplicator keyed by `(market_id, trade_id)` matching lakehouse identity rules.
 pub(crate) struct TradeDedup {
-    seen: HashSet<(i64, i64)>,
+    // A historical snapshot may have just the identity. Never emit it as a live print.
+    seen: HashMap<(i64, i64), Option<PrintFacts>>,
+    // Pin history until the next connection, even after the live FIFO rolls.
+    snapshots: HashSet<(i64, i64)>,
+    staged: HashMap<i64, PrintFacts>,
     order: VecDeque<(i64, i64)>,
     cap: usize,
 }
@@ -26,36 +49,43 @@ impl TradeDedup {
         let cap = cap.max(1);
         let init = cap.min(1_024);
         Self {
-            // Double initial HashSet capacity so sliding-window evictions keep items <= buckets/2,
+            // Double initial map capacity so sliding-window evictions keep items <= buckets/2,
             // allowing hashbrown to rehash tombstones in-place with zero steady-state allocations.
-            seen: HashSet::with_capacity(init.saturating_mul(2)),
+            seen: HashMap::with_capacity(init.saturating_mul(2)),
+            snapshots: HashSet::new(),
+            staged: HashMap::with_capacity(init.min(64)),
             order: VecDeque::with_capacity(init),
             cap,
         }
     }
 
-    pub(crate) fn insert_if_new(&mut self, market_id: i64, trade_id: i64) -> bool {
+    fn remember(&mut self, market_id: i64, trade_id: i64, facts: Option<PrintFacts>) {
         let key = (market_id, trade_id);
-        if trade_id <= 0 || !valid_market_id(market_id) || self.seen.contains(&key) {
-            return false;
+        if self.seen.contains_key(&key) {
+            return;
         }
         while self.order.len() >= self.cap {
             if let Some(old) = self.order.pop_front() {
                 self.seen.remove(&old);
             }
         }
-        self.seen.insert(key);
+        self.seen.insert(key, facts);
         self.order.push_back(key);
-        true
     }
 }
 
+fn decimal_id(raw: &str) -> Option<i64> {
+    if (raw.len() > 1 && raw.starts_with('0')) || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 fn parse_trade_channel_market(raw_channel: &str) -> Option<i64> {
-    let trimmed = raw_channel.trim();
-    let tail = trimmed
+    let tail = raw_channel
         .strip_prefix("trade/")
-        .or_else(|| trimmed.strip_prefix("trade:"))?;
-    let id = tail.parse::<i64>().ok()?;
+        .or_else(|| raw_channel.strip_prefix("trade:"))?;
+    let id = decimal_id(tail)?;
     valid_market_id(id).then_some(id)
 }
 
@@ -141,9 +171,7 @@ impl<'de> Deserialize<'de> for FlexPositiveI64 {
                 Ok(FlexPositiveI64(None))
             }
             fn visit_str<E>(self, s: &str) -> std::result::Result<Self::Value, E> {
-                Ok(FlexPositiveI64(
-                    s.trim().parse::<i64>().ok().filter(|&id| id > 0),
-                ))
+                Ok(FlexPositiveI64(decimal_id(s).filter(|&id| id > 0)))
             }
             fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
                 Ok(FlexPositiveI64(None))
@@ -247,16 +275,57 @@ struct ParsedTradeHeader<'a> {
 struct RawTradeRow {
     #[serde(default)]
     trade_id: FlexPositiveI64,
+    #[serde(default, deserialize_with = "trade_id_text")]
+    trade_id_str: Option<i64>,
     #[serde(default)]
     market_id: Option<i64>,
     #[serde(default)]
     timestamp: Option<i64>,
+    #[serde(default)]
+    transaction_time: Option<u64>,
     #[serde(default)]
     price: FlexPositiveF64,
     #[serde(default)]
     size: FlexPositiveF64,
     #[serde(default)]
     is_maker_ask: Option<bool>,
+}
+
+// A second representation of the ID can expose a lossy numeric conversion.
+// Older frames omit this field. Never use it to repair a missing primary ID.
+fn trade_id_text<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<i64>, D::Error> {
+    let value = ZeroCopyCowStr::deserialize(d)?;
+    decimal_id(&value.0)
+        .filter(|&id| id > 0)
+        .map(Some)
+        .ok_or_else(|| de::Error::custom("invalid trade_id_str"))
+}
+
+// A derived struct also accepts positional JSON arrays. Only named trade
+// fields bind an identity to a market, price, size, and aggressor side.
+struct NamedRow(RawTradeRow);
+
+impl<'de> Deserialize<'de> for NamedRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NamedRow;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("trade object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<NamedRow, A::Error> {
+                let row = RawTradeRow::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                if row.trade_id_str.is_some() && row.trade_id_str != row.trade_id.0 {
+                    return Err(de::Error::custom("contradictory trade identity"));
+                }
+                Ok(NamedRow(row))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
 }
 
 struct TradesIntoVecSeed<'a>(&'a mut Vec<RawTradeRow>);
@@ -278,7 +347,7 @@ impl<'de> DeserializeSeed<'de> for TradesIntoVecSeed<'_> {
                 self,
                 mut seq: A,
             ) -> std::result::Result<Self::Value, A::Error> {
-                while let Some(row) = seq.next_element::<RawTradeRow>()? {
+                while let Some(NamedRow(row)) = seq.next_element()? {
                     self.0.push(row);
                 }
                 Ok(())
@@ -349,6 +418,12 @@ impl<'de> DeserializeSeed<'de> for TradeFrameSeed<'_> {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
+                }
+                if !seen_trades
+                    && !hdr.error.0
+                    && matches!(hdr.msg_type.0.as_ref(), "subscribed/trade" | "update/trade")
+                {
+                    return Err(de::Error::missing_field("trades"));
                 }
                 Ok(hdr)
             }
@@ -434,6 +509,7 @@ impl LighterPublicTradeParser {
     pub fn reset_connection(&mut self) {
         self.acked.clear();
         self.ready_emitted = false;
+        self.dedup.snapshots.clear();
         self.scratch_rows.clear();
     }
 
@@ -514,11 +590,17 @@ fn parse_public_trade_frame_into(
     }
 
     if is_snapshot {
+        if scratch_rows.len() > dedup.cap.saturating_sub(dedup.snapshots.len())
+            || scratch_rows
+                .iter()
+                .any(|row| row.market_id != Some(ch_market) || row.trade_id.0.is_none())
+        {
+            return Err(FrameProtocolError::InvalidJson);
+        }
         for row in scratch_rows.iter() {
-            if row.market_id == Some(ch_market)
-                && let Some(tid) = row.trade_id.0
-            {
-                let _ = dedup.insert_if_new(ch_market, tid);
+            if let Some(tid) = row.trade_id.0 {
+                dedup.snapshots.insert((ch_market, tid));
+                dedup.remember(ch_market, tid, None);
             }
         }
         acked.insert(ch_market);
@@ -539,6 +621,9 @@ fn parse_public_trade_frame_into(
 
     let mut skipped_invalid = 0_u64;
     let mut duplicates = 0_u64;
+    // Classify against the entire pre-frame window before evicting anything.
+    // A later row may replay the oldest identity or contradict a sibling.
+    dedup.staged.clear();
     for row in scratch_rows.iter() {
         if row.market_id != Some(ch_market) {
             skipped_invalid += 1;
@@ -556,19 +641,60 @@ fn parse_public_trade_frame_into(
             skipped_invalid += 1;
             continue;
         };
-        if !dedup.insert_if_new(ch_market, trade_id) {
+        let prior = dedup.seen.get(&(ch_market, trade_id));
+        let sibling = dedup.staged.get(&trade_id);
+        let duplicate = prior.is_some()
+            || sibling.is_some()
+            || dedup.snapshots.contains(&(ch_market, trade_id));
+        let Some(block_ms) = normalize_exchange_ts_ms(row.timestamp) else {
+            if duplicate {
+                duplicates += 1;
+            } else {
+                skipped_invalid += 1;
+            }
+            continue;
+        };
+        let execution_us = row.transaction_time.filter(|&us| us != 0);
+        if execution_us.is_some_and(|us| us < block_ms * 1_000 || us >= EPOCH_MS_MAX as u64 * 1_000)
+        {
+            skipped_invalid += 1;
+            continue;
+        }
+        let facts = PrintFacts {
+            price,
+            size,
+            buy: is_maker_ask,
+            block_ms,
+            execution_us,
+        };
+        if let Some(known) = prior.copied().flatten().or(sibling.copied())
+            && known.conflicts(facts)
+        {
+            prints_out.clear();
+            return Err(FrameProtocolError::InvalidJson);
+        }
+        if duplicate {
             duplicates += 1;
             continue;
         }
+        if dedup.staged.len() >= dedup.cap {
+            prints_out.clear();
+            return Err(FrameProtocolError::InvalidJson);
+        }
+        dedup.staged.insert(trade_id, facts);
         prints_out.push(LighterPublicTrade {
             trade_id,
             market_id: ch_market,
             price,
             size,
             is_buy_aggressor: is_maker_ask,
-            exchange_ts_ms: normalize_exchange_ts_ms(row.timestamp),
+            exchange_ts_ms: Some(block_ms),
             received_at_ms,
         });
+    }
+    for p in prints_out.iter() {
+        let facts = dedup.staged[&p.trade_id];
+        dedup.remember(ch_market, p.trade_id, Some(facts));
     }
     Ok(ParsedTradeFrameMeta::Processed {
         became_ready: false,

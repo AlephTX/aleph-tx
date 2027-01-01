@@ -4,16 +4,16 @@
 use super::config::{PairPortfolioConfig, sanitize_id};
 #[cfg(test)]
 pub(super) use super::reconcile::{reconcile_portfolio_sweep, reconcile_portfolio_sweep_sampled};
-use super::recovery::{self, Attempt, Prior, Proof};
+use super::recovery::{self, Attempt, FlattenClock, Prior, Proof, account_times_in_round};
 use super::{connect_live_pair, load_env_files};
 use crate::runtime::venue_port::{
-    OrderTimeInForce, VenueAccountState, VenueOrderReq, VenuePort, verification_error,
+    OrderTimeInForce, VenueAccountState, VenueKind, VenueOrderReq, VenuePort, verification_error,
 };
-use crate::strategy::basis_core::quantize_step_qty;
 use crate::strategy::pair_basis::{
     MIN_FLATTEN_SLIPPAGE_BPS, OrderIdentityScope, PairBasisConfig,
-    dispatch::submit_journaled_urgent, protective_unwind_price,
+    dispatch::submit_journaled_urgent, floor_stop_qty, protective_unwind_price,
 };
+#[cfg(test)]
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
@@ -89,12 +89,14 @@ pub struct PortfolioFlattenReport {
 
 async fn reduce_leg(
     port: &dyn VenuePort,
+    (sweep, peer, clock): (&recovery::RecoverySweep, VenueKind, &FlattenClock),
     canceled: usize,
     init: VenueAccountState,
     order: Option<(&Attempt, usize)>,
     step_size: Decimal,
     slippage_bps: f64,
 ) -> Result<FlattenLegReport> {
+    let fences = &sweep.fences;
     let spec = port.spec();
     ensure!(
         init.is_authoritative && init.open_orders_count == 0,
@@ -103,7 +105,8 @@ async fn reduce_leg(
     let mut status = None;
     let mut filled = Decimal::ZERO;
     if !init.position_qty.is_zero() {
-        let qty = quantize_step_qty(init.position_qty.abs(), step_size)?;
+        ensure!(!fences.blocked(peer), "opposing flatten domain fenced");
+        let qty = floor_stop_qty(init.position_qty.abs(), step_size)?;
         ensure!(
             qty > Decimal::ZERO,
             "{} nonzero residual below reduction step",
@@ -111,7 +114,10 @@ async fn reduce_leg(
         );
         let (attempt, index) =
             order.context("pending recovery requires verification before another reduction")?;
-        let book = super::startup::fetch_book_paced(port).await?;
+        // Check the header before a ready fallback quote can reach the IOC.
+        let book = fences
+            .run(spec.venue, super::startup::fetch_book_paced(port))
+            .await?;
         let is_buy = init.position_qty < Decimal::ZERO;
         let req = VenueOrderReq {
             client_order_id: attempt.ids[index].clone(),
@@ -125,10 +131,35 @@ async fn reduce_leg(
             tif: OrderTimeInForce::Ioc,
             reduce_only: true,
         };
-        let result = submit_journaled_urgent(port, &req, SystemClock.now_unix_ms(), |record| {
-            attempt.append(record)
-        })
+        let result = submit_journaled_urgent(
+            port,
+            &req,
+            clock.now()?,
+            |record| {
+                // A peer may have hit its own fence while we awaited a quote or
+                // preparation. Never discard a terminal for an earlier send.
+                if matches!(
+                    record,
+                    aleph_exec::journal::ExecutionJournalRecord::IntentPendingCreate { .. }
+                ) {
+                    ensure!(!fences.blocked(peer), "opposing flatten domain fenced");
+                    sweep.check_reduction()?;
+                    clock.now()?;
+                }
+                attempt.append(record)
+            },
+            fences,
+        )
         .await?;
+        if sweep.has_prior_ioc() {
+            ensure!(
+                matches!(
+                    result.status,
+                    crate::runtime::venue_port::VenueOrderStatus::Filled
+                ) && result.filled_qty == init.position_qty.abs(),
+                "incomplete emergency reduction after prior Arcus IOC"
+            );
+        }
         status = Some(format!("{:?}", result.status));
         filled = result.filled_qty;
     }
@@ -151,33 +182,6 @@ fn verify_leg(report: &mut FlattenLegReport, snap: VenueAccountState) {
     report.final_open_orders = snap.open_orders_count;
     report.verified_flat =
         snap.is_authoritative && snap.open_orders_count == 0 && snap.position_qty.is_zero();
-}
-
-fn check_attestation(opts: &PairPortfolioFlattenOptions, prior: &[[Prior; 2]]) -> Result<()> {
-    if let Some((ids, ticket)) = &opts.attestation {
-        ensure!(
-            opts.reconcile_journal
-                && opts.verify_rounds >= 2
-                && (1..=64).contains(&ticket.len())
-                && ticket
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
-            "manual attestation requires reconciliation, two verification rounds and a ticket ID"
-        );
-        ensure!(!ids.is_empty(), "empty attestation selection");
-        for id in ids {
-            let mut candidates = prior
-                .iter()
-                .flatten()
-                .filter_map(|p| p.scan.unresolved.get(id));
-            let item = candidates.next().context("unknown attestation ID")?;
-            ensure!(
-                candidates.next().is_none() && item.order_id.is_none() && !item.conflicting,
-                "attestation requires a unique unresolved intent without an order ID"
-            );
-        }
-    }
-    Ok(())
 }
 
 /// All market-scoped cancels precede the read barrier. All IOC submissions
@@ -262,14 +266,20 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
         );
         prior.push([main, emergency]);
     }
-    check_attestation(opts, &prior)?;
+
+    // Keep one venue-family latch for the entire invocation, including
+    // sibling futures suspended between a listing, preparation and send.
+    let clock = FlattenClock::new();
+    clock.now()?;
+    let sweep = recovery::RecoverySweep::prepare(&slots, &prior, scope, opts).await?;
+    let fences = &sweep.fences;
     let cancel_fence = Instant::now();
     let mut cancels = Vec::new();
     for (_, p, h) in &slots {
-        let now = SystemClock.now_unix_ms();
+        let now = clock.now()?;
         cancels.push(tokio::join!(
-            p.cancel_all_since(now, cancel_fence),
-            h.cancel_all_since(now, cancel_fence)
+            fences.run(p.spec().venue, p.cancel_all_since(now, cancel_fence)),
+            fences.run(h.spec().venue, h.cancel_all_since(now, cancel_fence))
         ));
     }
     let initial_fence = Instant::now();
@@ -278,12 +288,18 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
         "post-cancel clock did not advance"
     );
     let mut initial = Vec::new();
+    let initial_ms = clock.now()?;
     for ((_, p, h), (pc, hc)) in slots.iter().zip(cancels) {
-        let now = SystemClock.now_unix_ms();
+        let now = clock.now()?;
         let (pa, ha) = tokio::join!(
-            p.fetch_account_since(now, initial_fence),
-            h.fetch_account_since(now, initial_fence)
+            fences.run(p.spec().venue, p.fetch_account_since(now, initial_fence)),
+            fences.run(h.spec().venue, h.fetch_account_since(now, initial_fence))
         );
+        if !account_times_in_round(initial_ms, now, [&pa, &ha]) {
+            let stale = || anyhow::anyhow!("flatten account outside initial round");
+            initial.push((Err(stale()), Err(stale())));
+            continue;
+        }
         initial.push((
             pc.and_then(|c| {
                 pa.map(|a| (c, a))
@@ -295,6 +311,19 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
             }),
         ));
     }
+    sweep
+        .confirm_inventory(&slots, &prior, &initial, &sizing, initial_fence, &clock)
+        .await?;
+    sweep
+        .stage_prior_proofs(
+            &slots,
+            &mut prior,
+            &mut prepared,
+            &initial,
+            (scope, opts),
+            &clock,
+        )
+        .await?;
     let mut reports = Vec::new();
     let mut errors = Vec::new();
     let mut attempts = Vec::new();
@@ -302,23 +331,16 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
     for (idx, (((cfg, p, h), (pa, ha)), [main, old])) in
         slots.iter().zip(initial).zip(prior).enumerate()
     {
+        clock.now()?;
         let (ps, hs) = sizing[idx];
         let path = old.path.clone();
         let namespace = scope.namespace(cfg);
-        let residual = [pa.as_ref().ok(), ha.as_ref().ok()]
-            .into_iter()
-            .flatten()
-            .any(|(_, a)| a.is_authoritative && !a.position_qty.is_zero());
-        let both_checked = [&pa, &ha].iter().all(|r| {
-            r.as_ref()
-                .is_ok_and(|(_, a)| a.is_authoritative && a.open_orders_count == 0)
-        });
         let mut attempt = prepared[idx].take();
         if old.scan.dirty_epoch.is_some() {
-            if residual && both_checked && opts.reconcile_journal && opts.attestation.is_none() {
+            if sweep.should_renew(&pa, &ha, opts) {
                 // A previous attempt can be complete while the position is not flat.
                 // Close only that attempt, never the main journal, before another epoch.
-                let proof = old.collect(cfg, scope, [p, h], opts, 0).await;
+                let proof = old.collect(cfg, scope, [p, h], opts, 0, &sweep).await;
                 match proof
                     .and_then(Proof::commit)
                     .and_then(|()| Attempt::prepare(path, &cfg.pair_id, namespace, [p, h]))
@@ -335,14 +357,32 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
         }
         let slip = cfg.orphan_unwind_slippage_bps;
         let (a, b) = tokio::join!(
-            async {
+            sweep.reduce(p.spec().venue, async {
                 let (c, acct) = pa?;
-                reduce_leg(p, c, acct, attempt.as_ref().map(|a| (a, 0)), ps, slip).await
-            },
-            async {
+                reduce_leg(
+                    p,
+                    (&sweep, h.spec().venue, &clock),
+                    c,
+                    acct,
+                    attempt.as_ref().map(|a| (a, 0)),
+                    ps,
+                    slip,
+                )
+                .await
+            }),
+            sweep.reduce(h.spec().venue, async {
                 let (c, acct) = ha?;
-                reduce_leg(h, c, acct, attempt.as_ref().map(|a| (a, 1)), hs, slip).await
-            }
+                reduce_leg(
+                    h,
+                    (&sweep, p.spec().venue, &clock),
+                    c,
+                    acct,
+                    attempt.as_ref().map(|a| (a, 1)),
+                    hs,
+                    slip,
+                )
+                .await
+            })
         );
         attempts.push(attempt);
         match (a, b) {
@@ -357,6 +397,13 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
                 for err in [a.err(), b.err()].into_iter().flatten() {
                     errors.push(format!("{}: {err:#}", cfg.pair_id));
                 }
+                // A new partial or uncertain write invalidates this recovery's
+                // inventory. Keep the emergency journals for a separate review.
+                ensure!(
+                    !sweep.has_prior_ioc(),
+                    "prior IOC recovery halted: {}",
+                    errors.join("; ")
+                );
                 reports.push(None);
             }
         }
@@ -382,14 +429,23 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
         let next = Instant::now();
         ensure!(next > fence, "verification clock did not advance");
         fence = next;
+        let start_ms = clock.now()?;
         let mut flat = true;
         for (idx, (_, p, h)) in slots.iter().enumerate() {
             let Some(r) = &mut reports[idx] else { continue };
-            let now = SystemClock.now_unix_ms();
+            let now = clock.now()?;
             let (pa, ha) = tokio::join!(
-                p.fetch_account_since(now, fence),
-                h.fetch_account_since(now, fence)
+                fences.run(p.spec().venue, p.fetch_account_since(now, fence)),
+                fences.run(h.spec().venue, h.fetch_account_since(now, fence))
             );
+            if !account_times_in_round(start_ms, now, [&pa, &ha]) {
+                errors.push(format!(
+                    "{}: flatten account outside verification round",
+                    r.pair_id
+                ));
+                reports[idx] = None;
+                continue;
+            }
             match (pa, ha) {
                 (Ok(a), Ok(b)) => {
                     let (ps, hs) = sizing[idx];
@@ -409,13 +465,17 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
                     r.verified_flat = r.primary.verified_flat && r.hedge.verified_flat;
                 }
                 (pa, ha) => {
-                    r.verified_flat = false;
                     for err in [pa.err(), ha.err()].into_iter().flatten() {
                         let message = format!("{}: {}", r.pair_id, verification_error(&err));
                         if !errors.contains(&message) {
                             errors.push(message);
                         }
                     }
+                    // A later poll must not mark this emergency journal clean
+                    // after the portfolio already rejected its evidence.
+                    reports[idx] = None;
+                    flat = false;
+                    continue;
                 }
             }
             flat &= r.verified_flat;
@@ -429,6 +489,7 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
             break;
         }
     }
+    clock.now()?;
     for (attempt, report) in attempts.iter().zip(&reports) {
         if let Some(a) = attempt
             && let Err(e) = a.finish(report.as_ref().is_some_and(|r| r.verified_flat))
@@ -456,7 +517,9 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
         for (idx, old) in pending {
             let (cfg, p, h) = &slots[idx];
             let main = !old.emergency;
-            let proof = old.collect(cfg, scope, [p, h], opts, consecutive).await?;
+            let proof = old
+                .collect(cfg, scope, [p, h], opts, consecutive, &sweep)
+                .await?;
             attested += proof.attested;
             proofs.push((idx, main, proof));
         }
@@ -464,6 +527,7 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
             attested == opts.attestation.as_ref().map_or(0, |(ids, _)| ids.len()),
             "operator attestation did not match an eligible outcome"
         );
+        clock.now()?;
         for (idx, main, proof) in proofs {
             proof.commit()?;
             if main {
@@ -539,6 +603,10 @@ async fn connect_and_flatten(
         crate::runtime::pair_basis_locks::lock_live(connected.iter().flat_map(|(_, p, h)| [p, h]))?;
     run_scoped_flatten(portfolio_id, connected, opts).await
 }
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_flatten_fence_tests.rs"]
+mod fence_tests;
 
 #[cfg(test)]
 mod tests {

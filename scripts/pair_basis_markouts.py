@@ -17,7 +17,7 @@ if __package__:
 else:
     from pair_basis_replay_market import BP, PRIMARY, ZERO, Slot
 
-HORIZONS_MS = (0, 1_000, 2_000, 4_000, 8_000, 16_000)
+HORIZONS_MS = (0, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +122,8 @@ class _Totals:
 class FillMarkouts:
     """A single ledger-ordered queue per horizon. No book history or future lookups."""
 
-    def __init__(self, book_age: int, fx_age: int, max_depeg_bp: Decimal):
+    def __init__(self, book_age: int, fx_age: int, max_depeg_bp: Decimal, *, cutoff_ms: int | None = None):
+        self.cutoff_ms = cutoff_ms
         self.book_age = book_age
         self.fx_age = fx_age
         self.max_depeg_bp = max_depeg_bp
@@ -136,7 +137,11 @@ class FillMarkouts:
         mid = self._mid(slot, leg, ms)
         fill = _Fill(ms, slot, leg, group, signed_qty, cash, fee, mid)
         self._score(fill, 0, mid)
-        for queue in self.pending.values():
+        # Totals already count all fills. A mark beyond the inclusive cutoff
+        # is censored, so it never needs a pending reference.
+        for horizon, queue in self.pending.items():
+            if self.cutoff_ms is not None and ms + horizon > self.cutoff_ms:
+                break
             queue.append(fill)
 
     def _mid(self, slot: Slot, leg: int, target: int) -> Decimal | None:

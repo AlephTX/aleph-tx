@@ -5,9 +5,9 @@ import unittest
 from typing import Any
 
 if __package__:
-    from .lighter_exposure_review import review
+    from .lighter_exposure_review import review, review_order_snapshots
 else:
-    from lighter_exposure_review import review
+    from lighter_exposure_review import review, review_order_snapshots
 
 
 def example() -> dict[str, Any]:
@@ -83,6 +83,101 @@ def example() -> dict[str, Any]:
             ],
         ),
     )
+
+
+def orders_sample() -> dict[str, Any]:
+    d = example()
+    frames = dict(type="subscribed/account_all_orders", channel="account_all_orders:42", orders={})
+    return dict(
+        account=42,
+        before=d["before"],
+        after=d["after"],
+        active=d["active"],
+        market_active=dict(code=200, orders=[], market_id=71),
+        ws_first=frames,
+        ws_last=copy.deepcopy(frames),
+        elapsed_ms=7_000,
+    )
+
+
+class OrderSnapshots(unittest.TestCase):
+    def check(self, d, ok=False):
+        result = review_order_snapshots(**d)
+        self.assertIs(result["empty_at_samples"], ok)
+        self.assertEqual(result["status"], "diagnostic_only" if ok else "unverified")
+        self.assertFalse(result["continuous_coverage"] or result["live_authorized"] or result["provenance_verified"])
+        self.assertTrue(all(type(v) is bool for k, v in result.items() if k != "status"))
+
+    def test_separate_fresh_snapshots(self):
+        self.check(orders_sample(), True)
+        d = orders_sample()
+        d["ws_last"]["channel"] = "account_all_orders/42"
+        d["ws_first"]["transaction_time"] = 8
+        d["ws_last"]["transaction_time"] = 9
+        self.check(d, True)
+        d["ws_last"]["transaction_time"] = 7
+        self.check(d)
+        del d["ws_last"]["transaction_time"]
+        self.check(d)
+
+    def test_empty_delta_foreign_channel_pagination_and_order_are_not_empty_proof(self):
+        for key in ("active", "market_active", "ws_first", "ws_last"):
+            cases = [
+                ("account_index", 99),
+                ("code", 429),
+                ("market_index", 55),
+                ("orders", [{"x": 1}]),
+                ("has_more", True),
+                ("total_isolated_order_count", 1),
+                ("position_tied_order_count", True),
+                ("next_cursor", "x"),
+                ("partial", True),
+                ("chain_id", 466324),
+            ]
+            if key.startswith("ws"):
+                cases += [
+                    ("type", "update/account_all_orders"),
+                    ("channel", "account_all_orders:43"),
+                    ("orders", []),
+                    ("orders", {"71": []}),
+                ]
+            else:
+                cases += [("orders", {})]
+            if key != "market_active":
+                cases.append(("market_id", 71))
+            for field, bad in cases:
+                with self.subTest(key=key, field=field):
+                    d = orders_sample()
+                    d[key][field] = bad
+                    self.check(d)
+
+    def test_no_reuse_or_unbounded_clock(self):
+        for value in (-1, 0, True, "500", 20001):
+            self.check(dict(orders_sample(), elapsed_ms=value))
+        for a, b in (("active", "market_active"), ("ws_first", "ws_last"), ("before", "after")):
+            d = orders_sample()
+            d[b] = d[a]
+            self.check(d)
+
+    def test_adjacent_accounts_and_all_positions_must_agree(self):
+        for snapshot in ("before", "after"):
+            for key in (
+                "index",
+                "account_index",
+                "total_order_count",
+                "pending_order_count",
+                "total_isolated_order_count",
+                "transaction_time",
+            ):
+                d = orders_sample()
+                d[snapshot]["accounts"][0][key] += 1
+                self.check(d)
+            for key in ("open_order_count", "pending_order_count", "position_tied_order_count"):
+                d = orders_sample()
+                rows = d[snapshot]["accounts"][0]["positions"]
+                rows.append(dict(rows[0], market_id=72, position="0"))
+                rows[1][key] = 1
+                self.check(d)
 
 
 class Review(unittest.TestCase):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import random
 import subprocess
 import sys
 import unittest
@@ -277,6 +278,46 @@ class Synthetic:
         )
 
 
+class ArcusSequenceTests(unittest.TestCase):
+    def test_boundaries_match_an_all_pairs_clock_check(self):
+        rng = random.Random(9167)
+        outcomes = set()
+        for trial in range(128):
+            records = []
+            for kind in ("book", "trade"):
+                received = sequence = 0
+                for stamp in range(10, 45):
+                    for _ in range(rng.randrange(2 if kind == "book" else 4)):
+                        received = max(received, stamp + rng.randrange(8))
+                        sequence = max(sequence, stamp + (rng.randrange(-2, 3) if trial % 2 else 0))
+                        records.append((received, kind, stamp, sequence))
+            books = [(t, n) for _, k, t, n in records if k == "book"]
+            prints = [(t, n) for _, k, t, n in records if k == "trade"]
+            expected = all((b < p) == (i < j) for b, i in books for p, j in prints if b != p)
+            outcomes.add(expected)
+            watermarks = sources.ArcusWatermarks()
+            try:
+                for now, kind, stamp, sequence in sorted(records, key=lambda event: event[0]):
+                    if kind == "book":
+                        raw = dict(source_ms=stamp, globalSequenceId=sequence)
+                    else:
+                        raw = dict(timestamp=stamp * 1000, sequenceNumber=sequence)
+                    watermarks.check_event("P0", kind, raw, now - 7)
+                    self.assertLessEqual(len(watermarks.channels["P0", kind].pending), 8)
+                accepted = True
+            except ValueError:
+                accepted = False
+            self.assertEqual(accepted, expected, trial)
+        self.assertEqual(outcomes, {False, True})
+
+    def test_retired_predecessor_does_not_erase_a_source_clock(self):
+        check = sources.ArcusWatermarks().check_event
+        check("P0", "book", dict(source_ms=100, globalSequenceId=10), 90)
+        check("P0", "trade", dict(timestamp=105_000, sequenceNumber=20), 95)
+        with self.assertRaises(ValueError):
+            check("P0", "book", dict(source_ms=99, globalSequenceId=11), 96)
+
+
 @unittest.skipUnless(importlib.util.find_spec("cryptography"), "optional external signature library")
 class QueueSources(unittest.TestCase):
     def setup(self, arcus=False):
@@ -303,6 +344,120 @@ class QueueSources(unittest.TestCase):
                     tuple(phase[k] for k in ("attempts", "evaluated", "zero", "partial", "full")), (4, 3, 1, 1, 1)
                 )
                 self.assertEqual(phase["scores"]["risk_averse_v1"]["fill_fraction_mae_bp"], 0)
+
+    def test_entry_image_must_predate_creation_even_if_first_open_is_later(self):
+        for arcus in (True, False):
+            s = self.setup(arcus)
+            image = s.rows["market"][0]["data"]["raw"]["source_ms"]
+            for offset in (-1, 0, 1):
+                with self.subTest(arcus=arcus, offset=offset):
+                    for event in s.rows["orders"][:2]:
+                        raw = event["data"]["raw"]
+                        if arcus:
+                            raw["createdAt"] = (image + offset) * 1000 + 55
+                        else:
+                            raw["order"]["timestamp"] = image + offset
+                    s.prepare()
+                    if offset <= 0:
+                        self.blocked(s, "market_source_gap")
+                    else:
+                        self.assertEqual(s.run()["status"], "FROZEN_DIAGNOSTICS_ONLY")
+
+    def test_newly_delivered_image_can_still_include_the_prior_resting_order(self):
+        for arcus in (True, False):
+            s = self.setup(arcus)
+            s.plan["max_delivery_ms"] = 50
+            cancel = s.rows["orders"][1]["data"]["raw"]
+            end = cancel["updatedAt"] // 1000 if arcus else cancel["statusTimestamp"]
+            entry = s.rows["market"][3]["data"]["raw"]
+            for offset in (-1, 0, 1):
+                with self.subTest(arcus=arcus, offset=offset):
+                    entry["source_ms"] = end + offset
+                    s.prepare()
+                    if offset <= 0:
+                        self.blocked(s, "overlapping_market_orders")
+                    else:
+                        self.assertEqual(s.run()["status"], "FROZEN_DIAGNOSTICS_ONLY")
+
+    def test_pre_window_resting_order_cannot_disappear_from_the_queue(self):
+        for arcus in (True, False):
+            s = self.setup(arcus)
+            path = s.folder.parent / "synthetic_0.journal.jsonl"
+            rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+            prior = deepcopy(rows[1:4])
+            for record, offset in zip(prior, (-3, -2, -1), strict=True):
+                record["client_id"] = record["client_id"][:-10] + "0000000009"
+                record["journal_ns"] = (T0 + offset) * MS
+                if "order_id" in record:
+                    record["order_id"] = "1000"
+
+            def review(prefix, gap=None, *, rows=rows, path=path, s=s):
+                combined = sorted(rows + prefix, key=lambda row: row["journal_ns"])
+                write(path, b"".join(map(encoded, combined)))
+                s.statement["journals_sha256"] = digest(
+                    {p.name.split(".")[0]: sha(p.read_bytes()) for p in path.parent.glob("*.journal.jsonl")}
+                )
+                s.prepare()
+                if gap:
+                    self.blocked(s, gap)
+                else:
+                    self.assertEqual(s.run()["status"], "FROZEN_DIAGNOSTICS_ONLY")
+
+            pending, ack, terminal = prior
+            local = dict(event="intent_cancelled_locally", client_id=pending["client_id"], journal_ns=(T0 - 1) * MS)
+            review(prior)
+            review([pending, local])
+            review([pending, ack], "unverified_prior_maker")
+            for release in (0, 27):
+                review([pending, ack, dict(terminal, journal_ns=(T0 + release) * MS)], "unverified_prior_maker")
+
+            # These contradictory records must not clear a potentially live
+            # maker, even when the amended journal is correctly attested.
+            for fault, prefix in {
+                "local_after_ack": [pending, ack, local],
+                "wrong_terminal": [pending, ack, dict(terminal, order_id="other")],
+                "wrong_quantity": [pending, ack, dict(terminal, filled_qty="1.1")],
+                "late_ack": [pending, terminal, dict(ack, journal_ns=T0 * MS)],
+                "wrong_market": [dict(pending, kind=pending["kind"] + "x"), ack],
+                "truncated_id": [dict(pending, client_id="truncated")],
+                "reused_oid": [pending, dict(ack, order_id="41"), dict(terminal, order_id="41")],
+            }.items():
+                with self.subTest(arcus=arcus, fault=fault):
+                    review(prefix, "journal_integrity")
+
+    def test_delayed_pre_window_image_can_include_an_already_closed_order(self):
+        for arcus in (True, False):
+            s = self.setup(arcus)
+            for offset in (-1, 0):
+                s.rows["market"][0]["data"]["raw"]["source_ms"] = T0 + offset
+                s.prepare()
+                if offset < 0:
+                    self.blocked(s, "market_window_gap")
+                else:
+                    self.assertEqual(s.run()["status"], "FROZEN_DIAGNOSTICS_ONLY")
+
+    def test_arcus_optional_remaining_sizes_must_agree_at_every_fill(self):
+        s = self.setup(arcus=True)
+        fills = [row["data"]["raw"] for row in s.rows["fills"]]
+        fills[0].update(originalSize="2", remainingSize="1")
+        fills[1].update(originalSize="2", remainingSize="1.5")
+        fills[2].update(remainingSize="0")
+        s.prepare()
+        self.assertEqual(s.run()["status"], "FROZEN_DIAGNOSTICS_ONLY")
+        for i, field, wrong in (
+            (0, "originalSize", "3"),
+            (0, "remainingSize", "0"),
+            (1, "remainingSize", "0.5"),
+            (2, "remainingSize", "0.5"),
+            (2, "remainingSize", True),
+            (2, "remainingSize", "0.000000000000000000000000000001"),
+        ):
+            with self.subTest(i=i, field=field, wrong=wrong):
+                correct = fills[i][field]
+                fills[i][field] = wrong
+                s.prepare()
+                self.blocked(s, "fill_source_gap")
+                fills[i][field] = correct
 
     def test_no_self_signed_retagged_or_replayed_stream(self):
         s = self.setup()
@@ -391,6 +546,51 @@ class QueueSources(unittest.TestCase):
             s.prepare()
             self.blocked(s, "market_source_gap")
 
+    def test_attested_bad_depth_is_rejected_before_queue_slicing(self):
+        for arcus in (True, False):
+            for discarded in (False, True):
+                with self.subTest(arcus=arcus, discarded=discarded):
+                    s = self.setup(arcus)
+                    rows = s.rows["market"]
+                    if discarded:
+                        # The next valid image would hide this one at slice time.
+                        image = deepcopy(rows[0])
+                        image["observed_ms"] -= 1
+                        image["data"]["raw"]["source_ms"] -= 1
+                        image["data"]["raw"]["bids"][1] = "91"
+                        rows.insert(0, image)
+                        for i, row in enumerate(rows, 31):
+                            row["seq"] = i
+                        s.statement["streams"]["market"]["count"] += 1
+                    else:
+                        # Iterating the keys would read depth 2 instead of
+                        # 0.5 and turn the model's partial fill into a miss.
+                        rows[4]["data"]["raw"]["bids"][0] = {"10": "ignored", "2": "ignored"}
+                    s.prepare()
+                    self.blocked(s, "market_source_gap")
+
+    def test_late_matches_must_each_respect_step_without_extending_prediction(self):
+        s = self.setup(arcus=True)
+        arrival = s.rows["orders"][2]["data"]["raw"]["updatedAt"] // 1000
+        # A partial execution after the 40 ms horizon but before cancellation.
+        # Its public prints arrive after the 20 ms late-delivery check, too.
+        at = arrival + 45
+        fill = s.rows["fills"][0]
+        fill["observed_ms"] = at + 3
+        fill["data"]["raw"]["createdAt"] = at * 1000 + 55
+        fill["data"]["matches"] = ["20", "21"]
+        for sizes in (("0.4", "0.6"), ("0.45", "0.55")):
+            for event, size in zip(s.rows["market"][5:7], sizes, strict=True):
+                event["data"]["raw"].update(timestamp=at * 1000 + 55, size=size)
+                event["observed_ms"] = at + 19
+            s.prepare()
+            if sizes[0] == "0.4":
+                out = s.run()
+                self.assertEqual(out["status"], "FROZEN_DIAGNOSTICS_ONLY")
+                self.assertEqual(sorted(p["zero"] for p in out["phases"].values()), [1, 2])
+            else:
+                self.blocked(s, "fill_source_gap")
+
     def test_independent_partial_update_binds_cumulative_fill_and_clock(self):
         for arcus in (True, False):
             s = self.setup(arcus)
@@ -413,6 +613,126 @@ class QueueSources(unittest.TestCase):
             raw["updatedAt" if arcus else "statusTimestamp"] -= 1
             s.prepare()
             self.blocked(s, "fill_source_gap")
+
+    def sequenced_arcus(self):
+        s = self.setup(True)
+        records = s.rows["market"]
+        for index, record in enumerate(records, 1):
+            data = record["data"]
+            raw = data["raw"]
+            if data["kind"] == "book":
+                raw.update(lastSequenceId=index * 2, globalSequenceId=index * 10)
+            else:
+                raw["sequenceNumber"] = index * 10
+        return s
+
+    def test_arcus_pre_entry_trade_received_after_new_image_does_not_spend_queue(self):
+        s = self.sequenced_arcus()
+        first, second, trade = s.rows["market"][:3]
+        trade["observed_ms"] = second["observed_ms"] + 1
+        before_entry = first["data"]["raw"]["source_ms"] - 1
+        trade["data"]["raw"].update(timestamp=before_entry * 1000, sequenceNumber=9, size="4")
+        s.prepare()
+        out = s.run()
+        self.assertEqual(out["status"], "FROZEN_DIAGNOSTICS_ONLY")
+        scores = out["phases"]["calibration"]["scores"]
+        self.assertTrue(all(row["false_positive"] == 0 for row in scores.values()))
+
+    def test_arcus_sequences_are_scoped_by_market_and_cannot_disappear_on_one_channel(self):
+        watermarks = sources.ArcusWatermarks()
+        watermarks.observe("P0", "book", dict(lastSequenceId=4, globalSequenceId=20))
+        watermarks.observe("P1", "book", dict(lastSequenceId=1, globalSequenceId=5))
+        watermarks.observe("P1", "trade", dict(sequenceNumber=5))
+        with self.assertRaises(ValueError):
+            watermarks.observe("P0", "trade", {})
+        s = self.sequenced_arcus()
+        for row in s.rows["market"]:
+            row["data"]["raw"].pop("sequenceNumber", None)
+        s.prepare()
+        self.blocked(s, "market_source_gap")
+
+    def test_arcus_delayed_trade_cannot_spend_a_newer_queue_image(self):
+        s = self.sequenced_arcus()
+        records = s.rows["market"]
+        first, second, trade = [row["data"]["raw"] for row in records[:3]]
+        # Rolling snapshots can skip many changes. One global event can also
+        # produce multiple updates, so repeated global IDs are legal.
+        second["globalSequenceId"] = first["globalSequenceId"]
+        s.prepare()
+        self.assertEqual(s.run()["status"], "FROZEN_DIAGNOSTICS_ONLY")
+
+        # The first order was never filled. A stale image or an already
+        # reflected print must not turn it into a predicted fill.
+        second["bids"][0][1] = "0.5"
+        for sequence in (9, 10, 15, 20):
+            with self.subTest(sequence=sequence):
+                second["globalSequenceId"] = 20
+                trade["sequenceNumber"] = sequence
+                s.prepare()
+                self.blocked(s, "market_source_gap")
+        trade["sequenceNumber"] = 30
+        second["globalSequenceId"] = 9
+        s.prepare()
+        self.blocked(s, "market_source_gap")
+
+        # A book-first delivery for a print at the same venue timestamp is
+        # valid. The queue kernel already defers the change until a later print.
+        second["globalSequenceId"] = 30
+        second["source_ms"] = trade["timestamp"] // 1000
+        records[1]["observed_ms"] = second["source_ms"]
+        s.prepare()
+        out = s.run()
+        self.assertEqual(out["status"], "FROZEN_DIAGNOSTICS_ONLY")
+        self.assertEqual(out["phases"]["calibration"]["scores"]["risk_averse_v1"]["false_positive"], 0)
+
+    def test_arcus_image_and_trade_order_must_agree_regardless_of_delivery_order(self):
+        # A newer source timestamp must not turn a stale book into a queue reduction.
+        # In the first order a reduction to 0.5 before the final print would invent a fill.
+        for book_first in (False, True):
+            for offset, sequence, valid in (
+                (-1, 25, False),
+                (-1, 20, True),  # A later image can include that same trade.
+                (1, 15, False),
+                (1, 20, False),  # An earlier image cannot already reflect the trade.
+                (1, 25, True),
+                (0, 20, True),  # The kernel defers a tied image.
+            ):
+                with self.subTest(book_first=book_first, offset=offset, sequence=sequence):
+                    s = self.sequenced_arcus()
+                    rows = s.rows["market"]
+                    image, extra = rows[1], deepcopy(rows[2])
+                    book = image["data"]["raw"]
+                    book["bids"][0][1] = "0.5"
+                    at = book["source_ms"]
+                    extra["data"]["raw"].update(
+                        tradeId="extra", timestamp=(at + offset) * 1000, sequenceNumber=sequence, size="0.5"
+                    )
+                    extra["observed_ms"] = at + (2 if book_first else 1)
+                    image["observed_ms"] = at + (1 if book_first else 2)
+                    rows.insert(2 if book_first else 1, extra)
+                    for index, row in enumerate(rows, rows[0]["seq"]):
+                        row["seq"] = index
+                    s.statement["streams"]["market"]["count"] += 1
+                    s.prepare()
+                    if valid:
+                        self.assertEqual(s.run()["status"], "FROZEN_DIAGNOSTICS_ONLY")
+                    else:
+                        self.blocked(s, "market_source_gap")
+
+    def test_arcus_unchanged_market_version_cannot_replace_displayed_size(self):
+        s = self.sequenced_arcus()
+        first, second = [row["data"]["raw"] for row in s.rows["market"][:2]]
+        second["lastSequenceId"] = first["lastSequenceId"]
+        second["bids"][0][1] = "2.0"
+        s.prepare()
+        self.assertEqual(s.run()["status"], "FROZEN_DIAGNOSTICS_ONLY")
+        for side in ("bids", "asks"):
+            with self.subTest(side=side):
+                old = second[side][0][1]
+                second[side][0][1] = "0.5"
+                s.prepare()
+                self.blocked(s, "market_source_gap")
+                second[side][0][1] = old
 
     def test_zero_fill_cannot_spend_another_market_and_tooling_is_bound(self):
         s = self.setup(True)

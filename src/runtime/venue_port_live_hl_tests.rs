@@ -190,6 +190,10 @@ async fn pair_basis_hl_vault_reads_cancel_and_entry_checks_use_one_account() {
                 }
                 "openOrders" => json!([]),
                 "orderStatus" if is_vault => json!({"status":"unknownOid"}),
+                "cancelByCloid" if body["vaultAddress"] == vault => {
+                    let statuses = cancel_statuses.lock().unwrap().clone();
+                    json!({"status":"ok","response":{"type":"cancelByCloid","data":{"statuses":statuses}}})
+                }
                 "cancel" if body["vaultAddress"] == vault => {
                     let batch = body["action"]["cancels"].as_array().unwrap();
                     let offset = if batch.len() == 1 && *extra_orders.lock().unwrap() == 100 { 100 } else { 0 };
@@ -287,6 +291,18 @@ async fn pair_basis_hl_vault_reads_cancel_and_entry_checks_use_one_account() {
     *cancel_statuses.lock().unwrap() =
         json!([{"error":"Order was never placed, already canceled, or filled."}]);
     assert_eq!(port.cancel_all().await.unwrap(), 1);
+    for reason in [
+        "HTTP 429 Too Many Requests",
+        "already canceled, rate limit exceeded",
+    ] {
+        *cancel_statuses.lock().unwrap() = json!([{"error":reason}]);
+        for err in [
+            port.cancel_all().await.unwrap_err(),
+            port.cancel_order("test-cancel", None).await.unwrap_err(),
+        ] {
+            assert_eq!(err.to_string(), "Hyperliquid cancel rate limited");
+        }
+    }
     for reply in [json!([]), json!([{"error":"synthetic rejection"}])] {
         *cancel_statuses.lock().unwrap() = reply;
         assert!(port.cancel_all().await.is_err());
@@ -761,36 +777,5 @@ mod recovery {
         );
         *reply.lock().unwrap() = json!({"status":"unrecognized"});
         assert!(hl.lookup_recovery(&req, None, MARKET_ID).await.is_err());
-    }
-
-    #[test]
-    fn is_hl_cancel_already_terminal_rejects_arbitrary_errors_and_non_canceled_statuses() {
-        assert!(is_hl_cancel_already_terminal(&ExecutionStatus::Canceled));
-        for terminal_reason in [
-            "Order was never placed, already canceled, or filled.",
-            "Order already filled",
-            "Already Canceled",
-        ] {
-            assert!(
-                is_hl_cancel_already_terminal(&ExecutionStatus::Rejected {
-                    reason: terminal_reason.to_owned(),
-                }),
-                "expected terminal for {terminal_reason}"
-            );
-        }
-        for non_terminal in [
-            ExecutionStatus::Rejected {
-                reason: "rate limit exceeded".to_owned(),
-            },
-            ExecutionStatus::Rejected {
-                reason: "invalid signature".to_owned(),
-            },
-            ExecutionStatus::Resting { order_id: 7 },
-        ] {
-            assert!(
-                !is_hl_cancel_already_terminal(&non_terminal),
-                "must not treat {non_terminal:?} as canceled"
-            );
-        }
     }
 }

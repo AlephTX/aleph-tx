@@ -229,3 +229,249 @@ async fn slow_write_batch_yield_resumes_queued_cancel_without_waiting_for_ack_ti
     assert_eq!(third, "3:cancel:c3");
     exec.shutdown().await;
 }
+
+// Connect and a buffered command can become ready in the same poll. The
+// biased select chooses connect, even if submit happened while offline.
+struct HeldReconnect {
+    driver: super::test_support::FakeDriver,
+    attempts: AtomicUsize,
+    waiting: Arc<tokio::sync::Notify>,
+    resume: Arc<Semaphore>,
+}
+
+#[async_trait]
+impl WsFramingDriver for HeldReconnect {
+    async fn connect(&self, url: &str) -> Result<Box<dyn WsFrameStream>> {
+        if self.attempts.fetch_add(1, Ordering::Relaxed) > 0 {
+            self.waiting.notify_one();
+            self.resume.acquire().await.unwrap().forget();
+        }
+        self.driver.connect(url).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_cannot_revive_offline_commands_when_connect_and_receive_are_both_ready() {
+    for failed_connect in [false, true] {
+        let (driver, mut conns) = fake_driver();
+        driver
+            .fail_connects
+            .store(usize::from(failed_connect), Ordering::Relaxed);
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(Semaphore::new(0));
+        let mut cfg = base_cfg();
+        cfg.auto_reconnect = true;
+        let (exec, mut rx) = WsExecutionTransport::spawn_with_driver(
+            cfg,
+            FakeCodec,
+            HeldReconnect {
+                driver,
+                attempts: AtomicUsize::new(0),
+                waiting: Arc::clone(&waiting),
+                resume: Arc::clone(&resume),
+            },
+        )
+        .unwrap();
+        if failed_connect {
+            assert!(matches!(
+                next_event(&mut rx).await,
+                WsExecEvent::ConnectFailed { .. }
+            ));
+        } else {
+            assert!(matches!(
+                next_event(&mut rx).await,
+                WsExecEvent::Connected { .. }
+            ));
+            drop(next_conn(&mut conns).await);
+            assert!(matches!(
+                next_event(&mut rx).await,
+                WsExecEvent::StreamLost { .. }
+            ));
+        }
+        waiting.notified().await;
+        let mut trace = [0; 7];
+        trace[0] = 22;
+        exec.try_submit(FakeOp::Place("stale"), trace).unwrap();
+        exec.submitter()
+            .submit_tagged(FakeOp::Cancel("old"), trace, Some("cancel-tag".into()))
+            .await
+            .unwrap();
+        resume.add_permits(1);
+        let mut fresh = next_conn(&mut conns).await;
+        assert!(matches!(
+            next_event(&mut rx).await,
+            WsExecEvent::Connected { .. }
+        ));
+        for tag in ["stale", "cancel-tag"] {
+            let event = next_event(&mut rx).await;
+            assert!(
+                matches!(&event, WsExecEvent::PostOutcome {
+                id: 0, client_id: Some(cid), reply_at: None, trace,
+                outcome: PostOutcome::TransmissionFailed { .. }, ..
+            } if cid == tag && trace[0] == 22 && trace[LatencyTrace::STAGE_WRITE] == 0),
+                "unexpected {event:?}"
+            );
+        }
+        assert_eq!(exec.metrics().frames_sent.load(Ordering::Relaxed), 0);
+        exec.submit(FakeOp::Place("fresh"), [0; 7]).await.unwrap();
+        assert_eq!(fresh.recv().await, "1:place:fresh");
+        exec.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn abnormal_worker_exit_latches_missing_evidence_even_if_no_events_are_buffered() {
+    let (driver, conns) = fake_driver();
+    let (mut exec, mut rx, _conns, mut server) = start_connected(base_cfg(), driver, conns).await;
+    exec.submit(FakeOp::Place("orphan"), [0; 7]).await.unwrap();
+    assert_eq!(server.recv().await, "1:place:orphan");
+    let task = exec.worker.take().unwrap();
+    task.abort();
+    while rx.recv().await.is_some() {}
+    assert!(exec.metrics().event_overflow.load(Ordering::Acquire));
+    assert!(exec.metrics().worker_aborted.load(Ordering::Acquire));
+    assert_eq!(exec.metrics().events_dropped.load(Ordering::Relaxed), 0);
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capacity_waiter_cannot_cross_a_disconnect_even_if_published_after_recovery() {
+    let metrics = Arc::new(WsExecMetrics::default());
+    let fence = Arc::new(AdmissionFence::default());
+    let (cmd_tx, mut cmds) = mpsc::channel(1);
+    let submitter = WsExecSubmitter {
+        cmd_tx,
+        metrics: Arc::clone(&metrics),
+        fence: Arc::clone(&fence),
+    };
+    let (events, mut rx) = mpsc::channel(4);
+    let mut state = TransportState::new(
+        2,
+        4,
+        QueueLimits { lane0: 2, lane1: 2 },
+        events,
+        metrics,
+        Arc::clone(&fence),
+    );
+    submitter
+        .try_submit(FakeOp::Place("buffered"), [0; 7])
+        .unwrap();
+    let pending = submitter.submit(FakeOp::Place("blocked"), [0; 7]);
+    tokio::pin!(pending);
+    assert!(futures::poll!(&mut pending).is_pending());
+    state.fail_disconnect_barrier(&FakeCodec, &mut cmds, "synthetic".to_owned());
+    fence.connected();
+    pending.await.unwrap();
+    state.drain_cmd_channel(&FakeCodec, &mut cmds);
+    for tag in ["buffered", "blocked"] {
+        assert!(
+            matches!(next_event(&mut rx).await, WsExecEvent::PostOutcome {
+            id:0, client_id: Some(cid), outcome:PostOutcome::TransmissionFailed {..}, ..
+        } if cid == tag)
+        );
+        if tag == "buffered" {
+            assert!(matches!(
+                next_event(&mut rx).await,
+                WsExecEvent::StreamLost { .. }
+            ));
+        }
+    }
+    assert!(state.lane1.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_clock_separates_command_backpressure_lane_wait_and_frame_write() {
+    let (mut driver, conns) = fake_driver();
+    let gate = Arc::new(Semaphore::new(0));
+    driver.write_gate = Some(Arc::clone(&gate));
+    let mut cfg = base_cfg();
+    cfg.command_channel_capacity = 1;
+    cfg.max_in_flight = 1;
+    let (exec, mut rx, _conns, mut server) = start_connected(cfg, driver, conns).await;
+    exec.submit(FakeOp::Place("first"), [0; 7]).await.unwrap();
+    assert_eq!(server.recv().await, "1:place:first");
+    exec.try_submit(FakeOp::Place("normal"), [0; 7]).unwrap();
+    {
+        let cancel = exec.submit(FakeOp::Cancel("other"), [0; 7]);
+        tokio::pin!(cancel);
+        assert!(futures::poll!(&mut cancel).is_pending());
+        tokio::time::advance(Duration::from_millis(7)).await;
+        gate.add_permits(3);
+        cancel.await.unwrap();
+    }
+    assert!(matches!(
+        next_event(&mut rx).await,
+        WsExecEvent::PostSent { id: 1, .. }
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(5)).await;
+    server.reply("R:1");
+    assert_eq!(server.recv().await, "2:cancel:other");
+    server.reply("R:2");
+    assert_eq!(server.recv().await, "3:place:normal");
+    server.reply("R:3");
+    while !matches!(
+        next_event(&mut rx).await,
+        WsExecEvent::PostOutcome { id: 3, .. }
+    ) {}
+    let m = exec.submitter().metrics_arc();
+    let normal = &m.lane1_dispatch;
+    let high = &m.lane0_dispatch;
+    assert_eq!(normal.frames.load(Ordering::Relaxed), 2);
+    assert_eq!(high.frames.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        normal.max_encode_write_ns.load(Ordering::Relaxed),
+        7_000_000
+    );
+    assert_eq!(
+        normal.max_command_wait_ns.load(Ordering::Relaxed),
+        7_000_000
+    );
+    assert_eq!(normal.max_lane_wait_ns.load(Ordering::Relaxed), 5_000_000);
+    assert_eq!(normal.max_capacity_wait_ns.load(Ordering::Relaxed), 0);
+    assert_eq!(high.max_capacity_wait_ns.load(Ordering::Relaxed), 7_000_000);
+    assert_eq!(high.max_command_wait_ns.load(Ordering::Relaxed), 0);
+    assert_eq!(high.max_lane_wait_ns.load(Ordering::Relaxed), 5_000_000);
+    assert_eq!(high.max_encode_write_ns.load(Ordering::Relaxed), 0);
+    exec.shutdown().await;
+    assert!(!m.worker_aborted.load(Ordering::Acquire));
+    assert!(!m.take_event_overflow());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_accounts_for_a_permit_granted_before_channel_close() {
+    let (driver, conns) = fake_driver();
+    let (exec, mut rx, _conns, _server) = start_connected(base_cfg(), driver, conns).await;
+    let handle = exec.submitter();
+    let ticket = handle.fence.ticket();
+    let permit = handle.cmd_tx.reserve().await.unwrap();
+    let shutdown = tokio::spawn(exec.shutdown());
+    handle.cmd_tx.closed().await;
+    let now = Instant::now();
+    permit.send(TransportCmd::Submit {
+        submission: Submission {
+            ticket,
+            requested: now,
+            enqueued: now,
+        },
+        op: FakeOp::Place("last"),
+        trace: [0; 7],
+        tag: None,
+    });
+    shutdown.await.unwrap();
+    let mut unsent = 0;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            WsExecEvent::StreamLost { .. } => {}
+            WsExecEvent::PostOutcome {
+                id: 0,
+                client_id: Some(cid),
+                outcome: PostOutcome::TransmissionFailed { .. },
+                ..
+            } if cid == "last" => unsent += 1,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(unsent, 1);
+    assert!(!handle.metrics.worker_aborted.load(Ordering::Acquire));
+}

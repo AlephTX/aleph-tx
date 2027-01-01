@@ -715,3 +715,6 @@ async fn reduction_needs_matching_terminal_and_stops_on_rate_limit_or_deadline()
 
 #[path = "venue_port_live_arcus_receipt_tests.rs"]
 mod receipt;
+
+#[path = "venue_port_live_arcus_bound_fill_tests.rs"]
+mod bound_fills;

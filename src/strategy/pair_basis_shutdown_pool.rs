@@ -18,6 +18,19 @@ fn ready(pool: ShutdownOrderPool) -> bool {
     pool.used < pool.cap && pool.next_available_ms == Some(0)
 }
 
+// Keep a physical 429 header even if the adapter subsequently returns
+// apparently usable data. All callers latch any failure in the shared budget.
+async fn read_pool(port: &dyn VenuePort) -> Result<Option<ShutdownOrderPool>> {
+    let pool = super::SweepFences::default()
+        .run(VenueKind::Arcus, port.shutdown_order_pool())
+        .await?;
+    ensure!(
+        pool.is_some() || !port.requires_shutdown_journal(),
+        "missing live shutdown pool"
+    );
+    Ok(pool)
+}
+
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// A residual never waits for an Arcus reset. It needs a new positive
     /// observation, even if the first dispatch saw ample capacity.
@@ -28,7 +41,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 .probe(
                     &mut pass.allowance,
                     Reads::ORDER_POOL,
-                    self.primary.shutdown_order_pool(),
+                    read_pool(&self.primary),
                 )
                 .await;
             if !matches!(pool, Ok(Some(snapshot)) if ready(snapshot)) {
@@ -70,7 +83,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let (p, h) = (self.cfg.primary.venue, self.cfg.hedge.venue);
         pass.budget.reserve_order_pool(p, h)?;
         let deadline = ShutdownBudget::mono_now() + PER_SLOT / 2;
-        let observation = tokio::time::timeout_at(deadline.into(), port.shutdown_order_pool())
+        let observation = tokio::time::timeout_at(deadline.into(), read_pool(port))
             .await
             .context("shutdown pool read deadline")?;
         let Some(first) = pass.budget.checked_read(VenueKind::Arcus, observation)? else {
@@ -118,11 +131,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             pass.budget.admit_with(p, h, Reads::ORDER_POOL)?;
             let second = pass
                 .budget
-                .probe(
-                    &mut pass.allowance,
-                    Reads::ORDER_POOL,
-                    port.shutdown_order_pool(),
-                )
+                .probe(&mut pass.allowance, Reads::ORDER_POOL, read_pool(port))
                 .await?
                 .context("missing refreshed shutdown pool")?;
             ensure!(ready(second), "shutdown pool still unavailable");

@@ -15,8 +15,6 @@ import (
 const (
 	// Maximum price levels accepted in a single l2OrderbookUpdates frame side.
 	maxArcusDeltaFrameLevels = 1024
-	// Maximum retained sorted levels per side before forcing a snapshot re-anchor.
-	maxArcusDeltaBookLevels = 512
 	// Maximum levels captured from l2Orderbook snapshots for delta re-anchoring.
 	arcusSnapshotAnchorLevels = 20
 	// Bounded pending delta buffer used ONLY while !inSync to bridge snapshot-vs-delta
@@ -185,15 +183,12 @@ type arcusPendingDelta struct {
 // L2 order book for one symbol. Bids are sorted descending by Price; asks are
 // sorted ascending by Price.
 type arcusDeltaBook struct {
-	inSync       bool
-	lastSeq      uint64
-	lastGSeq     uint64
-	lastTsUs     int64
-	minBidAnchor int
-	minAskAnchor int
-	bids         []shm.PriceLevel
-	asks         []shm.PriceLevel
-	pending      []arcusPendingDelta
+	inSync     bool
+	lastSeq    uint64
+	lastGSeq   uint64
+	lastTsUs   int64
+	bids, asks arcusKnownSide
+	pending    []arcusPendingDelta
 }
 
 func (b *arcusDeltaBook) reset() {
@@ -201,10 +196,9 @@ func (b *arcusDeltaBook) reset() {
 	b.lastSeq = 0
 	b.lastGSeq = 0
 	b.lastTsUs = 0
-	b.minBidAnchor = 0
-	b.minAskAnchor = 0
-	b.bids = b.bids[:0]
-	b.asks = b.asks[:0]
+	b.bids.reset()
+	b.asks.reset()
+	clear(b.pending)
 	b.pending = b.pending[:0]
 }
 
@@ -224,40 +218,70 @@ func (b *arcusDeltaBook) bufferPending(seq, gseq uint64, tsUs int64, bids, asks 
 	})
 }
 
+// A full image bounds the prices we can prove. When the worst level
+// disappears, the next one may enter the window without a delta. A change
+// outside this frontier is not evidence of the levels in between.
+type arcusKnownSide struct {
+	levels  []shm.PriceLevel // sorted best first
+	worst   float64          // zero until an image or a delta fills the window
+	minimum int              // minimum depth needed to keep publishing
+}
+
+func (s *arcusKnownSide) reset() {
+	s.levels = s.levels[:0]
+	s.worst = 0
+	s.minimum = 0
+}
+
+func worseArcusPrice(price, than float64, bid bool) bool {
+	if bid {
+		return price < than
+	}
+	return price > than
+}
+
+func (s *arcusKnownSide) seed(image []shm.PriceLevel, bid bool) bool {
+	s.reset()
+	if cap(s.levels) < arcusSnapshotAnchorLevels {
+		s.levels = make([]shm.PriceLevel, 0, arcusSnapshotAnchorLevels)
+	}
+	var last float64
+	for _, lv := range image {
+		if lv.Size <= 0 {
+			return false
+		}
+		if last != 0 && !worseArcusPrice(lv.Price, last, bid) {
+			return false
+		}
+		last = lv.Price
+		if len(s.levels) < arcusSnapshotAnchorLevels {
+			s.levels = append(s.levels, lv)
+		}
+	}
+	s.minimum = min(shm.DepthLevels, len(s.levels))
+	s.noteBoundary()
+	return len(s.levels) > 0
+}
+
+func (s *arcusKnownSide) noteBoundary() {
+	if len(s.levels) == arcusSnapshotAnchorLevels {
+		s.worst = s.levels[arcusSnapshotAnchorLevels-1].Price
+		s.minimum = shm.DepthLevels
+	}
+}
+
 func (b *arcusDeltaBook) seed(bids, asks []shm.PriceLevel, lastSeq, gseq uint64, tsUs int64) bool {
-	b.bids = b.bids[:0]
-	b.asks = b.asks[:0]
-	for _, lv := range bids {
-		if lv.Size <= 0 {
-			continue
-		}
-		if len(b.bids) > 0 && lv.Price >= b.bids[len(b.bids)-1].Price {
-			b.reset()
-			return false
-		}
-		b.bids = append(b.bids, lv)
-	}
-	for _, lv := range asks {
-		if lv.Size <= 0 {
-			continue
-		}
-		if len(b.asks) > 0 && lv.Price <= b.asks[len(b.asks)-1].Price {
-			b.reset()
-			return false
-		}
-		b.asks = append(b.asks, lv)
-	}
-	if len(b.bids) == 0 || len(b.asks) == 0 || b.bids[0].Price >= b.asks[0].Price {
+	if !b.bids.seed(bids, true) || !b.asks.seed(asks, false) || b.crossed() {
 		b.reset()
 		return false
 	}
 	b.inSync = true
-	b.lastSeq = lastSeq
-	b.lastGSeq = gseq
-	b.lastTsUs = tsUs
-	b.minBidAnchor = min(shm.DepthLevels, len(b.bids))
-	b.minAskAnchor = min(shm.DepthLevels, len(b.asks))
+	b.lastSeq, b.lastGSeq, b.lastTsUs = lastSeq, gseq, tsUs
 	return true
+}
+
+func (b *arcusDeltaBook) crossed() bool {
+	return b.bids.levels[0].Price >= b.asks.levels[0].Price
 }
 
 func hasDuplicateDeltaPrice(entries []shm.PriceLevel) bool {
@@ -272,43 +296,60 @@ func hasDuplicateDeltaPrice(entries []shm.PriceLevel) bool {
 	return false
 }
 
-func applySideDelta(side []shm.PriceLevel, entries []shm.PriceLevel, descending bool) ([]shm.PriceLevel, bool) {
-	if hasDuplicateDeltaPrice(entries) {
-		return side, false
-	}
-	for _, entry := range entries {
-		idx := sort.Search(len(side), func(i int) bool {
-			if descending {
-				return side[i].Price <= entry.Price
+// Unique prices let us apply removals first. A temporary insertion at
+// capacity must not discard a valid tail that the same frame still needs.
+func (s *arcusKnownSide) apply(changes []shm.PriceLevel, bid bool) {
+	for _, remove := range [...]bool{true, false} {
+		for _, entry := range changes {
+			if (entry.Size == 0) != remove || (s.worst != 0 && worseArcusPrice(entry.Price, s.worst, bid)) {
+				continue
 			}
-			return side[i].Price >= entry.Price
-		})
-		found := idx < len(side) && side[idx].Price == entry.Price
-		if entry.Size == 0 {
-			if found {
-				copy(side[idx:], side[idx+1:])
-				side = side[:len(side)-1]
+			levels := s.levels
+			idx := sort.Search(len(levels), func(i int) bool {
+				return !worseArcusPrice(entry.Price, levels[i].Price, bid)
+			})
+			if idx < len(levels) && levels[idx].Price == entry.Price {
+				if remove {
+					copy(levels[idx:], levels[idx+1:])
+					s.levels = levels[:len(levels)-1]
+				} else {
+					levels[idx] = entry
+				}
+				continue
 			}
-			continue
+			if remove || idx == arcusSnapshotAnchorLevels {
+				continue
+			}
+			if len(levels) < arcusSnapshotAnchorLevels {
+				levels = append(levels, shm.PriceLevel{})
+			}
+			copy(levels[idx+1:], levels[idx:])
+			levels[idx] = entry
+			s.levels = levels
 		}
-		if found {
-			side[idx].Size = entry.Size
-			continue
-		}
-		if len(side) >= maxArcusDeltaBookLevels {
-			return side, false
-		}
-		side = append(side, shm.PriceLevel{})
-		copy(side[idx+1:], side[idx:])
-		side[idx] = entry
 	}
-	return side, true
+	s.noteBoundary()
+}
+
+// Live and buffered updates must pass identical checks before a later
+// message can reuse their state. Equal global sequences are legitimate.
+func (b *arcusDeltaBook) apply(p arcusPendingDelta) bool {
+	if p.seq != b.lastSeq+1 || p.gseq < b.lastGSeq || p.tsUs < b.lastTsUs ||
+		hasDuplicateDeltaPrice(p.bids) || hasDuplicateDeltaPrice(p.asks) {
+		b.inSync = false
+		return false
+	}
+	b.bids.apply(p.bids, true)
+	b.asks.apply(p.asks, false)
+	b.lastSeq, b.lastGSeq, b.lastTsUs = p.seq, p.gseq, p.tsUs
+	b.inSync = len(b.bids.levels) >= b.bids.minimum && len(b.asks.levels) >= b.asks.minimum
+	return true
 }
 
 func (b *arcusDeltaBook) top5() ([shm.DepthLevels]shm.PriceLevel, [shm.DepthLevels]shm.PriceLevel) {
 	var bids, asks [shm.DepthLevels]shm.PriceLevel
-	copy(bids[:], b.bids)
-	copy(asks[:], b.asks)
+	copy(bids[:], b.bids.levels)
+	copy(asks[:], b.asks.levels)
 	return bids, asks
 }
 
@@ -317,8 +358,38 @@ func (b *arcusDeltaBook) matchesTop5(bids, asks [shm.DepthLevels]shm.PriceLevel)
 	return tb == bids && ta == asks
 }
 
-func (b *arcusDeltaBook) depletedBelowAnchor() bool {
-	return len(b.bids) < b.minBidAnchor || len(b.asks) < b.minAskAnchor
+func (b *arcusDeltaBook) older(seq, gseq uint64, tsUs int64) bool {
+	return seq < b.lastSeq || gseq < b.lastGSeq || tsUs < b.lastTsUs
+}
+
+// A single exchange event can carry multiple consecutive market updates.
+// Only a withheld L2 view may recover on the exact same market sequence.
+func (st *arcusSymbolState) advanceL2Depth(market, seq uint64, ts int64) bool {
+	return st.depthMarketSeq != 0 && seq == st.depthSeq && ts >= st.depthTsUs &&
+		(market > st.depthMarketSeq || (!st.depthLive && market == st.depthMarketSeq))
+}
+
+func (st *arcusSymbolState) advanceL2BBO(market, seq uint64, ts int64) bool {
+	return st.bboMarketSeq != 0 && seq == st.bboSeq && ts >= st.bboTsUs &&
+		(market > st.bboMarketSeq || (!st.bboLive && market == st.bboMarketSeq))
+}
+
+// A known depletion contradicts any older published ladder. Withdraw each
+// view independently so a newer event-driven quote survives a delayed update.
+func (a *Arcus) withdrawDelta(symID uint16, st *arcusSymbolState) {
+	b := st.deltaBook
+	seq, ts := b.lastGSeq, b.lastTsUs
+	if arcusFresh(st.depthSeq, st.depthTsUs, st.depthAllowEqual, seq, ts) || st.advanceL2Depth(b.lastSeq, seq, ts) ||
+		(st.depthLive && seq == st.depthSeq && ts >= st.depthTsUs) {
+		a.invalidateDepth(symID)
+		st.markDepth(seq, ts, false)
+		st.depthMarketSeq = b.lastSeq
+	}
+	if arcusFresh(st.bboSeq, st.bboTsUs, st.bboAllowEqual, seq, ts) || st.advanceL2BBO(b.lastSeq, seq, ts) {
+		a.invalidateBBO(symID)
+		st.markBBO(seq, ts, false)
+		st.bboMarketSeq = b.lastSeq
+	}
 }
 
 func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcusSymbolState) error {
@@ -354,10 +425,7 @@ func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcu
 	st := states[symID]
 	book := st.deltaBook
 	if book == nil {
-		book = &arcusDeltaBook{
-			bids: make([]shm.PriceLevel, 0, 32),
-			asks: make([]shm.PriceLevel, 0, 32),
-		}
+		book = &arcusDeltaBook{}
 		st.deltaBook = book
 	}
 
@@ -389,6 +457,9 @@ func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcu
 	}
 
 	if isSub {
+		if book.older(seq, gseq, tsUs) {
+			return nil
+		}
 		if len(env.Contents.Bids.levels) == 0 || len(env.Contents.Asks.levels) == 0 {
 			book.reset()
 			states[symID] = st
@@ -401,7 +472,12 @@ func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcu
 			states[symID] = st
 			return fmt.Errorf("market %s: invalid delta snapshot", string(env.ID))
 		}
-		return a.publishDeltaBook(symID, &st, states, gseq, tsUs, receiptNs)
+		if len(book.pending) > 0 && !a.replayArcusDeltas(&st) {
+			a.withdrawDelta(symID, &st)
+			states[symID] = st
+			return nil
+		}
+		return a.publishDeltaBook(symID, &st, states, book.lastGSeq, book.lastTsUs, receiptNs)
 	}
 
 	// Incremental channel_data frame.
@@ -424,35 +500,17 @@ func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcu
 		return nil
 	}
 
-	nextBids, okB := applySideDelta(book.bids, env.Contents.Bids.levels, true)
-	nextAsks, okA := applySideDelta(book.asks, env.Contents.Asks.levels, false)
-	if !okB || !okA {
-		book.reset()
+	if !book.apply(arcusPendingDelta{seq: seq, gseq: gseq, tsUs: tsUs, bids: env.Contents.Bids.levels, asks: env.Contents.Asks.levels}) {
 		states[symID] = st
 		return nil
 	}
-	book.bids = nextBids
-	book.asks = nextAsks
-	book.lastSeq = seq
-	book.lastGSeq = gseq
-	book.lastTsUs = tsUs
 
-	if len(book.bids) == 0 || len(book.asks) == 0 {
-		book.inSync = false
-		bboFresh := arcusFresh(st.bboSeq, st.bboTsUs, st.bboAllowEqual, gseq, tsUs)
-		depthFresh := arcusFresh(st.depthSeq, st.depthTsUs, st.depthAllowEqual, gseq, tsUs)
-		if bboFresh {
-			a.invalidateBBO(symID)
-			st.markBBO(gseq, tsUs, false)
-		}
-		if depthFresh {
-			a.invalidateDepth(symID)
-			st.markDepth(gseq, tsUs, false)
-		}
+	if !book.inSync {
+		a.withdrawDelta(symID, &st)
 		states[symID] = st
 		return nil
 	}
-	if book.bids[0].Price >= book.asks[0].Price {
+	if book.crossed() {
 		book.reset()
 		a.invalidateBook(symID)
 		st.markBBO(gseq, tsUs, false)
@@ -460,17 +518,10 @@ func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcu
 		states[symID] = st
 		return fmt.Errorf("market %s: crossed delta top-of-book", string(env.ID))
 	}
-	if book.depletedBelowAnchor() {
-		// Top-20 seed depleted below top-5; fail closed and wait for the next
-		// ~200 ms l2Orderbook snapshot rather than publishing a truncated ladder.
-		book.inSync = false
-		states[symID] = st
-		return nil
-	}
 	// Bidirectional BBO cross-check when bbo arrived before l2OrderbookUpdates for the same gseq.
 	if st.lastBBOGSeq == gseq && gseq > 0 {
-		if book.bids[0].Price != st.lastBBOBidPx || book.bids[0].Size != st.lastBBOBidSz ||
-			book.asks[0].Price != st.lastBBOAskPx || book.asks[0].Size != st.lastBBOAskSz {
+		if book.bids.levels[0].Price != st.lastBBOBidPx || book.bids.levels[0].Size != st.lastBBOBidSz ||
+			book.asks.levels[0].Price != st.lastBBOAskPx || book.asks.levels[0].Size != st.lastBBOAskSz {
 			a.deltaDriftResyncs.Add(1)
 			book.inSync = false
 			states[symID] = st
@@ -489,8 +540,10 @@ func (a *Arcus) publishDeltaBook(
 	tsUs int64,
 	receiptNs uint64,
 ) error {
-	bboFresh := arcusFresh(st.bboSeq, st.bboTsUs, st.bboAllowEqual, gseq, tsUs)
-	depthFresh := arcusFresh(st.depthSeq, st.depthTsUs, st.depthAllowEqual, gseq, tsUs)
+	bboFresh := arcusFresh(st.bboSeq, st.bboTsUs, st.bboAllowEqual, gseq, tsUs) ||
+		st.advanceL2BBO(st.deltaBook.lastSeq, gseq, tsUs)
+	depthFresh := arcusFresh(st.depthSeq, st.depthTsUs, st.depthAllowEqual, gseq, tsUs) ||
+		st.advanceL2Depth(st.deltaBook.lastSeq, gseq, tsUs)
 	if !bboFresh && !depthFresh {
 		states[symID] = *st
 		return nil
@@ -504,12 +557,14 @@ func (a *Arcus) publishDeltaBook(
 			a.depthWriter.WriteDepth(symID, ExchangeArcus, tsNs, bids, asks)
 		}
 		st.markDepth(gseq, tsUs, true)
+		st.depthMarketSeq = st.deltaBook.lastSeq
 	}
 	if bboFresh {
 		if a.matrix != nil {
 			a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, tsNs, receiptNs, bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
 		}
 		st.markBBO(gseq, tsUs, true)
+		st.bboMarketSeq = st.deltaBook.lastSeq
 	}
 	a.deltaPublished.Add(1)
 	states[symID] = *st
@@ -528,34 +583,40 @@ func (a *Arcus) syncDeltaFromL2Snapshot(
 	}
 	book := st.deltaBook
 	if book == nil {
-		book = &arcusDeltaBook{
-			bids: make([]shm.PriceLevel, 0, arcusSnapshotAnchorLevels),
-			asks: make([]shm.PriceLevel, 0, arcusSnapshotAnchorLevels),
-		}
+		book = &arcusDeltaBook{}
 		st.deltaBook = book
 	}
 	if book.inSync {
-		if lastSeq != book.lastSeq {
-			// While inSync, never overwrite a healthy sequential delta book with
-			// an out-of-phase snapshot; only verify exact-sequence top-5 parity.
+		if lastSeq > book.lastSeq {
+			// A complete periodic image can skip over changes that have not
+			// yet arrived on the incremental channel. Never replay them twice.
+			book.seed(fullBids, fullAsks, lastSeq, gseq, tsUs)
 			return false, false
 		}
-		if book.matchesTop5(topBids, topAsks) {
-			return false, false
+		// A matching top five may still hide corrections below it. Refresh
+		// the full known range before the next deletion exposes a deeper level.
+		drifted = !book.matchesTop5(topBids, topAsks)
+		if drifted {
+			a.deltaDriftResyncs.Add(1)
 		}
-		a.deltaDriftResyncs.Add(1)
 		book.seed(fullBids, fullAsks, lastSeq, gseq, tsUs)
-		return true, false
+		return drifted, false
 	}
 	// Currently out-of-sync (handshake gap, midstream gap, or depletion): re-anchor
 	// from the authoritative 20-level snapshot and replay any strictly consecutive
 	// pending deltas (seq == book.lastSeq + 1) buffered while waiting.
-	if lastSeq < book.lastSeq {
-		return false, false
-	}
 	if !book.seed(fullBids, fullAsks, lastSeq, gseq, tsUs) {
 		return false, false
 	}
+	if !a.replayArcusDeltas(st) {
+		return false, false
+	}
+	a.deltaReanchors.Add(1)
+	return false, book.lastSeq > lastSeq
+}
+
+func (a *Arcus) replayArcusDeltas(st *arcusSymbolState) bool {
+	book := st.deltaBook
 	pending := book.pending
 	book.pending = book.pending[:0]
 	for _, p := range pending {
@@ -573,35 +634,26 @@ func (a *Arcus) syncDeltaFromL2Snapshot(
 			book.pending = append(book.pending, p)
 			continue
 		}
-		nb, okB := applySideDelta(book.bids, p.bids, true)
-		na, okA := applySideDelta(book.asks, p.asks, false)
-		if !okB || !okA || len(nb) == 0 || len(na) == 0 || nb[0].Price >= na[0].Price ||
-			len(nb) < book.minBidAnchor || len(na) < book.minAskAnchor {
+		if !book.apply(p) || !book.inSync || book.crossed() {
 			book.inSync = false
 			clear(pending[len(book.pending):])
-			return false, false
+			return false
 		}
-		book.bids = nb
-		book.asks = na
-		book.lastSeq = p.seq
-		book.lastGSeq = p.gseq
-		book.lastTsUs = p.tsUs
 	}
 	clear(pending[len(book.pending):])
 	if book.inSync {
 		// Cross-check replayed top-of-book against any already-received BBO at the same gseq.
 		if st.lastBBOGSeq == book.lastGSeq && book.lastGSeq > 0 {
-			if book.bids[0].Price != st.lastBBOBidPx || book.bids[0].Size != st.lastBBOBidSz ||
-				book.asks[0].Price != st.lastBBOAskPx || book.asks[0].Size != st.lastBBOAskSz {
+			if book.bids.levels[0].Price != st.lastBBOBidPx || book.bids.levels[0].Size != st.lastBBOBidSz ||
+				book.asks.levels[0].Price != st.lastBBOAskPx || book.asks.levels[0].Size != st.lastBBOAskSz {
 				a.deltaDriftResyncs.Add(1)
 				book.inSync = false
-				return false, false
+				return false
 			}
 		}
-		a.deltaReanchors.Add(1)
-		return false, book.lastSeq > lastSeq
+		return true
 	}
-	return false, false
+	return false
 }
 
 func (a *Arcus) verifyDeltaAgainstBBO(
@@ -616,9 +668,9 @@ func (a *Arcus) verifyDeltaAgainstBBO(
 		return
 	}
 	b := st.deltaBook
-	if len(b.bids) == 0 || len(b.asks) == 0 ||
-		b.bids[0].Price != bidPrice || b.bids[0].Size != bidSize ||
-		b.asks[0].Price != askPrice || b.asks[0].Size != askSize {
+	if len(b.bids.levels) == 0 || len(b.asks.levels) == 0 ||
+		b.bids.levels[0].Price != bidPrice || b.bids.levels[0].Size != bidSize ||
+		b.asks.levels[0].Price != askPrice || b.asks.levels[0].Size != askSize {
 		a.deltaDriftResyncs.Add(1)
 		b.inSync = false
 	}

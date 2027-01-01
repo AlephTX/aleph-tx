@@ -70,6 +70,18 @@ impl VenuePort for Metered {
         }
         self.submit_order(req).await
     }
+    fn observe_fenced_ioc(
+        &self,
+        q: &crate::runtime::venue_port::FencedIoc,
+    ) -> Option<crate::runtime::venue_port::FencedObservation> {
+        assert_eq!(self.0.fault, "limit_header");
+        assert_eq!(q.market, 42);
+        assert_eq!(
+            q.reported_fill,
+            self.0.response.lock().unwrap().as_ref().unwrap().filled_qty
+        );
+        Some(crate::runtime::venue_port::FencedObservation::Partial)
+    }
     async fn shutdown_lookup(
         &self,
         req: &VenueOrderReq,
@@ -127,6 +139,23 @@ async fn e4_orders_link_exact_meter_stamps_and_only_journaled_terminals() -> Res
             e4_boundary(3);
         })
         .await;
+        if fault == "limit_header" {
+            let verdict = coord
+                .finalize_clean_shutdown_verification(
+                    T + 1,
+                    (Ok(0), Ok(0)),
+                    (p.fetch_account(T + 1).await, h.fetch_account(T + 1).await),
+                )
+                .unwrap_err();
+            assert!(
+                verdict
+                    .to_string()
+                    .contains("arcus_fenced_ws_observation_only:primary:partial:partial")
+            );
+            assert!(budget.is_rate_limited(VenueKind::Arcus));
+            assert_eq!(coord.journal.as_ref().unwrap().unresolved_count(), 1);
+            assert!(h.submitted_orders().is_empty());
+        }
         let meter = attempts.drain();
         let mut stream = events.drain();
         let start = stream.remove(0);

@@ -117,7 +117,9 @@ class IndependentTrials(unittest.TestCase):
         data = copy.deepcopy(self.seed)
         normal = data["records"]["normal"]
         normal["meter"]["window"]["end_ns"] = data["capture"]["trials"]["lost_receipt"]["stop_ns"]
-        self.assertEqual(chain.audit(data)["consistent_cases"], ["normal", "lost_receipt", "timeout", "partial_fill"])
+        result = chain.audit(data)
+        self.assertEqual(result["consistent_cases"], ["normal", "lost_receipt", "partial_fill"])
+        self.assertEqual(result["coverage_gaps"]["timeout"], ["unreachable_portfolio_deadline"])
 
     def test_replacement_or_in_place_change_during_review_is_not_a_stable_archive(self):
         for kind in ("replace", "edit", "unlink", "permissions", "directory"):

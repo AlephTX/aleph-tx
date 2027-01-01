@@ -204,3 +204,79 @@ fn io_failed_poison_latch_blocks_subsequent_writes_and_clean_shutdown() {
     );
     cleanup(&path);
 }
+
+#[test]
+fn lighter_pre_submit_failure_requires_matching_intent_and_keeps_poison_latch() {
+    let path = temp_journal_path("lighter_stop_failure");
+    let mut j = ExecutionJournal::open_and_check_restart(&path).unwrap();
+    j.append(&start(1)).unwrap();
+    let stage = LighterPreSubmitStage::PositionRead;
+    let terminal = Record::IntentTerminal {
+        client_id: "stop".into(),
+        order_id: None,
+        status: "pre_submit_failed".into(),
+        filled_qty: "0".into(),
+        avg_price: None,
+        journal_ns: JournalNs(3),
+        positions: None,
+    };
+    let mut intent = pending("stop");
+    if let Record::IntentPendingCreate { venue, kind, .. } = &mut intent {
+        *venue = "lighter".into();
+        *kind = Some("reduce_only_ioc".into());
+    }
+    assert!(j.append_lighter_stop_failure(&terminal, stage).is_err());
+    j.append(&intent).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(j.append_lighter_stop_failure(&intent, stage).is_err());
+    let mut invalid = terminal.clone();
+    if let Record::IntentTerminal { filled_qty, .. } = &mut invalid {
+        *filled_qty = "1".into();
+    }
+    assert!(j.append_lighter_stop_failure(&invalid, stage).is_err());
+    assert!(j.is_unresolved("stop"));
+    // A stage label alone cannot cover an already signed attempt.
+    let mut signed = intent.clone();
+    if let Record::IntentPendingCreate { client_id, .. } = &mut signed {
+        *client_id = "signed".into();
+    }
+    j.append(&signed).unwrap();
+    let mut signature = accepted("signed");
+    if let Record::IntentAccepted202 { order_id, .. } = &mut signature {
+        *order_id = Some("synthetic-signed-id".into());
+    }
+    j.append(&signature).unwrap();
+    let mut wrong_attempt = terminal.clone();
+    if let Record::IntentTerminal { client_id, .. } = &mut wrong_attempt {
+        *client_id = "signed".into();
+    }
+    for cause in [
+        stage,
+        LighterPreSubmitStage::TrackerReconciliation,
+        LighterPreSubmitStage::OrderPreSubmit,
+        LighterPreSubmitStage::SignedJournal,
+    ] {
+        assert!(
+            j.append_lighter_stop_failure(&wrong_attempt, cause)
+                .is_err()
+        );
+        assert!(j.is_unresolved("signed"));
+    }
+    let before_fault = fs::read(&path).unwrap();
+    assert!(before_fault.starts_with(&before));
+    // Fail the real write, not a mocked validation step.
+    j.file = File::open(&path).unwrap();
+    assert!(j.append_lighter_stop_failure(&terminal, stage).is_err());
+    assert!(j.io_failed && j.is_unresolved("stop"));
+    assert!(j.write_clean_shutdown(JournalNs(4)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before_fault);
+    drop(j);
+    assert!(
+        RecoveryJournal::inspect_recovery(&path)
+            .unwrap()
+            .unresolved
+            .contains_key("stop")
+    );
+    assert!(ExecutionJournal::open_and_check_restart(&path).is_err());
+    cleanup(&path);
+}

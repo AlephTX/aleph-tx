@@ -372,7 +372,7 @@ func (s *arcusDepthSide) UnmarshalJSON(b []byte) error {
 			px, errPx := parseFloatBytes(pxBytes)
 			sz, errSz := parseFloatBytes(szBytes)
 			if errPx != nil || errSz != nil || math.IsNaN(px) || math.IsInf(px, 0) ||
-				math.IsNaN(sz) || math.IsInf(sz, 0) || px <= 0 || sz < 0 {
+				math.IsNaN(sz) || math.IsInf(sz, 0) || px <= 0 || sz < 0 || (s.captureFull && sz == 0) {
 				s.valid = false
 				s.count = 0
 				s.fullLevels = s.fullLevels[:0]
@@ -572,20 +572,23 @@ var arcusEnvelopePool = sync.Pool{
 // Sequence watermarks are per connection (reset on reconnect); timestamp
 // watermarks persist so a reconnect never republishes an older quote.
 type arcusSymbolState struct {
-	bboSeq          uint64
-	bboTsUs         int64
-	bboLive         bool
-	bboAllowEqual   bool
-	depthSeq        uint64
-	depthTsUs       int64
-	depthLive       bool
-	depthAllowEqual bool
-	lastBBOGSeq     uint64
-	lastBBOBidPx    float64
-	lastBBOBidSz    float64
-	lastBBOAskPx    float64
-	lastBBOAskSz    float64
-	deltaBook       *arcusDeltaBook
+	// A zero market sequence means the view came from a separate feed or
+	// explicit invalidation. Only a sequenced L2 view can advance within a tie.
+	bboMarketSeq, depthMarketSeq uint64
+	bboSeq                       uint64
+	bboTsUs                      int64
+	bboLive                      bool
+	bboAllowEqual                bool
+	depthSeq                     uint64
+	depthTsUs                    int64
+	depthLive                    bool
+	depthAllowEqual              bool
+	lastBBOGSeq                  uint64
+	lastBBOBidPx                 float64
+	lastBBOBidSz                 float64
+	lastBBOAskPx                 float64
+	lastBBOAskSz                 float64
+	deltaBook                    *arcusDeltaBook
 }
 
 const minArcusUnixMicro int64 = 1_000_000_000_000_000
@@ -610,6 +613,7 @@ func (st *arcusSymbolState) markBBO(seq uint64, tsUs int64, live bool) {
 	st.bboTsUs = max(st.bboTsUs, tsUs)
 	st.bboLive = live
 	st.bboAllowEqual = false
+	st.bboMarketSeq = 0
 }
 
 func (st *arcusSymbolState) markDepth(seq uint64, tsUs int64, live bool) {
@@ -619,6 +623,7 @@ func (st *arcusSymbolState) markDepth(seq uint64, tsUs int64, live bool) {
 	st.depthTsUs = max(st.depthTsUs, tsUs)
 	st.depthLive = live
 	st.depthAllowEqual = false
+	st.depthMarketSeq = 0
 }
 
 func (a *Arcus) Run(ctx context.Context) error {
@@ -704,7 +709,7 @@ func arcusSubscribeRequestsWithDelta(coins []string, throttleMs int, disableL2De
 	for _, coin := range coins {
 		if !disableL2Depth {
 			requests = append(requests,
-				arcusSubscribeRequest{Type: "subscribe", Channel: "l2Orderbook", ID: coin, NLevels: 20},
+				arcusSubscribeRequest{Type: "subscribe", Channel: "l2Orderbook", ID: coin, NLevels: arcusSnapshotAnchorLevels},
 			)
 			if deltaDepth {
 				requests = append(requests,
@@ -778,6 +783,7 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 	for symID, st := range states {
 		st.bboSeq = 0
 		st.depthSeq = 0
+		st.bboMarketSeq, st.depthMarketSeq = 0, 0
 		if st.bboLive {
 			st.bboAllowEqual = true
 			st.bboLive = false
@@ -1103,7 +1109,19 @@ func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState
 }
 
 func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState, states map[uint16]arcusSymbolState, seq uint64, tsUs int64, receiptNs uint64, bboFresh, depthFresh bool) error {
-	if env.Contents.Bids.rawLen == 0 || env.Contents.Asks.rawLen == 0 {
+	// A higher exchange-wide sequence cannot repair a backwards market
+	// sequence. Reject the whole image before either SHM write or reset.
+	market := env.Contents.LastSequenceID
+	empty := env.Contents.Bids.rawLen == 0 || env.Contents.Asks.rawLen == 0
+	if a.cfg.ArcusDeltaDepth {
+		// OFFLINE images may omit the market sequence entirely.
+		if st.deltaBook != nil && (!empty || market != 0) && st.deltaBook.older(market, seq, tsUs) {
+			return nil
+		}
+		bboFresh = bboFresh || st.advanceL2BBO(market, seq, tsUs)
+		depthFresh = depthFresh || st.advanceL2Depth(market, seq, tsUs)
+	}
+	if empty {
 		// Only invalidate the views this snapshot is fresh for: a stale
 		// snapshot must not clear a newer bbo.
 		if bboFresh {
@@ -1167,7 +1185,13 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 	}
 
 	drifted, replayed := a.syncDeltaFromL2Snapshot(st, env.Contents.Bids.fullLevels, env.Contents.Asks.fullLevels, bids, asks, env.Contents.LastSequenceID, seq, tsUs)
-	if replayed && st.deltaBook != nil && st.deltaBook.inSync {
+	if a.cfg.ArcusDeltaDepth && st.deltaBook != nil && !st.deltaBook.inSync {
+		// Buffered changes already disproved this seed or failed to bridge.
+		a.withdrawDelta(symID, st)
+		states[symID] = *st
+		return nil
+	}
+	if replayed {
 		// Pending buffered deltas were replayed on top of this snapshot: publish
 		// the newer replayed state directly instead of emitting the older snapshot.
 		return a.publishDeltaBook(symID, st, states, st.deltaBook.lastGSeq, st.deltaBook.lastTsUs, receiptNs)
@@ -1175,21 +1199,23 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 
 	tsNs := uint64(tsUs) * 1_000 // us -> ns
 	// Publish Depth before BBO so a reader observing the new BBO seqlock sees matching depth.
-	// If L2 cross-check detected drift at the same sequence, immediately overwrite SHM with
-	// the authoritative snapshot even though watermarks already matched.
-	if depthFresh || drifted {
+	// Repair only the view whose watermark the image matches. A newer BBO
+	// can already have arrived independently of a same-sequence depth repair.
+	if depthFresh || (drifted && st.depthLive && market == st.depthMarketSeq && seq == st.depthSeq && tsUs >= st.depthTsUs) {
 		if a.depthWriter != nil {
 			a.depthWriter.WriteDepth(symID, ExchangeArcus, tsNs, bids, asks)
 			a.depthWrites.Add(1)
 		}
 		st.markDepth(seq, tsUs, true)
+		st.depthMarketSeq = market
 	}
-	if bboFresh || drifted {
+	if bboFresh || (drifted && st.bboLive && market == st.bboMarketSeq && seq == st.bboSeq && tsUs >= st.bboTsUs) {
 		if a.matrix != nil {
 			a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, tsNs, receiptNs, bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
 			a.bboWrites.Add(1)
 		}
 		st.markBBO(seq, tsUs, true)
+		st.bboMarketSeq = market
 	}
 	states[symID] = *st
 	return nil

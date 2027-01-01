@@ -14,11 +14,11 @@ from fractions import Fraction
 
 if __package__:
     from .pair_basis_evidence import HEX64, _unique, label, natural, require
-    from .pair_basis_journal import LEGS, ORDER, _fields, _pending, identity
+    from .pair_basis_journal import LEGS, ORDER, _fields, _pending, identity, journal_event
     from .pair_basis_stop_capacity import SLOTS
 else:
     from pair_basis_evidence import HEX64, _unique, label, natural, require
-    from pair_basis_journal import LEGS, ORDER, _fields, _pending, identity
+    from pair_basis_journal import LEGS, ORDER, _fields, _pending, identity, journal_event
     from pair_basis_stop_capacity import SLOTS
 
 
@@ -30,7 +30,7 @@ def _last_session(lines):
     for raw in lines:
         row = raw if isinstance(raw, dict) else json.loads(raw, object_pairs_hook=_unique)
         require(isinstance(row, dict))
-        event = row["event"]
+        event = journal_event(row)
         if event == "session_start":
             next_epoch = natural(row["session_epoch"])
             require(epoch < next_epoch <= 65535 and (not epoch or closed) and not unresolved)

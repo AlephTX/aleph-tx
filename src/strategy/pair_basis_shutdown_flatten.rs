@@ -10,10 +10,10 @@ use super::{
 };
 use crate::order_budget::rest_load::StopOrderTrace;
 use crate::runtime::venue_port::{LegRole, VenueAccountState, VenueKind, VenuePort};
-use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
+use crate::strategy::basis_core::NormalizedLegBook;
 use std::time::Instant;
 
-use crate::strategy::pair_basis::protective_unwind_price;
+use crate::strategy::pair_basis::{dispatch, floor_stop_qty, protective_unwind_price};
 
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
@@ -78,7 +78,13 @@ pub(crate) fn safe_single_leg_flatten_qty(healthy_pos: Decimal, other_pos: Decim
         return Decimal::ZERO;
     }
     if !other_pos.is_zero() && healthy_pos.is_sign_positive() != other_pos.is_sign_positive() {
-        (healthy_pos.abs() - other_pos.abs()).max(Decimal::ZERO)
+        // A checked Decimal subtraction may still round. Never consume the
+        // protected remainder if it is lost at the healthy leg's precision.
+        let held = healthy_pos.abs();
+        let protected = other_pos.abs();
+        held.checked_sub(protected)
+            .filter(|&qty| qty > Decimal::ZERO && held.checked_sub(qty) == Some(protected))
+            .unwrap_or(Decimal::ZERO)
     } else {
         healthy_pos.abs()
     }
@@ -360,7 +366,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if target_qty < step {
             bail!("{} unhedged excess below reduction step", leg.as_str());
         }
-        let qty = quantize_step_qty(target_qty, step)?;
+        let qty = floor_stop_qty(target_qty, step)?;
         if qty <= Decimal::ZERO {
             return Ok(None);
         }
@@ -460,7 +466,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 // A single-pair cold start has already performed initial
                 // discovery and a common post-cancel read.
                 let held = !local.0.is_zero() || !local.1.is_zero();
-                if (held || prepared && !(p + h).is_zero()) && local != (p, h) {
+                if (held || prepared && p != -h) && local != (p, h) {
                     self.pending_position_confirmation = true;
                     ensure!(
                         self.fresh_stop_positions(&mut pass).await? == (p, h),
@@ -497,7 +503,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         (pass.sent, result)
     }
 
-    fn checked_stop_plan(&self, leg: LegRole, pos: Decimal, plan: LegPlan) -> Result<StopOrder> {
+    fn checked_stop_plan(
+        &self,
+        leg: LegRole,
+        pos: Decimal,
+        plan: LegPlan,
+        locked_primary: Option<Decimal>,
+    ) -> Result<StopOrder> {
         let LegPlan {
             buy,
             qty,
@@ -508,7 +520,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let px = self
             .quantize_leg_limit_price(leg, px, buy)
             .context("invalid shutdown tick")?;
-        let req = self.build_slice_plan_request(leg, qty, pos, buy, true, px, Decimal::ONE);
+        dispatch::check_shutdown_limit(buy, plan.px, px)?;
+        let mut req = self.build_slice_plan_request(leg, qty, pos, buy, true, px, Decimal::ONE);
         let depeg = if self.audit.requires_cross_stablecoin_peg {
             Decimal::try_from(self.cfg.cross_stablecoin_max_depeg_bps)?
                 .checked_div(Decimal::from(10_000))
@@ -516,6 +529,26 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         } else {
             Decimal::ZERO
         };
+        // A locked Arcus position must remain fully hedged. Only shrink an
+        // independently confirmed excess on the healthy venue. One IOC at
+        // most, with both the normal checks and the final wire-price check.
+        if let Some(locked) = locked_primary {
+            let cap = Decimal::try_from(req.max_order_usd)?;
+            let upper = px
+                .checked_mul(Decimal::ONE + depeg)
+                .context("shutdown USD cap overflow")?;
+            if qty.checked_mul(upper).context("shutdown excess overflow")? > cap {
+                let max_qty = cap.checked_div(upper).context("invalid shutdown cap")?;
+                let clipped = floor_stop_qty(max_qty, req.step_size)?;
+                ensure!(
+                    clipped > Decimal::ZERO
+                        && clipped < qty
+                        && clipped <= safe_single_leg_flatten_qty(pos, locked),
+                    "invalid capped shutdown excess"
+                );
+                req.total_qty = clipped;
+            }
+        }
         let order = StopOrder {
             leg,
             px,
@@ -541,11 +574,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             "shutdown reduction venue fenced"
         );
         let idx = usize::from(leg == LegRole::Hedge);
-        let order = self.checked_stop_plan(
-            leg,
-            positions[idx].context("missing shutdown position")?,
-            plan,
-        )?;
+        let pos = positions[idx].context("missing shutdown position")?;
+        let locked_primary = positions[0].filter(|&p| {
+            !pass.paired
+                && leg == LegRole::Hedge
+                && self.cfg.primary.venue == VenueKind::Arcus
+                && self.cfg.hedge.venue.is_hyperliquid_family()
+                && pass.budget.write_fenced(VenueKind::Arcus)
+                && !p.is_zero()
+                && p.is_sign_positive() != pos.is_sign_positive()
+                && (p, pos) == (self.core.inv_primary(), self.core.inv_hedge())
+        });
+        let order = self.checked_stop_plan(leg, pos, plan, locked_primary)?;
         let qty = order.limits.total_qty;
         let (delta, resolved) = match self.stop_order(order, *positions, pass).await {
             Ok(x) => x,
@@ -578,10 +618,21 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if target.is_zero() {
             return Ok(());
         }
+        let spec = self.leg_spec(leg);
         ensure!(
-            !pass.budget.write_fenced(self.leg_spec(leg).venue),
+            !pass.budget.write_fenced(spec.venue),
             "shutdown excess venue fenced"
         );
+        // The matched portion must stay open. A partial close cannot claim
+        // the full-close exemption. Preserve quote capacity for later slots.
+        let target = floor_stop_qty(target, spec.step_size)?;
+        ensure!(
+            target > Decimal::ZERO && target < pos.abs() && target >= spec.min_order_size,
+            "shutdown excess below partial reduction minimum"
+        );
+        // Risk ordering can leave an HL/HL slot after the Arcus fence.
+        // Either leg's excess then competes for the same final sweep.
+        pass.budget.admit_locked_excess(spec.venue, true)?;
         let book = match leg {
             LegRole::Primary => fetch_shutdown_book(&self.primary, pass.now()).await,
             LegRole::Hedge => fetch_shutdown_book(&self.hedge, pass.now()).await,
@@ -603,7 +654,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     ) -> Result<()> {
         let excess = safe_single_leg_flatten_qty(pos, other);
         if !excess.is_zero() {
-            let qty = quantize_step_qty(excess, self.leg_spec(leg).step_size)?;
+            let qty = floor_stop_qty(excess, self.leg_spec(leg).step_size)?;
             ensure!(qty > Decimal::ZERO, "shutdown excess below reduction step");
             self.send_reduction(leg, LegPlan { qty, ..plan }, positions, pass)
                 .await?;
@@ -709,6 +760,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             if pos.abs() < self.leg_spec(leg).step_size {
                 bail!("nonzero residual below reduction step");
             }
+            // Naked and same-side positions also bypass pair admission.
+            pass.budget
+                .admit_locked_excess(self.leg_spec(leg).venue, true)?;
             let book = match leg {
                 LegRole::Primary => fetch_shutdown_book(&self.primary, pass.now()).await,
                 LegRole::Hedge => fetch_shutdown_book(&self.hedge, pass.now()).await,

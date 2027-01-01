@@ -453,9 +453,14 @@ where
             }
         }
     }
+    coord.inherit_passive_limits(&mut budget);
     if coord.has_active_passive_exit()
         && let Err(err) = coord
-            .drain_active_passive_exit_for_shutdown(&|| clock.now_unix_ms(), budget.write_until)
+            .drain_active_passive_exit_for_shutdown_in(
+                &|| clock.now_unix_ms(),
+                budget.write_until,
+                &mut budget,
+            )
             .await
     {
         tracing::warn!(
@@ -479,7 +484,7 @@ where
     } else {
         tokio::time::timeout_at(
             budget.verify_until.into(),
-            verify_single_after_shutdown(&mut coord, || clock.now_unix_ms(), &budget),
+            verify_single_after_shutdown(&mut coord, || clock.now_unix_ms(), &mut budget),
         )
         .await
         .context("shutdown verification deadline")

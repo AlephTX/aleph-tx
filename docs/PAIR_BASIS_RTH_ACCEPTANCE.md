@@ -34,6 +34,8 @@ python3 -IBS scripts/pair_basis_arcus_release.py --verify "$folder"
 
 PLANNED_NOT_LIVE 表示本次主网两次返回与当前正式说明一致，目标变更仍在预告。DOCUMENTED_AS_LIVE 仅代表两次返回及正式版本对应段落支持两项变更且未发现相反预告。UNRESOLVED、响应缺失、版本混杂、其他版本或解析失败均须逐项保留不确定性。不得将本机收到文档的时刻当作真实切换时刻，也不得将异步撤单确认视为终态。检查[订单说明](https://docs.arcus.xyz/api-reference/exchange/cancel-order.md)和独立审查记录后，再判断模拟逻辑的适用范围。
 
+若主网只返回短构建号，工具会分别报告两次标识是否一致和正式说明是否写明撮合规则。即使两者都成立，缺少构建号与发布标签的独立对应关系时仍返回 `UNRESOLVED`。保留原冻结窗口的记录和结论，新采集另行登记。
+
 ## 其余验收
 
 [存储工具](../scripts/pair_basis_storage_check.py)用合成挑战检查授权、原件与恢复件。禁止用开发者可以访问的目录冒充受托存储。[冻结环境说明](../scripts/ryven_env/README.md)给出离线复建与核验方法。临时保护分支进入即中止，任何依赖该分支的构建都不能代替正式冻结执行环境。正式样本须独立采集，使用原登记或另经登记的受审版本。不得修改原登记或将此前观测重新归类。

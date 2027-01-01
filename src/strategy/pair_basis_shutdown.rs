@@ -5,6 +5,8 @@
 mod budget;
 #[path = "pair_basis_shutdown_flatten.rs"]
 mod flatten;
+#[path = "pair_basis_shutdown_passive.rs"]
+mod passive;
 #[path = "pair_basis_shutdown_pool.rs"]
 mod pool;
 #[path = "pair_basis_shutdown_proof.rs"]
@@ -129,16 +131,25 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         &mut self,
         round_ms: u64,
         now_ms: u64,
-        (c1, c2): (Result<usize>, Result<usize>),
-        (a1, a2): (Result<VenueAccountState>, Result<VenueAccountState>),
+        cancels: (Result<usize>, Result<usize>),
+        accounts: (Result<VenueAccountState>, Result<VenueAccountState>),
     ) -> Result<()> {
-        self.route
-            .end_deferral(now_ms, &self.cfg.pair_id, "shutdown");
-        ensure!(
-            !self.shutdown_state.journal_error,
-            "shutdown_unverified: journal failure"
-        );
+        self.finalize_shutdown_with_cleanup(round_ms, now_ms, cancels, accounts, None)
+    }
+
+    // Use exactly the same checks before disarming account protection and
+    // before persisting CleanShutdown. Neither pass performs venue I/O.
+    pub(crate) fn shutdown_round_failures(
+        &self,
+        round_ms: u64,
+        now_ms: u64,
+        (c1, c2): &(Result<usize>, Result<usize>),
+        (a1, a2): &(Result<VenueAccountState>, Result<VenueAccountState>),
+    ) -> Vec<String> {
         let mut failures: Vec<String> = Vec::new();
+        if self.shutdown_state.journal_error {
+            failures.push("journal failure".to_owned());
+        }
         if let Err(err) = self.check_shutdown_intents() {
             failures.push(err.to_string());
         }
@@ -178,9 +189,49 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if unresolved > 0 {
             failures.push(format!("unresolved_journal_intents:{unresolved}"));
         }
+        failures
+    }
 
+    pub(crate) fn finalize_shutdown_with_cleanup(
+        &mut self,
+        round_ms: u64,
+        now_ms: u64,
+        cancels: (Result<usize>, Result<usize>),
+        accounts: (Result<VenueAccountState>, Result<VenueAccountState>),
+        cleanup_failure: Option<&'static str>,
+    ) -> Result<()> {
+        self.route
+            .end_deferral(now_ms, &self.cfg.pair_id, "shutdown");
+        ensure!(
+            !self.shutdown_state.journal_error,
+            "shutdown_unverified: journal failure"
+        );
+        let mut failures = self.shutdown_round_failures(round_ms, now_ms, &cancels, &accounts);
+        if let Some(reason) = cleanup_failure {
+            failures.push(reason.to_owned());
+        }
+        let unresolved = self
+            .journal
+            .as_ref()
+            .map_or(0, ExecutionJournal::unresolved_count);
         let journal_ns = JournalNs(now_ms.saturating_mul(1_000_000));
         if !failures.is_empty() {
+            // Only annotate an already failed stop. A late WS frame cannot
+            // reconcile the intent, change AE43, or authorize a dependent leg.
+            if let Some((leg, query, first)) = self.shutdown_state.fenced.as_deref() {
+                use crate::runtime::venue_port::{FencedObservation, LegRole};
+                let port: &dyn VenuePort = match leg {
+                    LegRole::Primary => &self.primary,
+                    LegRole::Hedge => &self.hedge,
+                };
+                let last = port.observe_fenced_ioc(query);
+                failures.push(format!(
+                    "arcus_fenced_ws_observation_only:{}:{}:{}",
+                    leg.as_str(),
+                    FencedObservation::label(*first),
+                    FencedObservation::label(last)
+                ));
+            }
             let reason = failures.join("; ");
             if let Some(journal) = &mut self.journal {
                 let epoch = journal.session_epoch();

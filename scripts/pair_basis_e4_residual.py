@@ -12,18 +12,19 @@ import json
 import re
 import tomllib
 from collections import Counter, defaultdict
+from fractions import Fraction
 from pathlib import Path
 
 if __package__:
     from . import pair_basis_e4_fence as fence
     from . import pair_basis_e4_watch as watch
-    from .pair_basis_evidence import HEX64, _unique, amount, canonical, natural, require
-    from .pair_basis_journal import LEGS, ORDER, read_journal
+    from .pair_basis_evidence import HEX64, _unique, amount, canonical, digest, natural, require
+    from .pair_basis_journal import LEGS, ORDER, journal_event, read_journal
 else:
     import pair_basis_e4_fence as fence
     import pair_basis_e4_watch as watch
-    from pair_basis_evidence import HEX64, _unique, amount, canonical, natural, require
-    from pair_basis_journal import LEGS, ORDER, read_journal
+    from pair_basis_evidence import HEX64, _unique, amount, canonical, digest, natural, require
+    from pair_basis_journal import LEGS, ORDER, journal_event, read_journal
 
 HL = {"hyperliquid", "entropy", "trade_xyz"}
 TAGS = ("unchanged", "changed", "imbalanced", "unknown")
@@ -39,7 +40,7 @@ def _tail(blob: bytes, name: str) -> list[dict]:
     for line in blob.splitlines():
         require(0 < len(line) <= watch.LIMIT)
         row = json.loads(line, object_pairs_hook=_unique)
-        event = row["event"]
+        event = journal_event(row)
         if event == "session_start":
             require(closed and epoch < natural(row["session_epoch"]) <= 65535)
             require(row["symbol"] == name and row["track"] == "track02_pair_basis_portfolio")
@@ -112,14 +113,14 @@ def _category(reason: str) -> str | None:
     return tag
 
 
-def _summarize(settings, slots, scopes):
+def _summarize(settings, slots, scopes, check_slot=None):
     require(sum(slot["primary"]["venue"] == "arcus" for slot in slots) == 23)
     latest_start = max(natural(slot["journal"][0]["journal_ns"]) for slot in slots)
     first_finish = min(natural(slot["journal"][-1]["journal_ns"]) for slot in slots)
     require(latest_start <= first_finish)
     counts: dict[str, int] = {tag: 0 for tag in TAGS}
     unresolved = writes = unbound = clean = failed = 0
-    for slot in slots:
+    for idx, slot in enumerate(slots):
         rows = slot["journal"]
         end = rows[-1]
         tag = None
@@ -151,6 +152,8 @@ def _summarize(settings, slots, scopes):
         require(not issues["duplicate_rows"])
         pending = sum(i.terminal is None for i in intents)
         require(pending == end.get("unresolved_count", 0))
+        if check_slot is not None:
+            check_slot(idx, slot, tag, [i for i in intents if i.purpose == "s"])
         for intent in intents:
             if intent.purpose == "s":
                 require(latest_start <= intent.pending["journal_ns"] <= first_finish)
@@ -164,9 +167,7 @@ def _summarize(settings, slots, scopes):
                 sessions_with_shutdown_intent=writes, unverified_categories=counts)
 
 
-def summarize(directory: Path, portfolio: Path) -> dict:
-    config = watch._snapshot(portfolio, watch.LIMIT)
-    settings = tomllib.loads(config[1].decode())
+def _read_set(directory: Path, settings: dict, snapshot, *, check_slot=None):
     pairs = settings["pairs"]
     require(len(pairs) == len({p["pair_id"].strip() for p in pairs}) == 38)
     slots, originals = [], {}
@@ -176,17 +177,74 @@ def summarize(directory: Path, portfolio: Path) -> dict:
         name = pair["pair_id"].strip()
         require(re.fullmatch(r"[a-zA-Z0-9_-]+", name))
         path = directory / f"{name}.journal.jsonl"
-        key, blob = watch._snapshot(path, left)
+        key, blob = snapshot(path, left)
         require(key not in originals)
         left -= len(blob)
         originals[key] = path, len(blob), hashlib.sha256(blob).digest()
         slots.append(_slot(settings, pair, _tail(blob, name), scopes))
-    summary = _summarize(settings, slots, scopes)
+    summary = _summarize(settings, slots, scopes, check_slot)
+    hashes = {}
     for key, (path, size, sha) in originals.items():
-        current, data = watch._snapshot(path, size)
+        current, data = snapshot(path, size)
         require(current == key and len(data) == size and hashlib.sha256(data).digest() == sha)
+        hashes[path.name] = sha.hex()
+    return summary, hashes
+
+
+def summarize(directory: Path, portfolio: Path) -> dict:
+    config = watch._snapshot(portfolio, watch.LIMIT)
+    settings = tomllib.loads(config[1].decode())
+    summary, _ = _read_set(directory, settings, watch._snapshot)
     require(config == watch._snapshot(portfolio, watch.LIMIT))
     return summary
+
+
+def signed_omissions(directory: Path, settings: dict, snapshot, ctx: dict, cut, *, common_close_ns=None) -> dict:
+    """Bind reported omissions to the exact signed stop. No balance or retry inference."""
+    ms = 1_000_000
+    wall = ctx["stop_wall_ns"]
+    groups = defaultdict(list)
+    for seq in sorted(cut.groups):
+        group = cut.groups[seq]
+        groups[group[0][5]].append(group)
+    seen = set()
+    claims = dict.fromkeys(TAGS, 0)
+
+    def check_slot(idx, slot, tag, intents):
+        seen.add(idx)
+        rows = slot["journal"]
+        close = natural(rows[-1]["journal_ns"])
+        if common_close_ns is not None:
+            require(close == common_close_ns)
+        require(rows[0]["journal_ns"] <= wall and close % ms == 0)
+        require(wall + cut.observed - cut.start < close <= wall + cut.closing - cut.start)
+        require(close + ms <= wall + cut.end - cut.start)
+        attempts = groups.get(idx, [])
+        if idx == cut.parent.slot:
+            # The caller independently checks every disputed attempt and acknowledgement.
+            require(tag is None and rows[-1]["unresolved_count"] == 1)
+            return
+        if slot["primary"]["venue"] == "arcus" and not attempts:
+            require(tag in TAGS and not intents and rows[-1]["event"] == "shutdown_unverified")
+            claims[tag] += 1
+            return
+        require(tag is None and not rows[-1].get("unresolved_count"))
+        for intent, group in zip(intents, attempts, strict=True):
+            begin, end = group[0], group[-1]
+            require(intent.leg == LEGS[begin[6]] and intent.terminal is not None and intent.reduce_only)
+            require(end[1] in (5, 6) and end[7] > 0 and 0 <= end[8] <= end[7])
+            require(Fraction(intent.requested) * end[8] == Fraction(intent.filled) * end[7])
+            pending = natural(intent.pending["journal_ns"])
+            require(pending % ms == 0 and wall // ms <= pending // ms <= (wall + begin[3] - cut.start) // ms)
+            require(wall + end[0] - cut.start < close)
+
+    summary, hashes = _read_set(directory, settings, snapshot, check_slot=check_slot)
+    require(not summary["unbound_sessions"] and seen == set(range(38)))
+    require(digest(hashes) == ctx["journals_sha256"])
+    name = settings["pairs"][cut.parent.slot]["pair_id"]
+    require(hashes[f"{name}.journal.jsonl"] == ctx["journal_sha256"])
+    require(sum(claims.values()) == cut.report["other_arcus_slots_blocked"])
+    return claims
 
 
 def review(directory: Path, portfolio: Path, archive: Path | None = None) -> dict:

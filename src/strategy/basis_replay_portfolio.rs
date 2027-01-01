@@ -37,6 +37,8 @@ pub(super) trait PortfolioKernel<'a>: Sized {
     fn has_in_flight_exit(&self) -> bool {
         false
     }
+    fn balanced_primary(&self) -> Option<Decimal>;
+    fn pending_rotation_qty(&self) -> Option<Decimal>;
     fn settled_exit_abs_inv(&self) -> Option<Decimal> {
         None
     }
@@ -501,7 +503,7 @@ pub(super) fn run<'a, 'b, K: PortfolioKernel<'a>>(
                     let remaining_incumbents: Vec<usize> = std::iter::once(sym_idx)
                         .chain(batch.iter().map(|&(i, _)| i))
                         .collect();
-                    let (prior, first_sac) =
+                    let prior =
                         rot_tracker.second_leg_prior_for_plan(batch_rot_plan.as_ref(), sym_idx);
                     let vc = venue_caps_rt.as_ref().map(|rt| {
                         rt.view(
@@ -538,7 +540,7 @@ pub(super) fn run<'a, 'b, K: PortfolioKernel<'a>>(
                             revalidate_canceling_slot: reval_passive.then_some(sym_idx),
                         },
                         &mut sessions,
-                        (&prior, first_sac),
+                        &prior,
                         &mut batch_rot_plan,
                     ) {
                         rot_tracker.update_pending_passive_preempt_decision(sym_idx, passive_dec);
@@ -590,6 +592,7 @@ pub(super) fn run<'a, 'b, K: PortfolioKernel<'a>>(
             let before_rot_emitted = sessions[sym_idx].cap_rotation_exits_emitted();
             let before_rot_preempts = sessions[sym_idx].cap_rotation_passive_preempts();
             let prev_abs_inv = sym_abs_inv[sym_idx];
+            let before_rotation = rotation::fresh_position(&sessions[sym_idx]);
             sessions[sym_idx].set_rotation_exit_override(rot_ov);
             let adv_res = sessions[sym_idx].advance(&frame, &|cand| {
                 let d = same_kernel_portfolio::evaluate_portfolio_entry_gate(&gate_ctx, cand);
@@ -614,19 +617,16 @@ pub(super) fn run<'a, 'b, K: PortfolioKernel<'a>>(
                 m.abs_inv,
                 sym_gross[sym_idx],
             );
-            if let Some(plan) = batch_rot_plan.as_mut()
-                && plan.contains_incumbent(sym_idx)
+            if batch_rot_plan
+                .as_ref()
+                .is_some_and(|p| p.contains_incumbent(sym_idx))
             {
-                if rot_dispatched {
-                    plan.remove_incumbent(sym_idx);
-                    if plan.legs.is_empty() {
-                        batch_rot_plan = None;
-                    } else {
-                        plan.first_leg_fired = true;
-                    }
-                } else if plan.is_pair() || plan.first_leg_fired {
-                    batch_rot_plan = None;
-                }
+                batch_rot_plan = rotation::continue_split(
+                    batch_rot_plan.take().filter(|_| rot_dispatched),
+                    sym_idx,
+                    before_rotation,
+                    &sessions[sym_idx],
+                );
             }
             sym_abs_inv[sym_idx] = m.abs_inv;
             if m.abs_inv < prev_abs_inv {
