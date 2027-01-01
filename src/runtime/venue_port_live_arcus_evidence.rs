@@ -36,7 +36,7 @@ pub(super) struct TrackedOrderFills {
     // Fills can precede their order update and omit the client ID. Retain
     // enough information to check the wire when we first bind its venue ID.
     first_seen: Option<Instant>,
-    venue_times: Option<(u64, u64)>,
+    latest_venue_time: Option<u64>,
     worst_price: Option<Decimal>,
     non_ioc_execution: bool,
     inconsistent_close: bool,
@@ -203,8 +203,7 @@ impl TrackedOrderFills {
             return false;
         }
         let time = fill.created_at;
-        let (first, last) = self.venue_times.unwrap_or((time, time));
-        self.venue_times = Some((first.min(time), last.max(time)));
+        self.latest_venue_time = Some(self.latest_venue_time.map_or(time, |prev| prev.max(time)));
         self.first_seen = Some(
             self.first_seen
                 .map_or(observed_at, |at| at.min(observed_at)),
@@ -272,9 +271,11 @@ impl TrackedOrderFills {
             ord.client_id.as_deref(),
             Some(ord.original_size),
         ) && self.fits_quantity(ord.original_size, terminal.map(|(_, filled)| filled))
-            && self.venue_times.is_some_and(|(first, last)| {
-                ord.created_at.is_none_or(|at| first >= at)
-                    && (terminal.is_none() || ord.updated_at.is_none_or(|at| last <= at))
+            && self.latest_venue_time.is_some_and(|last| {
+                // Both `fill.createdAt` and `order.updatedAt` use the matching-engine clock
+                // (`fill.createdAt <= order.updatedAt`); `order.createdAt` is written later
+                // by Arcus's persistence layer and must not gate engine fill timestamps.
+                terminal.is_none() || ord.updated_at.is_none_or(|at| last <= at)
             })
     }
 

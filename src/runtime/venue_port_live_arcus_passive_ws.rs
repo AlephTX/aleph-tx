@@ -283,14 +283,15 @@ impl ArcusPassiveWsLedger {
         }
         let previous = self.orders.get(&key);
         let terminal = classify_ws_order_terminal(&ord);
+        // Arcus emits `updated_at` from the matching engine and `created_at` from the
+        // asynchronous persistence layer (+2..11 ms later on mainnet IOC orders), so
+        // `created_at > updated_at` is normal. Same-clock invariants (`prev.created_at`
+        // immutability, `updated_at` monotonicity, `fill.created_at <= updated_at`) are
+        // still enforced in `TrackedOrder::accepts` and `TrackedOrderFills::agrees_with`.
         let invalid = !crate::exchanges::arcus::order_reason_consistent(
             &ord.status,
             ord.cancel_reason.as_deref(),
-        ) || ord
-            .created_at
-            .zip(ord.updated_at)
-            .is_some_and(|(start, end)| start > end)
-            || !rejection_consistent(&ord, previous)
+        ) || !rejection_consistent(&ord, previous)
             || ord.original_size <= Decimal::ZERO
             || ord.remaining_size < Decimal::ZERO
             || ord.remaining_size > ord.original_size

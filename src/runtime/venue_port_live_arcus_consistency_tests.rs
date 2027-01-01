@@ -468,10 +468,8 @@ fn ioc_witness_checks_each_slice_and_the_receipt_even_when_order_update_is_lost(
 }
 
 #[test]
-fn native_trade_must_be_inside_the_order_lifetime_even_if_delivered_late() {
-    for ts in [1_699_999_999_999, 1_700_000_000_051] {
-        conflicting_ioc_fill(|trade| trade.created_at = ts);
-    }
+fn native_trade_must_not_exceed_terminal_updated_at_even_if_delivered_late() {
+    conflicting_ioc_fill(|trade| trade.created_at = 1_700_000_000_051);
 }
 
 #[test]

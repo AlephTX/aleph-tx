@@ -699,3 +699,6 @@ fn strict_terminal_rejects_conflicting_time_in_force_and_reduce_only() {
 
 #[path = "venue_port_live_arcus_consistency_tests.rs"]
 mod consistency;
+
+#[path = "venue_port_live_arcus_timestamp_tests.rs"]
+mod timestamp_tests;
