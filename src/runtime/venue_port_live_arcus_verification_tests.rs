@@ -31,6 +31,7 @@ impl ArcusLivePort {
             max_shm_age_ms: 0,
             conflicts: Default::default(),
             passive_witness: None,
+            last_submit_ack_rtt_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 }

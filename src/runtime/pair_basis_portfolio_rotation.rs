@@ -336,14 +336,11 @@ impl PortfolioRotationState {
             else {
                 continue;
             };
-            let close_l2_vwap_edge_bp = evaluate_incumbent_close_edges(
-                &eval_p,
-                &h_book,
-                pos_sign,
-                close_qty,
-                cfg.slippage_bps,
-            )
-            .map(|(_, l2)| l2);
+            let inc_regime = cfg.session_regime_at(now_ms);
+            let inc_slip_bps = cfg.effective_slippage_bps_for_regime(inc_regime);
+            let close_l2_vwap_edge_bp =
+                evaluate_incumbent_close_edges(&eval_p, &h_book, pos_sign, close_qty, inc_slip_bps)
+                    .map(|(_, l2)| l2);
             if !rot_cfg.allow_partial_tranche && close_l2_vwap_edge_bp.is_none() {
                 continue;
             }
@@ -416,7 +413,7 @@ impl PortfolioRotationState {
                 eval_p,
                 h_book,
                 pos_sign,
-                slippage_bps: cfg.slippage_bps,
+                slippage_bps: inc_slip_bps,
                 resting_passive,
             });
         }
@@ -559,7 +556,9 @@ impl PortfolioRotationState {
             challengers.push(RotationChallengerCandidate {
                 slot_idx: idx,
                 net_edge_bp: score.net_edge_bp,
-                expected_exit_bp_floor: cfg.exit_bp.min(0.0),
+                expected_exit_bp_floor: cfg
+                    .effective_band_exit_bp_for_regime(cfg.session_regime_at(now_ms))
+                    .min(0.0),
                 requested_notional_usd: score.executable_notional_usd,
                 min_executable_notional_usd: min_exec_usd,
             });

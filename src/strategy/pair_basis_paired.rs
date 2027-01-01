@@ -492,6 +492,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 } else {
                     super::entry::DispatchGate::None
                 };
+                let leg1_submit_mono_ns = clock.now_monotonic_ns().0;
                 let res = self
                     .dispatch_leg(
                         first_leg,
@@ -505,6 +506,23 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         gate,
                     )
                     .await;
+                if let Ok(ref fill) = res
+                    && super::super::leg2_guard::is_ioc_arrival_result(fill)
+                {
+                    let ack_ms = self.leg_submit_ack_rtt_ms(first_leg).unwrap_or_else(|| {
+                        clock
+                            .now_monotonic_ns()
+                            .0
+                            .saturating_sub(leg1_submit_mono_ns)
+                            / 1_000_000
+                    });
+                    if ack_ms > 0
+                        || fill.filled_qty > Decimal::ZERO
+                        || fill.exchange_order_id.is_some()
+                    {
+                        self.record_execution_arrival_rtt_ms(first_leg, ack_ms as f64);
+                    }
+                }
                 (res, None, now_ms, false)
             };
         let post_fx_sample = live_fx_sample.or_else(|| entry.as_mut().map(|g| &mut *g.sample));
@@ -527,5 +545,48 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         }
         Ok(out)
+    }
+
+    pub(super) fn leg_submit_ack_rtt_ms(&self, leg: LegRole) -> Option<u64> {
+        match leg {
+            LegRole::Primary => self.primary.last_submit_ack_rtt_ms(),
+            LegRole::Hedge => self.hedge.last_submit_ack_rtt_ms(),
+        }
+    }
+
+    pub fn effective_exit_bp_for_regime(&self, now_ms: u64, regime: SessionRegime) -> f64 {
+        let hold = self
+            .core
+            .entry_open_ms()
+            .map_or(0, |o| now_ms.saturating_sub(o));
+        self.cfg.effective_exit_bp_for_regime(hold, regime)
+    }
+
+    pub(super) fn record_hedge_slice_arrival(
+        &mut self,
+        leg: LegRole,
+        purpose: OrderPurpose,
+        fill: &crate::runtime::venue_port::VenueOrderResult,
+        slice_mono_ms: f64,
+        wall_fallback_ms: u64,
+    ) {
+        if matches!(purpose, OrderPurpose::Hedge)
+            && super::super::leg2_guard::is_ioc_arrival_result(fill)
+        {
+            let rtt_ms = if let Some(ack) = self.leg_submit_ack_rtt_ms(leg) {
+                ack as f64
+            } else if slice_mono_ms.is_finite() && slice_mono_ms >= 1.0 {
+                slice_mono_ms
+            } else if wall_fallback_ms > 0 {
+                wall_fallback_ms as f64
+            } else if slice_mono_ms.is_finite() && slice_mono_ms > 0.0 {
+                slice_mono_ms
+            } else {
+                0.0
+            };
+            if rtt_ms > 0.0 || fill.filled_qty > Decimal::ZERO || fill.exchange_order_id.is_some() {
+                self.record_execution_arrival_rtt_ms(leg, rtt_ms);
+            }
+        }
     }
 }

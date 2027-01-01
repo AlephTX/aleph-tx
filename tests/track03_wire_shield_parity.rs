@@ -106,15 +106,21 @@ fn l1_collapse_rejects_dust_thinning_and_forbids_zero_print_surge() {
     });
     let mut anchor = RefWindowAnchor::new();
     let _ = anchor
-        .observe(1_000, 99.99, 100.01, 100.0, 100.0, &shield.cfg())
+        .observe(1_000, 99.99, 100.04, 100.0, 100.0, &shield.cfg())
         .unwrap();
+    // Same-level 0.01% dust thinning (bid stays 99.99, size 100.0 -> 99.99) must not collapse.
     let dust = anchor
-        .observe(1_010, 99.98, 100.00, 99.99, 100.0, &shield.cfg())
+        .observe(1_010, 99.99, 100.00, 99.99, 100.0, &shield.cfg())
         .unwrap();
     assert!(
         !dust.bid_l1_collapsed,
         "0.01% dust thinning must not trigger 40% collapse"
     );
+    // Full bid tick wipeout (99.99 -> 99.98) must collapse even with thicker exposed L2.
+    let wiped = anchor
+        .observe(1_020, 99.98, 100.00, 150.0, 100.0, &shield.cfg())
+        .unwrap();
+    assert!(wiped.bid_l1_collapsed);
 
     let surge_shield = LeadVenueCancelShield::new(LeadVenueCancelShieldConfig {
         adverse_move_bps: 1.0,

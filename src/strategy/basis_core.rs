@@ -842,6 +842,8 @@ pub struct BasisMarketContext<'a> {
     pub block_voluntary_exit: bool,
     /// Opt-in saturated-cap opportunity-cost rotation override `(target_exit_bp, force_ioc)`.
     pub rotation_exit_override: Option<crate::strategy::basis_rotation::RotationExitOverride>,
+    /// Stateless per-tick voluntary exit threshold override (e.g. band-aware exit taper).
+    pub exit_bp_override: Option<f64>,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -1269,6 +1271,10 @@ impl BasisCoreEngine {
     pub fn last_kalman_snapshot(&self) -> Option<KalmanBasisSnapshot> {
         self.last_kalman_snapshot
     }
+
+    pub fn kalman_filter(&self) -> Option<&KalmanBasisFilter> {
+        self.kalman.as_ref()
+    }
     /// Reconcile authoritative positions from both venues after dispatch or on startup.
     pub fn reconcile_positions(
         &mut self,
@@ -1453,6 +1459,10 @@ impl BasisCoreEngine {
                 ),
             };
 
+        let eff_band_exit_bp = ctx
+            .exit_bp_override
+            .filter(|v| v.is_finite())
+            .unwrap_or(eff_band_exit_bp);
         self.last_eff_slippage_bps = eff_slippage_bps;
         let bbo_quotes_ordered =
             ctx.quote_block_reason.is_none() || ctx.exit_refresh_quotes_ordered;

@@ -472,6 +472,20 @@ fn revalidate_newer_fast_books(
     if fresh_arb.scaled_qty < plan.qty {
         return Some("pre_dispatch_thin_entry_book");
     }
+    // 5. When `leg2_entry_slip_reserve_bps` is active, re-verify the net entry floor against the
+    //    fresh Leg-2 SHM book & fresh FX scale so pre-send Leg-2 drift or FX depeg fails closed.
+    if cfg.entry_wire_covers_second_book_ref(
+        plan.first_leg,
+        plan.first_buy,
+        action_primary_scale,
+        plan.first_wire_px,
+        plan.second_wire_px,
+        eff_second_raw,
+        plan.qty,
+    ) != Some(true)
+    {
+        return Some("entry_net_edge_floor");
+    }
     None
 }
 

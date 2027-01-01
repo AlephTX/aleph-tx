@@ -146,7 +146,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
     }
 
-    pub(in super::super) fn quantize_leg_limit_price(
+    pub(crate) fn quantize_leg_limit_price(
         &self,
         leg: LegRole,
         raw_px: Decimal,
@@ -495,6 +495,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             } else {
                 sample_now().max(last_ms)
             };
+            let slice_started = std::time::Instant::now();
             let res = self
                 .dispatch_leg_with_urgency(
                     leg,
@@ -509,6 +510,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     super::entry::DispatchGate::None,
                 )
                 .await;
+            let slice_mono_ms = slice_started.elapsed().as_secs_f64() * 1_000.0;
             let post_ms = sample_now().max(slice_dispatch_ms);
             last_ms = post_ms;
             let fill = match res {
@@ -526,6 +528,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     post_ms,
                 });
             }
+            self.record_hedge_slice_arrival(
+                leg,
+                purpose,
+                &fill,
+                slice_mono_ms,
+                post_ms.saturating_sub(slice_dispatch_ms),
+            );
             if fill.filled_qty > Decimal::ZERO {
                 slices.push((
                     fill.exchange_order_id.clone(),

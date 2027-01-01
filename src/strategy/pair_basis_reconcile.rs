@@ -355,8 +355,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         }
         let live_touch = if second_buy { cand.ask_px } else { cand.bid_px };
-        let fresh_slip_px =
-            protective_unwind_price(&cand, second_buy, self.cfg.slippage_bps).ok()?;
+        let slip_bps = self
+            .cfg
+            .effective_slippage_bps_for_regime(self.cfg.session_regime_at(post_leg1_ms));
+        let fresh_slip_px = protective_unwind_price(&cand, second_buy, slip_bps).ok()?;
         let favorable = if second_buy {
             fresh_slip_px <= second_px
         } else {

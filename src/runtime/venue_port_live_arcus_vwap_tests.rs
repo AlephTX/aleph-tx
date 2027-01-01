@@ -92,6 +92,7 @@ fn live_arcus_port(address: &str, url: String) -> ArcusLivePort {
         conflicts: Default::default(),
         passive_witness: None,
         meta: super::super::meta::VenueMetaHandle::empty("TEST-USD", "arcus"),
+        last_submit_ack_rtt_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
     }
 }
 
@@ -711,6 +712,18 @@ async fn reduction_needs_matching_terminal_and_stops_on_rate_limit_or_deadline()
         );
         assert_eq!(calls.load(Ordering::SeqCst), count);
     }
+}
+
+#[test]
+fn live_venue_port_delegates_arcus_submit_ack_rtt_ms() {
+    let port = live_arcus_port(
+        "0x0000000000000000000000000000000000000001",
+        "http://127.0.0.1:1".into(),
+    );
+    port.last_submit_ack_rtt_ms
+        .store(47, std::sync::atomic::Ordering::Release);
+    let live = crate::runtime::venue_port::live::LiveVenuePort::Arcus(port);
+    assert_eq!(live.last_submit_ack_rtt_ms(), Some(47));
 }
 
 #[path = "venue_port_live_arcus_receipt_tests.rs"]

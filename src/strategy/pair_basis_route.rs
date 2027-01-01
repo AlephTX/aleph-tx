@@ -4,7 +4,6 @@ use super::{
     VenuePort,
 };
 use crate::runtime::venue_port::LegRole;
-use crate::strategy::basis_core::{quantize_shared_step_qty, shared_step_lcm};
 use crate::strategy::rwa_calendar::{live_rwa_session_regime_at, utc_ms_to_et_date_minute};
 use chrono::Datelike;
 use rust_decimal::Decimal;
@@ -498,48 +497,152 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             primary_native_limit,
             hedge_native_limit,
         };
+        let second_leg = first_leg.other();
+        let (
+            first_buy,
+            second_buy,
+            first_step,
+            second_step,
+            first_book,
+            second_book,
+            second_static,
+        ) = match first_leg {
+            LegRole::Primary => (
+                direction_primary_buy,
+                !direction_primary_buy,
+                self.cfg.primary.step_size,
+                self.cfg.hedge.step_size,
+                primary_book,
+                hedge_book,
+                hedge_native_limit,
+            ),
+            LegRole::Hedge => (
+                !direction_primary_buy,
+                direction_primary_buy,
+                self.cfg.hedge.step_size,
+                self.cfg.primary.step_size,
+                hedge_book,
+                primary_book,
+                primary_native_limit,
+            ),
+        };
+        let (first_eff_receipt_ms, second_eff_receipt_ms) = match first_leg {
+            LegRole::Primary => (
+                admission.primary_effective_receipt_ms.unwrap_or(0),
+                admission.hedge_effective_receipt_ms.unwrap_or(0),
+            ),
+            LegRole::Hedge => (
+                admission.hedge_effective_receipt_ms.unwrap_or(0),
+                admission.primary_effective_receipt_ms.unwrap_or(0),
+            ),
+        };
+        let first_levels = if first_buy {
+            first_book.asks.len()
+        } else {
+            first_book.bids.len()
+        };
+        let second_levels = if second_buy {
+            second_book.asks.len()
+        } else {
+            second_book.bids.len()
+        };
+        let second_visible_qty = self
+            .quantize_leg_limit_price(second_leg, second_static, second_buy)
+            .map_or(Decimal::ZERO, |wire_px| {
+                second_book.visible_size_within_limit(second_buy, wire_px)
+            });
+        let mut plan_qty = qty;
+        let mut leg2_block_reason: Option<&'static str> = None;
+        if !reduce_only && self.cfg.leg2_liquidity_guard.enabled {
+            let guard = self.cfg.leg2_liquidity_guard;
+            let is_equity_pair = self.cfg.primary.asset_class.eq_ignore_ascii_case("equity")
+                || self.cfg.hedge.asset_class.eq_ignore_ascii_case("equity");
+            if is_equity_pair
+                && super::super::leg2_guard::is_in_rth_open_blackout(
+                    now_ms,
+                    guard.rth_open_blackout_ms,
+                )
+            {
+                leg2_block_reason = Some("rth_open_blackout");
+            } else if self.leg2_jump_tracker.exceeds_bps(
+                now_ms,
+                guard.jump_window_ms,
+                guard.max_leg2_abs_move_bps,
+            ) {
+                leg2_block_reason = Some("leg2_jump_velocity");
+            } else if let Some(stale) = super::super::leg2_guard::leg2_entry_staleness_block(
+                &guard,
+                now_ms,
+                second_eff_receipt_ms,
+                second_book.source_ms,
+                self.cfg.max_venue_clock_skew_ms,
+            ) {
+                leg2_block_reason = Some(stale);
+            } else if let Some(req_ratio) = guard.effective_coverage_ratio(second_levels) {
+                let safe_qty = self
+                    .cfg
+                    .safe_leg2_guarded_qty(second_visible_qty, req_ratio);
+                if safe_qty <= self.dust_qty {
+                    leg2_block_reason = Some("thin_leg2_entry_book");
+                } else {
+                    plan_qty = plan_qty.min(safe_qty);
+                }
+            } else {
+                leg2_block_reason = Some("leg2_l1_only_blocked");
+            }
+        }
         let bounded_entry = !reduce_only && self.cfg.leg1_edge_bounded_min_net_bps.is_some();
         let limits = if bounded_entry {
-            self.cfg.bounded_entry_limits(context, |leg, px, buy| {
-                self.quantize_leg_limit_price(leg, px, buy)
-            })
+            self.cfg
+                .bounded_entry_limits_with_l1_fallback(
+                    context,
+                    second_book,
+                    plan_qty,
+                    |leg, px, buy| self.quantize_leg_limit_price(leg, px, buy),
+                )
+                .and_then(|(p, h, q)| {
+                    if q < plan_qty
+                        && !self.core.entry_qty_ok(
+                            q,
+                            (eval_primary, hedge_book),
+                            direction_primary_buy,
+                            (p * primary_price_scale, h),
+                        )
+                    {
+                        return None;
+                    }
+                    plan_qty = q;
+                    Some((p, h))
+                })
         } else {
             Some(self.cfg.bound_pair_limits(context))
         };
         // Keep the original prices solely for diagnostics when the floor rejects the plan.
         let (primary_limit_px, hedge_limit_px) =
             limits.unwrap_or((primary_native_limit, hedge_native_limit));
-        let (
-            first_buy,
-            first_px,
-            first_step,
-            second_buy,
-            second_px,
-            second_step,
-            first_book,
-            second_book,
-        ) = match first_leg {
-            LegRole::Primary => (
-                direction_primary_buy,
-                primary_limit_px,
-                self.cfg.primary.step_size,
-                !direction_primary_buy,
-                hedge_limit_px,
-                self.cfg.hedge.step_size,
-                primary_book,
-                hedge_book,
-            ),
-            LegRole::Hedge => (
-                !direction_primary_buy,
-                hedge_limit_px,
-                self.cfg.hedge.step_size,
-                direction_primary_buy,
-                primary_limit_px,
-                self.cfg.primary.step_size,
-                hedge_book,
-                primary_book,
-            ),
+        let (first_px, second_px) = match first_leg {
+            LegRole::Primary => (primary_limit_px, hedge_limit_px),
+            LegRole::Hedge => (hedge_limit_px, primary_limit_px),
         };
+        let (sizing_primary, sizing_hedge) = if bounded_entry {
+            (primary_limit_px, hedge_limit_px)
+        } else {
+            (primary_native_limit, hedge_native_limit)
+        };
+        let eval_primary_limit = sizing_primary * primary_price_scale;
+        if !reduce_only
+            && leg2_block_reason.is_none()
+            && limits.is_some()
+            && plan_qty < qty
+            && !self.core.entry_qty_ok(
+                plan_qty,
+                (eval_primary, hedge_book),
+                direction_primary_buy,
+                (eval_primary_limit, sizing_hedge),
+            )
+        {
+            leg2_block_reason = Some("thin_leg2_entry_book");
+        }
         let force_ioc_reason = self.core_voluntary_force_ioc_reason(reduce_only, timed_out);
         let passive_eligible = force_ioc_reason.is_none()
             && metrics::is_passive_leg1_exit_eligible(&self.cfg, reduce_only, timed_out, regime);
@@ -569,117 +672,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 regime,
                 self.observed_arrival_ms(),
             );
-        let second_leg = first_leg.other();
-        let (first_eff_receipt_ms, second_eff_receipt_ms) = match first_leg {
-            LegRole::Primary => (
-                admission.primary_effective_receipt_ms.unwrap_or(0),
-                admission.hedge_effective_receipt_ms.unwrap_or(0),
-            ),
-            LegRole::Hedge => (
-                admission.hedge_effective_receipt_ms.unwrap_or(0),
-                admission.primary_effective_receipt_ms.unwrap_or(0),
-            ),
-        };
-        let first_levels = if first_buy {
-            first_book.asks.len()
-        } else {
-            first_book.bids.len()
-        };
-        let second_levels = if second_buy {
-            second_book.asks.len()
-        } else {
-            second_book.bids.len()
-        };
-        let second_visible_qty = self
-            .quantize_leg_limit_price(second_leg, second_px, second_buy)
-            .map_or(Decimal::ZERO, |wire_px| {
-                second_book.visible_size_within_limit(second_buy, wire_px)
-            });
-        let (sizing_primary, sizing_hedge) = if bounded_entry {
-            (primary_limit_px, hedge_limit_px)
-        } else {
-            (primary_native_limit, hedge_native_limit)
-        };
-        let eval_primary_limit = sizing_primary * primary_price_scale;
-        let mut plan_qty = qty;
-        let mut leg2_block_reason: Option<&'static str> = None;
-        if !reduce_only && self.cfg.leg2_liquidity_guard.enabled {
-            let guard = self.cfg.leg2_liquidity_guard;
-            let is_equity_pair = self.cfg.primary.asset_class.eq_ignore_ascii_case("equity")
-                || self.cfg.hedge.asset_class.eq_ignore_ascii_case("equity");
-            if is_equity_pair
-                && super::super::leg2_guard::is_in_rth_open_blackout(
-                    now_ms,
-                    guard.rth_open_blackout_ms,
-                )
-            {
-                leg2_block_reason = Some("rth_open_blackout");
-            } else if self.leg2_jump_tracker.exceeds_bps(
-                now_ms,
-                guard.jump_window_ms,
-                guard.max_leg2_abs_move_bps,
-            ) {
-                leg2_block_reason = Some("leg2_jump_velocity");
-            } else if let Some(stale) = super::super::leg2_guard::leg2_entry_staleness_block(
-                &guard,
-                now_ms,
-                second_eff_receipt_ms,
-                second_book.source_ms,
-                self.cfg.max_venue_clock_skew_ms,
-            ) {
-                leg2_block_reason = Some(stale);
-            } else if let Some(req_ratio) = guard.effective_coverage_ratio(second_levels) {
-                let ratio_dec = Decimal::from_f64_retain(req_ratio);
-                let safe_qty = ratio_dec
-                    .filter(|r| *r >= Decimal::ONE)
-                    .and_then(|r| {
-                        let raw_safe = second_visible_qty.checked_div(r)?;
-                        if raw_safe <= Decimal::ZERO {
-                            return Some(Decimal::ZERO);
-                        }
-                        let mut q = quantize_shared_step_qty(
-                            raw_safe,
-                            self.cfg.primary.step_size,
-                            self.cfg.hedge.step_size,
-                        )
-                        .ok()?;
-                        // Ensure exact conservative coverage (`q * r <= second_visible_qty`)
-                        // even under repeating Decimal division (e.g. `1 / 3`).
-                        if q > Decimal::ZERO
-                            && q.checked_mul(r)
-                                .is_none_or(|need| need > second_visible_qty)
-                        {
-                            let step = shared_step_lcm(
-                                self.cfg.primary.step_size,
-                                self.cfg.hedge.step_size,
-                            )
-                            .ok()?;
-                            q = (q - step).max(Decimal::ZERO);
-                        }
-                        Some(q)
-                    })
-                    .unwrap_or(Decimal::ZERO);
-                if safe_qty <= self.dust_qty {
-                    leg2_block_reason = Some("thin_leg2_entry_book");
-                } else {
-                    let cand_qty = plan_qty.min(safe_qty);
-                    if cand_qty < qty
-                        && !self.core.entry_qty_ok(
-                            cand_qty,
-                            (eval_primary, hedge_book),
-                            direction_primary_buy,
-                            (eval_primary_limit, sizing_hedge),
-                        )
-                    {
-                        leg2_block_reason = Some("thin_leg2_entry_book");
-                    } else {
-                        plan_qty = cand_qty;
-                    }
-                }
-            } else {
-                leg2_block_reason = Some("leg2_l1_only_blocked");
-            }
-        }
         let mk_args = |wire_px: Decimal| ForeseeablePairArgs {
             first_leg,
             first_buy,

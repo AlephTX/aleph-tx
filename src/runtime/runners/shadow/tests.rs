@@ -770,16 +770,16 @@ mode = "passive_inventory_cycle"
             r#"{{"kind":"track3_bbo","symbol_id":1006,"now_ms":{t0},"bid":99.95,"ask":100.05,"bid_sz":50.0,"ask_sz":50.0,"recv_ms":{t0}}}"#
         ),
         format!(
-            r#"{{"kind":"track3_ref","symbol_id":1006,"exchange_id":7,"now_ms":{t0},"bid":99.99,"ask":100.01,"bid_sz":10.0,"ask_sz":10.0,"recv_ms":{t0}}}"#
+            r#"{{"kind":"track3_ref","symbol_id":1006,"exchange_id":7,"now_ms":{t0},"bid":99.99,"ask":100.04,"bid_sz":10.0,"ask_sz":10.0,"recv_ms":{t0}}}"#
         ),
         format!(
             r#"{{"kind":"track3_print","symbol_id":1006,"exchange_id":7,"now_ms":{},"price":99.99,"size":10.0,"is_buy_aggressor":false,"recv_ms":{}}}"#,
             t0 + 10,
             t0 + 10
         ),
-        // Thickening bid_sz prevents L1 collapse, so only routed lead_sweep_tracker triggers cancel.
+        // Ask-only tightening keeps bid L1 intact, so only routed lead_sweep_tracker triggers cancel.
         format!(
-            r#"{{"kind":"track3_ref","symbol_id":1006,"exchange_id":7,"now_ms":{},"bid":99.96,"ask":99.995,"bid_sz":50.0,"ask_sz":10.0,"recv_ms":{}}}"#,
+            r#"{{"kind":"track3_ref","symbol_id":1006,"exchange_id":7,"now_ms":{},"bid":99.99,"ask":99.995,"bid_sz":10.0,"ask_sz":10.0,"recv_ms":{}}}"#,
             t0 + 20,
             t0 + 20
         ),

@@ -251,6 +251,7 @@ fn sim_slot(
         shm_bbo_path: None,
         shm_depth_path: None,
         leg1_edge_bounded_min_net_bps: None,
+        leg2_entry_slip_reserve_bps: None,
         passive_exit_wait_ms: 0,
         non_blocking_passive_supervision: false,
         passive_exit_improve_inside_spread: false,
@@ -270,6 +271,8 @@ fn sim_slot(
         max_incomplete_cash_cycles: 3,
         base_imr_fraction: None,
         off_hours_imr_multiplier: None,
+        session_bands: None,
+        kalman_basis: None,
     };
     let p = SimVenuePort::new(primary, 100.0).unwrap();
     let h = SimVenuePort::new(hedge, 100.0).unwrap();

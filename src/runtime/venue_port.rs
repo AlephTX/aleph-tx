@@ -648,21 +648,22 @@ pub trait VenuePort: Send + Sync {
         (q > Decimal::ZERO).then_some(q)
     }
 
-    /// True when this port owns a local/SHM fast book feed whose staleness should fail-closed
-    /// during tight passive supervision loops rather than falling back to repeated REST book polls.
+    /// True when this port owns a local/SHM fast book feed (fail-closed in passive supervision).
     fn has_fast_book_feed(&self) -> bool {
         false
     }
 
-    /// Non-blocking local/SHM book read at `now_ms` (zero HTTP calls).
-    /// Returns `None` when no local feed exists or the local feed is stale at `now_ms`.
+    /// Non-blocking local/SHM book read at `now_ms` (`None` if missing or stale; zero HTTP).
     fn try_read_fast_book(&self, _now_ms: u64) -> Option<NormalizedLegBook> {
         None
     }
 
+    /// Optional monotonic order-placement ACK RTT (ms), excluding post-placement receipt polling.
+    fn last_submit_ack_rtt_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// Zero-network opportunistic book read for non-target legs during confirmed residual rescue.
-    /// Live ports inherit `try_read_fast_book` (never initiating or aborting HTTP requests);
-    /// in-memory simulators may return their loaded book without waiting.
     fn try_read_local_book_nonblocking(&self, now_ms: u64) -> Option<NormalizedLegBook> {
         self.try_read_fast_book(now_ms)
     }

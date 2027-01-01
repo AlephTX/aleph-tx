@@ -1664,7 +1664,6 @@ impl ArcusRhTurnoverEngine {
                 }
             }
         }
-        // Any remaining residual creates/merges a same-side open lot.
         if qty > 1e-12 {
             for lot in &mut self.open_lots {
                 if !lot.occupied {
@@ -1676,6 +1675,17 @@ impl ArcusRhTurnoverEngine {
                     };
                     return;
                 }
+            }
+            if let Some(last) = self
+                .open_lots
+                .iter_mut()
+                .rev()
+                .find(|l| l.occupied && l.side == side)
+            {
+                let total_qty = last.qty + qty;
+                last.px = ((last.qty * last.px + qty * px) / total_qty)
+                    .clamp(last.px.min(px), last.px.max(px));
+                last.qty = total_qty;
             }
         }
     }
@@ -4580,7 +4590,7 @@ mod tests {
     use super::*;
     use crate::execution::ExecutionJournal;
 
-    fn test_cfg() -> ArcusRhTurnoverConfig {
+    pub(super) fn test_cfg() -> ArcusRhTurnoverConfig {
         ArcusRhTurnoverConfig {
             symbol: "NVDA".to_owned(),
             arcus_symbol: "NVDA-USD".to_owned(),
@@ -4608,7 +4618,7 @@ mod tests {
         }
     }
 
-    fn book(bid: f64, ask: f64, sz: f64, ts: u64) -> VenueBook {
+    pub(super) fn book(bid: f64, ask: f64, sz: f64, ts: u64) -> VenueBook {
         VenueBook {
             bid_px: bid,
             ask_px: ask,
@@ -6138,84 +6148,8 @@ mod tests {
         assert!(oms.is_empty());
         assert_eq!(oms.total_reserved_qty(), Decimal::ZERO);
     }
-
-    #[test]
-    fn live_0ms_and_replay_330ms_hedge_dispatch_delays_are_separated() {
-        let mut cfg = test_cfg();
-        assert_eq!(cfg.live_hedge_dispatch_delay_ms, 0);
-        assert_eq!(cfg.effective_replay_hedge_delay_ms(), 330);
-
-        // Even if rh_speedbump_ms / submit_rtt_ms are 0 and replay_hedge_delay_ms is 330,
-        // live mode dispatches immediately at 0 ms (including orphan retries).
-        cfg.rh_speedbump_ms = 0;
-        cfg.submit_rtt_ms = 0;
-        cfg.replay_hedge_delay_ms = Some(330);
-        assert!(cfg.validate().is_ok());
-
-        let mut live_eng = ArcusRhTurnoverEngine::new_live(cfg.clone()).unwrap();
-        assert_eq!(live_eng.effective_pre_send_hedge_delay_ms(), 0);
-        live_eng
-            .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 100.0)
-            .unwrap();
-        let d_live = live_eng
-            .on_book(
-                1_000,
-                book(99.98, 100.02, 5.0, 1_000),
-                book(99.99, 100.01, 5.0, 1_000),
-            )
-            .unwrap()
-            .hedge_dispatch
-            .expect("live mode must dispatch at 0 ms");
-        // Failed IOC retry also re-queues at 0 ms in live mode.
-        live_eng
-            .on_hedge_complete(1_010, d_live.hedge_id, 0.0, 0.0, true)
-            .unwrap();
-        assert!(
-            live_eng
-                .on_book(
-                    1_010,
-                    book(99.98, 100.02, 5.0, 1_010),
-                    book(99.99, 100.01, 5.0, 1_010),
-                )
-                .unwrap()
-                .hedge_dispatch
-                .is_some(),
-            "live orphan retry must not sleep 330 ms"
-        );
-
-        // Offline replay mode preserves exact 330 ms pre-send hedge delay.
-        let mut replay_eng = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
-        assert_eq!(replay_eng.effective_pre_send_hedge_delay_ms(), 330);
-        replay_eng
-            .on_passive_fill(1_000, OrderSide::Buy, None, 1.0, 100.0)
-            .unwrap();
-        assert!(
-            replay_eng
-                .on_book(
-                    1_329,
-                    book(99.98, 100.02, 5.0, 1_329),
-                    book(99.99, 100.01, 5.0, 1_329),
-                )
-                .unwrap()
-                .hedge_dispatch
-                .is_none(),
-            "replay must hold hedge before +330 ms"
-        );
-        assert!(
-            replay_eng
-                .on_book(
-                    1_330,
-                    book(99.98, 100.02, 5.0, 1_330),
-                    book(99.99, 100.01, 5.0, 1_330),
-                )
-                .unwrap()
-                .hedge_dispatch
-                .is_some(),
-            "replay must dispatch hedge at +330 ms"
-        );
-
-        // Replay 0 ms override is still rejected by config validation.
-        cfg.replay_hedge_delay_ms = Some(0);
-        assert!(cfg.validate().is_err());
-    }
 }
+
+#[cfg(test)]
+#[path = "arcus_rh_turnover/m49_fifo_tests.rs"]
+mod m49_fifo_tests;

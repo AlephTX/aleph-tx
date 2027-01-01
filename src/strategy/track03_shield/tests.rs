@@ -398,7 +398,7 @@ fn multi_ref_static_basis_produces_zero_ping_pong_and_sliced_drop_fires() {
         "static cross-venue basis must produce 0 ping-pong cancels"
     );
 
-    // Benign 1-tick step down where bid size thickens (10 -> 20, ask > prev_bid) does NOT mark L1 collapse.
+    // Small 0.5 bps tick step stays below adverse_move_bps=1.5 bps threshold (no cancel).
     let _ = sess.on_reference_touch(
         1006,
         7,
@@ -468,27 +468,47 @@ fn multi_ref_static_basis_produces_zero_ping_pong_and_sliced_drop_fires() {
         t0,
         Track03Touch {
             bid: 99.99,
-            ask: 100.01,
+            ask: 100.04,
             bid_sz: 10.0,
             ask_sz: 10.0,
             recv_ms: t0,
         },
     );
     assert!(sess2.on_reference_trade_print(1006, 7, t0 + 10, 99.99, 10.0, false));
-    // Thickening bid size (non-collapsed L1) still triggers cancel thanks to lead_sweep_tracker burst!
+    // Ask-only spread tightening keeps bid L1 intact (bid==prev_bid, bid_sz unchanged -> non-collapsed),
+    // isolating lead_sweep_tracker burst as the sole cancel trigger!
     let _ = sess2.on_reference_touch(
         1006,
         7,
         t0 + 20,
         Track03Touch {
-            bid: 99.96,
+            bid: 99.99,
             ask: 99.995,
-            bid_sz: 50.0,
+            bid_sz: 10.0,
             ask_sz: 10.0,
             recv_ms: t0 + 20,
         },
     );
     assert!(sess2.report().lead_shield_cancels >= 1);
+}
+
+#[test]
+fn full_l1_tick_wipeout_marks_collapse_even_with_thicker_l2_and_guards_tick0() {
+    let cfg = LeadVenueCancelShieldConfig::default();
+    let mut a = RefWindowAnchor::default();
+    let obs0 = a.observe(1_000, 100.00, 100.04, 10.0, 10.0, &cfg).unwrap();
+    assert!(!obs0.bid_l1_collapsed && !obs0.ask_l1_collapsed);
+    // Ask-only tightening (bid unchanged, bid_sz intact) must NOT mark bid L1 collapse.
+    let obs1 = a.observe(1_010, 100.00, 100.01, 10.0, 10.0, &cfg).unwrap();
+    assert!(!obs1.bid_l1_collapsed && !obs1.ask_l1_collapsed);
+    // Full bid tick wipeout (bid < prev_bid, ask > prev_bid) with 5x thicker L2 MUST collapse!
+    let obs2 = a.observe(1_020, 99.99, 100.01, 50.0, 10.0, &cfg).unwrap();
+    assert!(obs2.bid_l1_collapsed && !obs2.ask_l1_collapsed);
+    // Symmetric full ask tick wipeout (ask > prev_ask, bid < prev_ask) with 5x thicker L2 MUST collapse!
+    let mut a2 = RefWindowAnchor::default();
+    let _ = a2.observe(1_000, 99.99, 100.01, 10.0, 10.0, &cfg).unwrap();
+    let obs3 = a2.observe(1_020, 99.99, 100.02, 10.0, 50.0, &cfg).unwrap();
+    assert!(obs3.ask_l1_collapsed && !obs3.bid_l1_collapsed);
 }
 
 #[test]

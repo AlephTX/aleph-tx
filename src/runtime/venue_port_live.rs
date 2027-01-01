@@ -658,6 +658,15 @@ impl VenuePort for LiveVenuePort {
             Self::Lighter(p) => p.try_read_oracle_sample(now_ms),
         }
     }
+
+    fn last_submit_ack_rtt_ms(&self) -> Option<u64> {
+        match self {
+            Self::Arcus(p) => p.last_submit_ack_rtt_ms(),
+            Self::Hyperliquid(p) => p.last_submit_ack_rtt_ms(),
+            Self::Bulk(p) => p.last_submit_ack_rtt_ms(),
+            Self::Lighter(p) => p.last_submit_ack_rtt_ms(),
+        }
+    }
 }
 
 /// Construct the appropriate live [`LiveVenuePort`] for any supported [`VenueKind`].

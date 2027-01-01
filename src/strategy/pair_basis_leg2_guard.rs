@@ -152,6 +152,226 @@ impl ArrivalLatencyEwma {
     }
 }
 
+/// Strictly causal per-leg estimated one-way IOC arrival tracker (`0.5 * single_order_rtt_ms`).
+///
+/// Fails closed (`effective_pair_arrival_ms() == None`) until BOTH legs have recorded at least
+/// one venue-acknowledged IOC sample, then reports the bottleneck (`max`) leg so cross-venue
+/// latency asymmetry (e.g. fast Hyperliquid vs slower Arcus) can never mask tail drift.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PairArrivalLatencyTracker {
+    by_leg: [ArrivalLatencyEwma; 2],
+}
+
+impl PairArrivalLatencyTracker {
+    const fn idx(leg: crate::runtime::venue_port::LegRole) -> usize {
+        match leg {
+            crate::runtime::venue_port::LegRole::Primary => 0,
+            crate::runtime::venue_port::LegRole::Hedge => 1,
+        }
+    }
+
+    pub fn record_rtt_ms(&mut self, leg: crate::runtime::venue_port::LegRole, rtt_ms: f64) {
+        if rtt_ms.is_finite() && rtt_ms >= 0.0 {
+            self.by_leg[Self::idx(leg)].record(0.5 * rtt_ms);
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn ewma_ms_for_leg(self, leg: crate::runtime::venue_port::LegRole) -> Option<f64> {
+        self.by_leg[Self::idx(leg)].ewma_ms()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn samples_for_leg(self, leg: crate::runtime::venue_port::LegRole) -> u64 {
+        self.by_leg[Self::idx(leg)].samples()
+    }
+
+    #[must_use]
+    pub fn effective_pair_arrival_ms(self) -> Option<f64> {
+        match (self.by_leg[0].ewma_ms(), self.by_leg[1].ewma_ms()) {
+            (Some(p), Some(h)) => Some(p.max(h)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn total_samples(self) -> u64 {
+        self.by_leg[0]
+            .samples()
+            .saturating_add(self.by_leg[1].samples())
+    }
+}
+
+/// Only venue-acknowledged IOC terminal outcomes contribute to execution arrival latency
+/// (excludes `PostOnly`, pre-match/WAF `Rejected` with no `exchange_order_id`, `UncertainTimeout`, and `Resting`).
+#[must_use]
+pub(crate) fn is_ioc_arrival_result(res: &crate::runtime::venue_port::VenueOrderResult) -> bool {
+    matches!(
+        res.status,
+        crate::runtime::venue_port::VenueOrderStatus::Filled
+            | crate::runtime::venue_port::VenueOrderStatus::PartialFill
+    ) || (res.status == crate::runtime::venue_port::VenueOrderStatus::Rejected
+        && res.exchange_order_id.is_some())
+}
+
+impl super::PairBasisConfig {
+    #[must_use]
+    pub fn is_equity_pair(&self) -> bool {
+        self.primary.asset_class.eq_ignore_ascii_case("equity")
+            && self.hedge.asset_class.eq_ignore_ascii_case("equity")
+    }
+
+    #[must_use]
+    pub fn session_regime_at(&self, now_ms: u64) -> crate::strategy::kalman_basis::SessionRegime {
+        crate::strategy::rwa_calendar::live_pair_session_regime_at(now_ms, self.is_equity_pair())
+    }
+
+    /// Unified effective max hold horizon (ms), honoring `kalman_basis.max_hold_ms_cap` when set.
+    #[must_use]
+    pub fn effective_max_hold_ms(&self) -> u64 {
+        self.max_hold_ms
+            .min(self.kalman_basis.map_or(u64::MAX, |k| k.max_hold_ms_cap))
+    }
+
+    #[must_use]
+    pub fn max_effective_slippage_bps(&self) -> f64 {
+        match self.session_bands {
+            Some(b) if b.enabled => self
+                .slippage_bps
+                .max(b.us_rth.slippage_bps)
+                .max(b.non_rth.slippage_bps),
+            _ => self.slippage_bps,
+        }
+    }
+
+    #[must_use]
+    pub fn effective_slippage_bps_for_regime(
+        &self,
+        regime: crate::strategy::kalman_basis::SessionRegime,
+    ) -> f64 {
+        match self.session_bands {
+            Some(b) if b.enabled => b.active_band(regime).slippage_bps,
+            _ => self.slippage_bps,
+        }
+    }
+
+    #[must_use]
+    pub fn effective_entry_bp_for_regime(
+        &self,
+        regime: crate::strategy::kalman_basis::SessionRegime,
+    ) -> f64 {
+        match self.session_bands {
+            Some(b) if b.enabled => b.active_band(regime).entry_bp,
+            _ => self.entry_bp,
+        }
+    }
+
+    #[must_use]
+    pub fn effective_max_entry_bp_for_regime(
+        &self,
+        regime: crate::strategy::kalman_basis::SessionRegime,
+    ) -> f64 {
+        match self.session_bands {
+            Some(b) if b.enabled => b.active_band(regime).max_entry_bp,
+            _ => self.max_entry_bp,
+        }
+    }
+
+    #[must_use]
+    pub fn effective_band_exit_bp_for_regime(
+        &self,
+        regime: crate::strategy::kalman_basis::SessionRegime,
+    ) -> f64 {
+        match self.session_bands {
+            Some(b) if b.enabled => b.active_band(regime).exit_bp,
+            _ => self.exit_bp,
+        }
+    }
+
+    /// Compute the effective exit hurdle (bps) for `hold_ms` under `regime`, composing active
+    /// `session_bands` exit hurdle, `exit_taper_*`, and `kalman_basis.max_hold_ms_cap`.
+    #[must_use]
+    pub fn effective_exit_bp_for_regime(
+        &self,
+        hold_ms: u64,
+        regime: crate::strategy::kalman_basis::SessionRegime,
+    ) -> f64 {
+        let base_exit = self.effective_band_exit_bp_for_regime(regime);
+        let (Some(start_ms), Some(floor_bp)) = (self.exit_taper_start_ms, self.exit_taper_floor_bp)
+        else {
+            return base_exit;
+        };
+        if !floor_bp.is_finite() || hold_ms <= start_ms {
+            return base_exit;
+        }
+        let eff_floor = floor_bp.min(base_exit);
+        let eff_max = self.effective_max_hold_ms();
+        if eff_max <= start_ms {
+            return eff_floor;
+        }
+        let frac = ((hold_ms - start_ms) as f64 / (eff_max - start_ms) as f64).clamp(0.0, 1.0);
+        base_exit + frac * (eff_floor - base_exit)
+    }
+}
+
+/// Pure zero-alloc preview of whether Tick `T`'s fresh mid-basis clears `BasisCoreEngine`'s
+/// Kalman entry filter without mutating filter state (eliminates 1-tick ranking lag).
+#[must_use]
+pub(crate) fn preview_kalman_entry_allowed(
+    core: &crate::strategy::basis_core::BasisCoreEngine,
+    now_ms: u64,
+    basis_bps: f64,
+    combined_spread_bps: f64,
+    regime: crate::strategy::kalman_basis::SessionRegime,
+    dir_primary_buy: bool,
+) -> bool {
+    let Some(k) = core.kalman_filter() else {
+        return true;
+    };
+    let Some(prev_snap) = core.last_kalman_snapshot() else {
+        return false;
+    };
+    if !prev_snap.valid_observation
+        || prev_snap.stationarity != crate::strategy::kalman_basis::StationarityStatus::Stationary
+    {
+        return false;
+    }
+    let Some(prev_ms) = k.last_ms() else {
+        return false;
+    };
+    let cfg = k.config();
+    if !k.is_initialized()
+        || k.current_regime() != Some(regime)
+        || now_ms < prev_ms
+        || now_ms - prev_ms > cfg.max_gap_ms
+        || !basis_bps.is_finite()
+        || !combined_spread_bps.is_finite()
+        || combined_spread_bps < 0.0
+    {
+        return false;
+    }
+    let obs_r = cfg.r_base_bps2 + cfg.spread_r_coeff * combined_spread_bps * combined_spread_bps;
+    let p_pred = k.variance_p() + cfg.q_per_sec * ((now_ms - prev_ms) as f64 / 1000.0);
+    let denom = p_pred + obs_r;
+    if !obs_r.is_finite()
+        || obs_r <= 0.0
+        || !p_pred.is_finite()
+        || !denom.is_finite()
+        || denom <= 0.0
+    {
+        return false;
+    }
+    let k_gain = (p_pred / denom).clamp(0.0, 1.0);
+    let disloc = basis_bps - (k.alpha_bps() + k_gain * (basis_bps - k.alpha_bps()));
+    let abs_d = disloc.abs();
+    disloc.is_finite()
+        && abs_d >= cfg.min_dislocation_bps
+        && abs_d <= cfg.max_dislocation_bps
+        && ((dir_primary_buy && disloc < 0.0) || (!dir_primary_buy && disloc > 0.0))
+}
+
 impl Default for Leg2LiquidityGuardConfig {
     fn default() -> Self {
         Self {

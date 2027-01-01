@@ -102,6 +102,7 @@ pub(crate) fn test_cfg(
         shm_bbo_path: None,
         shm_depth_path: None,
         leg1_edge_bounded_min_net_bps: None,
+        leg2_entry_slip_reserve_bps: None,
         passive_exit_wait_ms: 0,
         non_blocking_passive_supervision: false,
         passive_exit_improve_inside_spread: false,
@@ -121,6 +122,8 @@ pub(crate) fn test_cfg(
         max_incomplete_cash_cycles: 3,
         base_imr_fraction: None,
         off_hours_imr_multiplier: None,
+        session_bands: None,
+        kalman_basis: None,
     }
 }
 
@@ -297,6 +300,9 @@ pub(crate) trait SimPortDelegate: Send + Sync {
     ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
         self.sim().try_read_oracle_sample(now_ms)
     }
+    fn last_submit_ack_rtt_ms(&self) -> Option<u64> {
+        self.sim().last_submit_ack_rtt_ms()
+    }
 }
 
 #[async_trait]
@@ -440,6 +446,9 @@ impl<T: SimPortDelegate> VenuePort for HookedPort<T> {
         now_ms: u64,
     ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
         self.0.try_read_oracle_sample(now_ms)
+    }
+    fn last_submit_ack_rtt_ms(&self) -> Option<u64> {
+        self.0.last_submit_ack_rtt_ms()
     }
 }
 

@@ -13,9 +13,7 @@ use crate::runtime::pair_basis_portfolio::config::PortfolioFlatRankingMode;
 use crate::runtime::venue_port::{LegRole, VenuePort};
 use crate::strategy::basis_core::exit_sizing::entry_meets_venue_mins;
 use crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps;
-use crate::strategy::basis_core::{
-    NormalizedLegBook, plan_arb, quantize_shared_step_qty, shared_step_lcm,
-};
+use crate::strategy::basis_core::{NormalizedLegBook, plan_arb, quantize_shared_step_qty};
 use crate::strategy::basis_funding_ranking::{
     FundingCarryRankingConfig, apply_funding_carry_to_edge, funding_direction_blackout_blocked,
 };
@@ -165,7 +163,7 @@ where
         return None;
     }
     let audit = coord.audit();
-    let eval_p = if audit.requires_cross_stablecoin_peg {
+    let (fx_scales, eval_p_owned) = if audit.requires_cross_stablecoin_peg {
         let fx = fx_provider(&audit.primary_settlement, &audit.hedge_settlement, now_ms);
         let resolved = cfg.resolve_fx(true, fx, now_ms).ok()?;
         if resolved.entry_block_reason.is_some() || resolved.parity_fallback {
@@ -175,10 +173,11 @@ where
         if core_cfg.book_problem(now_ms, &scaled, &h_book).is_some() {
             return None;
         }
-        scaled
+        (resolved.scales, Some(scaled))
     } else {
-        p_book
+        (crate::strategy::pair_basis::FxScaleTriple::PARITY, None)
     };
+    let eval_p = eval_p_owned.as_ref().unwrap_or(&p_book);
 
     let (p_bid, p_ask, h_bid, h_ask) = (
         eval_p.bid_px.to_f64()?,
@@ -208,9 +207,14 @@ where
         return None;
     }
 
+    let regime = cfg.session_regime_at(now_ms);
+    let eff_entry_bp = cfg.effective_entry_bp_for_regime(regime);
+    let eff_max_entry_bp = cfg.effective_max_entry_bp_for_regime(regime);
+    let eff_slippage_bps = cfg.effective_slippage_bps_for_regime(regime);
+    let mid_basis_bps = ((0.5 * (p_bid + p_ask)) / (0.5 * (h_bid + h_ask)) - 1.0) * 10_000.0;
     let rt_fee_bps = 2.0 * (cfg.primary.taker_fee_bps + cfg.hedge.taker_fee_bps);
     let spread_surcharge = cfg.spread_cost_entry_coeff.max(0.0) * spread_bps;
-    let req_edge_bp = cfg.entry_bp + rt_fee_bps + spread_surcharge;
+    let req_edge_bp = eff_entry_bp + rt_fee_bps + spread_surcharge;
     let constraints = cfg.to_leg_constraints().ok()?;
     let mut cap_limit_usd = cfg
         .clip_usd
@@ -225,10 +229,8 @@ where
     }
     let cap_usd = decimal_from_pos_f64(cap_limit_usd)?;
     let take_frac_dec = decimal_from_pos_f64(cfg.entry_take_fraction)?;
-    let second_leg = coord.resolved_first_leg().other();
-    let shared_step =
-        shared_step_lcm(constraints.primary_step_size, constraints.hedge_step_size).ok()?;
-
+    let first_leg = coord.resolved_first_leg();
+    let second_leg = first_leg.other();
     let mut best: Option<FastEntryScore> = None;
     for dir_buy in [true, false] {
         if funding_direction_blackout_blocked(
@@ -244,13 +246,17 @@ where
         } else {
             ((p_bid - h_ask) / h_ask) * 10_000.0
         };
-        if !raw_l1.is_finite() || raw_l1 > cfg.max_entry_bp {
+        if !raw_l1.is_finite() || raw_l1 > eff_max_entry_bp {
             continue;
         }
-        let Ok(p_lim) = protective_unwind_price(&eval_p, dir_buy, cfg.slippage_bps) else {
+        let primary_scale = fx_scales.for_primary_side(dir_buy);
+        let Ok(p_native_lim) = protective_unwind_price(&p_book, dir_buy, eff_slippage_bps) else {
             continue;
         };
-        let Ok(h_lim) = protective_unwind_price(&h_book, !dir_buy, cfg.slippage_bps) else {
+        let Some(p_lim) = p_native_lim.checked_mul(primary_scale) else {
+            continue;
+        };
+        let Ok(h_lim) = protective_unwind_price(&h_book, !dir_buy, eff_slippage_bps) else {
             continue;
         };
         let (p_touch, h_touch) = if dir_buy {
@@ -267,21 +273,21 @@ where
         ) else {
             continue;
         };
+        let (raw_sec_book, sec_buy, raw_sec_lim) = match second_leg {
+            LegRole::Primary => (&p_book, dir_buy, p_native_lim),
+            LegRole::Hedge => (&h_book, !dir_buy, h_lim),
+        };
         if cfg.leg2_liquidity_guard.enabled {
-            let (sec_book, sec_buy, sec_lim) = match second_leg {
-                LegRole::Primary => (&eval_p, dir_buy, p_lim),
-                LegRole::Hedge => (&h_book, !dir_buy, h_lim),
-            };
             if coord
-                .leg2_guard_entry_block_reason(now_ms, sec_book)
+                .leg2_guard_entry_block_reason(now_ms, raw_sec_book)
                 .is_some()
             {
                 continue;
             }
             let sec_levels = if sec_buy {
-                sec_book.asks.len()
+                raw_sec_book.asks.len()
             } else {
-                sec_book.bids.len()
+                raw_sec_book.bids.len()
             };
             let Some(req_ratio) = cfg
                 .leg2_liquidity_guard
@@ -289,96 +295,132 @@ where
             else {
                 continue;
             };
-            let Some(ratio_dec) =
-                Decimal::from_f64_retain(req_ratio).filter(|r| *r >= Decimal::ONE)
+            let Some(sec_wire_lim) =
+                coord.quantize_leg_limit_price(second_leg, raw_sec_lim, sec_buy)
             else {
                 continue;
             };
-            let sec_vis = sec_book.visible_size_within_limit(sec_buy, sec_lim);
-            let Some(raw_safe) = sec_vis.checked_div(ratio_dec) else {
-                continue;
-            };
-            let Ok(mut safe_qty) = quantize_shared_step_qty(
-                raw_safe,
-                constraints.primary_step_size,
-                constraints.hedge_step_size,
-            ) else {
-                continue;
-            };
-            if safe_qty > Decimal::ZERO
-                && safe_qty
-                    .checked_mul(ratio_dec)
-                    .is_none_or(|need| need > sec_vis)
-            {
-                safe_qty = (safe_qty - shared_step).max(Decimal::ZERO);
-            }
+            let sec_vis = raw_sec_book.visible_size_within_limit(sec_buy, sec_wire_lim);
+            let safe_qty = cfg.safe_leg2_guarded_qty(sec_vis, req_ratio);
             cap_qty = cap_qty.min(safe_qty);
             if cap_qty <= Decimal::ZERO {
                 continue;
             }
         }
+        let kalman_ok = crate::strategy::pair_basis::preview_kalman_entry_allowed(
+            coord.core(),
+            now_ms,
+            mid_basis_bps,
+            spread_bps,
+            regime,
+            dir_buy,
+        );
 
-        // 1. Prefer the exact profitable executable clip `plan_arb` would submit on this tick.
+        // 1. Prefer the exact profitable executable clip `plan_arb` + `bounded_entry_limits` would submit.
         let mut dir_score: Option<FastEntryScore> = None;
         if let Some(plan) = plan_arb(
-            &eval_p,
+            eval_p,
             &h_book,
             dir_buy,
             req_edge_bp,
             p_lim,
             h_lim,
             cfg.entry_take_fraction,
-        ) && let Ok(plan_qty) = quantize_shared_step_qty(
+        ) && let Ok(init_qty) = quantize_shared_step_qty(
             plan.scaled_qty.min(cap_qty),
             constraints.primary_step_size,
             constraints.hedge_step_size,
-        ) && plan_qty > Decimal::ZERO
-            && entry_meets_venue_mins(
-                plan_qty,
-                &eval_p,
-                &h_book,
-                dir_buy,
-                p_lim,
-                h_lim,
-                &constraints,
-            )
-            && let Some(vwap_raw) =
-                pair_crossing_vwap_edge_bps(&eval_p, &h_book, dir_buy, p_lim, h_lim, plan_qty)
-            && vwap_raw <= cfg.max_entry_bp
-            && vwap_raw >= req_edge_bp
+        ) && init_qty > Decimal::ZERO
         {
-            let net_edge_bp = vwap_raw - rt_fee_bps - spread_surcharge;
-            let (adj_edge_bp, carry_ok) = apply_funding_carry_to_edge(
-                &funding_carry_ranking,
-                net_edge_bp,
-                funding_clock,
-                now_ms,
-                dir_buy,
-                24.0,
-            );
-            if adj_edge_bp.is_finite() {
-                let exec_usd = plan_qty
-                    .checked_mul(p_touch.max(p_lim).max(h_touch.max(h_lim)))
-                    .and_then(|v| v.to_f64())
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(cap_limit_usd);
-                let min_exec_usd = constraints
-                    .min_executable_paired_entry_notional_usd(
-                        &eval_p, &h_book, dir_buy, p_lim, h_lim, None, None,
+            let bounded = if cfg.leg1_edge_bounded_min_net_bps.is_some() {
+                let ctx = crate::strategy::pair_basis::PairLimitContext {
+                    first_leg,
+                    direction_primary_buy: dir_buy,
+                    reduce_only: false,
+                    timed_out: false,
+                    effective_exit_bp: cfg.effective_band_exit_bp_for_regime(regime),
+                    eval_primary: eval_p,
+                    hedge_book: &h_book,
+                    primary_price_scale: primary_scale,
+                    primary_native_limit: p_native_lim,
+                    hedge_native_limit: h_lim,
+                };
+                cfg.bounded_entry_limits_with_l1_fallback(
+                    ctx,
+                    raw_sec_book,
+                    init_qty,
+                    |leg, px, buy| coord.quantize_leg_limit_price(leg, px, buy),
+                )
+                .and_then(|(bp_nat, bh_nat, bq)| {
+                    let bp_eval = bp_nat.checked_mul(primary_scale)?;
+                    let plan2 = plan_arb(
+                        eval_p,
+                        &h_book,
+                        dir_buy,
+                        req_edge_bp,
+                        bp_eval,
+                        bh_nat,
+                        cfg.entry_take_fraction,
+                    )?;
+                    let q2 = quantize_shared_step_qty(
+                        plan2.scaled_qty.min(bq),
+                        constraints.primary_step_size,
+                        constraints.hedge_step_size,
                     )
-                    .unwrap_or(exec_usd)
-                    .min(exec_usd);
-                dir_score = Some(FastEntryScore {
-                    actionable: carry_ok,
-                    net_edge_bp: adj_edge_bp,
-                    executable_notional_usd: exec_usd,
-                    min_executable_notional_usd: min_exec_usd,
-                });
+                    .ok()?;
+                    (q2 > Decimal::ZERO).then_some((bp_eval, bh_nat, q2))
+                })
+            } else {
+                Some((p_lim, h_lim, init_qty))
+            };
+            if let Some((eff_p_lim, eff_h_lim, plan_qty)) = bounded
+                && entry_meets_venue_mins(
+                    plan_qty,
+                    eval_p,
+                    &h_book,
+                    dir_buy,
+                    eff_p_lim,
+                    eff_h_lim,
+                    &constraints,
+                )
+                && let Some(vwap_raw) = pair_crossing_vwap_edge_bps(
+                    eval_p, &h_book, dir_buy, eff_p_lim, eff_h_lim, plan_qty,
+                )
+                && vwap_raw <= eff_max_entry_bp
+                && vwap_raw >= req_edge_bp
+            {
+                let net_edge_bp = vwap_raw - rt_fee_bps - spread_surcharge;
+                let (adj_edge_bp, carry_ok) = apply_funding_carry_to_edge(
+                    &funding_carry_ranking,
+                    net_edge_bp,
+                    funding_clock,
+                    now_ms,
+                    dir_buy,
+                    24.0,
+                );
+                if adj_edge_bp.is_finite() {
+                    let exec_usd = plan_qty
+                        .checked_mul(p_touch.max(eff_p_lim).max(h_touch.max(eff_h_lim)))
+                        .and_then(|v| v.to_f64())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(cap_limit_usd);
+                    let min_exec_usd = constraints
+                        .min_executable_paired_entry_notional_usd(
+                            eval_p, &h_book, dir_buy, eff_p_lim, eff_h_lim, None, None,
+                        )
+                        .unwrap_or(exec_usd)
+                        .min(exec_usd);
+                    dir_score = Some(FastEntryScore {
+                        actionable: carry_ok && kalman_ok,
+                        net_edge_bp: adj_edge_bp,
+                        executable_notional_usd: exec_usd,
+                        min_executable_notional_usd: min_exec_usd,
+                    });
+                }
             }
         }
 
-        // 2. If below `entry_bp`, still rank genuine deep books (meeting venue minimums) by true
-        //    clip-level L2 crossing VWAP while rejecting dust-L1 / corrupt-L2 mirages cleanly.
+        // 2. If below `entry_bp` or floor-rejected, rank deep books as non-actionable (`false`).
         if dir_score.is_none() {
             let p_vis = eval_p.visible_size_within_limit(dir_buy, p_lim);
             let h_vis = h_book.visible_size_within_limit(!dir_buy, h_lim);
@@ -393,7 +435,7 @@ where
             ) && clip_qty > Decimal::ZERO
                 && entry_meets_venue_mins(
                     clip_qty,
-                    &eval_p,
+                    eval_p,
                     &h_book,
                     dir_buy,
                     p_lim,
@@ -401,8 +443,8 @@ where
                     &constraints,
                 )
                 && let Some(vwap_raw) =
-                    pair_crossing_vwap_edge_bps(&eval_p, &h_book, dir_buy, p_lim, h_lim, clip_qty)
-                && vwap_raw <= cfg.max_entry_bp
+                    pair_crossing_vwap_edge_bps(eval_p, &h_book, dir_buy, p_lim, h_lim, clip_qty)
+                && vwap_raw <= eff_max_entry_bp
             {
                 let net_edge_bp = vwap_raw - rt_fee_bps - spread_surcharge;
                 let (adj_edge_bp, _) = apply_funding_carry_to_edge(

@@ -45,6 +45,16 @@ pub struct LeadLagConfig {
     pub max_leader_age_ms: u64,
     /// Maximum allowed positive clock skew on leader `source_ms` relative to local `now_ms`.
     pub max_leader_clock_skew_ms: u64,
+    /// Suppress opening quotes (while preserving reduce-only exits) when leader is stale or lost.
+    #[serde(default = "default_true_lead_lag")]
+    pub fail_closed_on_stale_leader: bool,
+    /// Also suppress opening quotes before the first leader signal arrives (`leader == None`).
+    #[serde(default)]
+    pub require_leader_signal: bool,
+}
+
+fn default_true_lead_lag() -> bool {
+    true
 }
 
 impl Default for LeadLagConfig {
@@ -56,6 +66,8 @@ impl Default for LeadLagConfig {
             veto_threshold_bps: 3.0,
             max_leader_age_ms: 250,
             max_leader_clock_skew_ms: 2_000,
+            fail_closed_on_stale_leader: true,
+            require_leader_signal: false,
         }
     }
 }
@@ -720,6 +732,7 @@ pub struct QuotePipeline {
     hybrid_exit: HybridExitController,
     markout_shield: MarkoutShield,
     vol_estimator: CausalRealizedVolEstimator,
+    saw_leader_signal: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -768,6 +781,7 @@ impl QuotePipeline {
             hybrid_exit,
             markout_shield,
             vol_estimator,
+            saw_leader_signal: false,
         })
     }
 
@@ -926,7 +940,9 @@ impl QuotePipeline {
                         (shift, false, veto_bid, veto_ask)
                     }
                 } else {
-                    (0.0, false, false, false)
+                    let missing_stale =
+                        self.saw_leader_signal || self.config.lead_lag.require_leader_signal;
+                    (0.0, missing_stale, false, false)
                 }
             } else {
                 (0.0, false, false, false)
@@ -968,8 +984,27 @@ impl QuotePipeline {
             } else {
                 (0.0, false, false)
             };
-        let fair_mid = base_fair_mid
-            * (1.0 + (lead_lag_shift_bps + funding_shift_bps + mom_shift_bps) / 10_000.0);
+        let lead_s = if lead_lag_shift_bps.is_finite() {
+            lead_lag_shift_bps
+        } else {
+            0.0
+        };
+        let mom_s = if mom_shift_bps.is_finite() {
+            mom_shift_bps
+        } else {
+            0.0
+        };
+        let directional_shift_bps = if lead_s * mom_s > 0.0 {
+            if lead_s.abs() >= mom_s.abs() {
+                lead_s
+            } else {
+                mom_s
+            }
+        } else {
+            lead_s + mom_s
+        };
+        let fair_mid =
+            base_fair_mid * (1.0 + (directional_shift_bps + funding_shift_bps) / 10_000.0);
         ensure!(
             fair_mid.is_finite() && fair_mid > 0.0,
             "computed fair_mid must be finite and > 0"
@@ -987,7 +1022,12 @@ impl QuotePipeline {
             None => (None, false),
         };
 
-        let can_open = !oracle_reduce_only && inv.daily_loss_risk_scale > 0.0;
+        if self.config.lead_lag.enabled && leader.is_some() {
+            self.saw_leader_signal = true;
+        }
+        let leader_blocks_open = leader_stale && self.config.lead_lag.fail_closed_on_stale_leader;
+        let can_open =
+            !oracle_reduce_only && !leader_blocks_open && inv.daily_loss_risk_scale > 0.0;
         let glft_q = if can_open {
             Some(self.quoter.quote(inv.signed_inventory_base)?)
         } else {
@@ -1401,125 +1441,6 @@ mod tests {
         assert_eq!(pipe.evaluate(&market, &flat).unwrap().fair_mid, orig_mid);
 
         assert!(pipe.set_microprice_table(None).is_ok());
-    }
-
-    #[test]
-    fn quote_pipeline_lead_lag_shifts_fair_mid_vetoes_exposed_open_and_preserves_exits() {
-        let mut cfg = pipeline_cfg();
-        cfg.lead_lag = LeadLagConfig {
-            enabled: true,
-            beta: 0.5,
-            max_shift_bps: 10.0,
-            veto_threshold_bps: 3.0,
-            max_leader_age_ms: 250,
-            max_leader_clock_skew_ms: 2_000,
-        };
-        let mut pipe = QuotePipeline::new(cfg, None).unwrap();
-        let market = GenericMarketState {
-            now_ms: 10_200,
-            bid_px: 100.0,
-            ask_px: 100.1,
-            bid_sz: 5.0,
-            ask_sz: 5.0,
-            tick_size: 0.1,
-            momentum_3s_bps: 0.0,
-            oracle_px: None,
-            funding_rate_bps_per_hour: None,
-            exit_queue_ahead_base: None,
-            realized_vol_bps_per_sqrt_s: None,
-        };
-        let flat = GenericInventoryState {
-            signed_inventory_base: 0.0,
-            avg_entry_price: 0.0,
-            entry_opened_at_ms: None,
-            dust_base: 1e-6,
-            daily_loss_risk_scale: 1.0,
-        };
-
-        // Strong positive leader jump shifts fair mid (+10 bps clamped) and vetoes Ask open.
-        let jump_up = ExternalLeaderSignal {
-            leader_venue_id: 2,
-            reference_mid_px: 100.30,
-            leader_return_bps: 30.0,
-            source_ms: 10_180,
-            receipt_ms: 10_190,
-        };
-        let p_up = pipe
-            .evaluate_with_leader(&market, &flat, Some(&jump_up))
-            .unwrap();
-        assert!(!p_up.leader_stale);
-        assert!((p_up.lead_lag_shift_bps - 10.0).abs() < 1e-12);
-        assert!((p_up.fair_mid - 100.05 * 1.001).abs() < 1e-9);
-        assert!(!p_up.leader_vetoed_bid);
-        assert!(p_up.leader_vetoed_ask);
-        assert!(p_up.bid_open.is_some());
-        assert!(p_up.ask_open.is_none());
-
-        // Strong negative leader drop while short preserves reduce-only BUY exit while vetoing Bid open.
-        let short_inv = GenericInventoryState {
-            signed_inventory_base: -2.0,
-            avg_entry_price: 100.05,
-            entry_opened_at_ms: Some(9_000),
-            dust_base: 1e-6,
-            daily_loss_risk_scale: 1.0,
-        };
-        let drop_dn = ExternalLeaderSignal {
-            leader_venue_id: 2,
-            reference_mid_px: 99.95,
-            leader_return_bps: -5.0,
-            source_ms: 10_180,
-            receipt_ms: 10_190,
-        };
-        let p_dn = pipe
-            .evaluate_with_leader(&market, &short_inv, Some(&drop_dn))
-            .unwrap();
-        assert!(p_dn.leader_vetoed_bid);
-        assert!(p_dn.bid_open.is_none());
-        assert!(matches!(
-            p_dn.exit_directive,
-            ExitDirective::PassiveReduce(slot) if slot.reduce_only && slot.is_buy
-        ));
-
-        // Stale leader signal (age 300ms > 250ms) yields zero shift and no veto.
-        let stale = ExternalLeaderSignal {
-            leader_venue_id: 2,
-            reference_mid_px: 100.30,
-            leader_return_bps: 30.0,
-            source_ms: 9_890,
-            receipt_ms: 9_900,
-        };
-        let p_stale = pipe
-            .evaluate_with_leader(&market, &flat, Some(&stale))
-            .unwrap();
-        assert!(p_stale.leader_stale);
-        assert_eq!(p_stale.lead_lag_shift_bps, 0.0);
-        assert!(!p_stale.leader_vetoed_bid && !p_stale.leader_vetoed_ask);
-        assert!(p_stale.bid_open.is_some() && p_stale.ask_open.is_some());
-
-        // Future receipt_ms or non-finite leader return fails closed atomically without mutating state.
-        let future_sig = ExternalLeaderSignal {
-            leader_venue_id: 2,
-            reference_mid_px: 100.30,
-            leader_return_bps: 10.0,
-            source_ms: 10_200,
-            receipt_ms: 10_201,
-        };
-        assert!(
-            pipe.evaluate_with_leader(&market, &short_inv, Some(&future_sig))
-                .is_err()
-        );
-        let mut nan_sig = jump_up;
-        nan_sig.leader_return_bps = f64::NAN;
-        assert!(
-            pipe.evaluate_with_leader(&market, &short_inv, Some(&nan_sig))
-                .is_err()
-        );
-
-        let invalid_shift = LeadLagConfig {
-            max_shift_bps: 10_000.0,
-            ..LeadLagConfig::default()
-        };
-        assert!(invalid_shift.validate().is_err());
     }
 
     #[test]
@@ -2015,3 +1936,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "quote_pipeline_m49_tests.rs"]
+mod m49_tests;

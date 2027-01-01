@@ -1,23 +1,41 @@
-# Lean Zero-Lighter 6-Slot Canary Portfolio (Hyperliquid xyz:/io: x Arcus)
+# Lean Zero-Lighter 34-Slot Canary Portfolio (Hyperliquid xyz:/io: x Arcus) — Milestone 49
 #
 # Designed for a lean trading-only Tokyo node (<= $90/mo GCP budget) with:
 #   - Physical exclusion of Lighter (0 Lighter legs, 0 Lighter credentials required)
-#   - Conservative two-leg gross portfolio cap ($100 gross = $50 one-side)
-#   - Hard concurrent open-slot ceilings (`max_open_pairs = 4`, `arcus = 2`) so worst-case
-#     Arcus shutdown finishes well inside E4 rate-limit budgets
-#   - Non-blocking tick-driven passive exit supervision so ADL residuals are never blocked
+#   - Conservative two-leg gross portfolio cap ($100 gross = $50 one-side) paired with
+#     `clip_usd = 25.0` & `max_open_pairs = 2` (2.5x above HL $10 min notional; prevents <$10
+#     partial passive-exit stubs and step-quantization dead slots)
+#   - Hard concurrent open-slot ceilings (`max_open_pairs = 2`, `arcus = 2`) so worst-case
+#     Arcus shutdown finishes well inside E4 rate-limit budgets & TimeoutStopSec >= 90s
+#   - M49 decoupled `leg2_entry_slip_reserve_bps = 2.0` (eliminates +4.8..+6.5 bp entry starvation
+#     while keeping 8.0 bp emergency Leg-2 wire protection), per-leg one-way arrival-gated
+#     `passive_exit_rth_fee_scaled_ioc`, `session_bands`, `leg2_liquidity_guard`,
+#     `margin_efficiency`, `funding_carry_ranking`, and `cap_rotation`
 #
 # Example defaults to `dry_run = true`; flip to `dry_run = false` ONLY on the host config
 # after `--portfolio-check`, `--portfolio-preflight`, and `--portfolio-shadow` pass cleanly.
 
-portfolio_id = "canary_zero_lighter_6sym"
+portfolio_id = "canary_zero_lighter_34sym"
 portfolio_max_notional_usd = 100.0
 notional_cap_basis = "two_leg_gross"
 max_venue_margin_util = 0.70
 max_venue_leverage = 1.5
-max_open_pairs = 4
+max_open_pairs = 2
 max_open_slots_per_venue = { arcus = 2 }
 non_blocking_passive_supervision = true
+
+[flat_ranking_mode]
+mode = "margin_efficiency"
+default_off_hours_imr_multiplier = 1.5
+
+[funding_carry_ranking]
+enabled = true
+
+[cap_rotation]
+enabled = true
+min_hold_dwell_ms = 60_000
+min_net_rotation_gain_bps = 5.0
+exit_edge_floor_bps = -10.0
 
 [base]
 pair_id = "base"
@@ -27,10 +45,10 @@ max_entry_bp = 80.0
 persist_ms = 250
 post_trade_refresh_lock = true
 
-clip_usd = 20.0
-max_notional_usd = 40.0
+clip_usd = 25.0
+max_notional_usd = 50.0
 max_order_usd = 50.0
-max_total_notional_usd = 40.0
+max_total_notional_usd = 50.0
 
 max_hold_ms = 43_200_000
 max_book_age_ms = 5_000
@@ -47,15 +65,25 @@ first_leg_override = "hedge"
 shm_bbo_path = "/run/aleph-tx-market/aleph-matrix"
 shm_depth_path = "/run/aleph-tx-market/aleph-depth"
 leg1_edge_bounded_min_net_bps = 1.0
+leg2_entry_slip_reserve_bps = 2.0
 passive_exit_wait_ms = 3_500
 passive_exit_improve_inside_spread = true
 passive_exit_cancel_edge_floor_bps = 0.5
-passive_exit_ioc_bypass_edge_bp = 2.0
 orphan_unwind_cooldown_ms = 30_000
 exit_taper_start_ms = 21_600_000
-exit_taper_floor_bp = 0.0
+exit_taper_floor_bp = -1.5
 timeout_exit_min_edge_bp = -3.0
 spread_cost_entry_coeff = 0.25
+
+[base.passive_exit_rth_fee_scaled_ioc]
+min_edge_bp = 1.0
+fee_gap_mult = 1.67
+max_observed_arrival_ms = 250
+
+[base.session_bands]
+enabled = true
+us_rth = { entry_bp = 2.0, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }
+non_rth = { entry_bp = 3.0, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }
 
 [base.toxicity_guard]
 enabled = true
@@ -64,6 +92,15 @@ max_entry_hedge_age_ms = 2_000
 max_entry_combined_spread_bps = 25.0
 jump_window_ms = 3_000
 max_hedge_abs_move_bps = 15.0
+
+[base.leg2_liquidity_guard]
+enabled = true
+min_coverage_ratio = 2.0
+l1_only_min_coverage_ratio = 3.0
+rth_open_blackout_ms = 120_000
+max_leg2_book_age_ms = 2_000
+jump_window_ms = 3_000
+max_leg2_abs_move_bps = 15.0
 
 [base.primary]
 venue = "trade_xyz"
@@ -93,7 +130,9 @@ step_size = "0.001"
 min_order_size = "0.001"
 min_order_notional_usd = 10.0
 
-# Group 1: TradeXYZ (xyz:) <-> Entropy (io:) — 4 liquid equity perps (3.60 bp RT fee, zero FX peg risk)
+# ---------------------------------------------------------------------------
+# Group 1: TradeXYZ (xyz:) <-> Entropy (io:) — 11 symbols (3.60 bp RT fee, zero FX risk)
+# ---------------------------------------------------------------------------
 [[pairs]]
 pair_id = "xyz_io_mu"
 primary_market = "xyz:MU"
@@ -101,10 +140,10 @@ hedge_market = "io:MU"
 shm_symbol_id = 1006
 
 [[pairs]]
-pair_id = "xyz_io_nvda"
-primary_market = "xyz:NVDA"
-hedge_market = "io:NVDA"
-shm_symbol_id = 1003
+pair_id = "xyz_io_dram"
+primary_market = "xyz:DRAM"
+hedge_market = "io:DRAM"
+shm_symbol_id = 1020
 
 [[pairs]]
 pair_id = "xyz_io_sndk"
@@ -113,12 +152,58 @@ hedge_market = "io:SNDK"
 shm_symbol_id = 1004
 
 [[pairs]]
+pair_id = "xyz_io_nvda"
+primary_market = "xyz:NVDA"
+hedge_market = "io:NVDA"
+shm_symbol_id = 1003
+
+[[pairs]]
+pair_id = "xyz_io_aapl"
+primary_market = "xyz:AAPL"
+hedge_market = "io:AAPL"
+shm_symbol_id = 1015
+
+[[pairs]]
+pair_id = "xyz_io_googl"
+primary_market = "xyz:GOOGL"
+hedge_market = "io:GOOGL"
+shm_symbol_id = 1012
+
+[[pairs]]
+pair_id = "xyz_io_crcl"
+primary_market = "xyz:CRCL"
+hedge_market = "io:CRCL"
+shm_symbol_id = 1022
+
+[[pairs]]
+pair_id = "xyz_io_meta"
+primary_market = "xyz:META"
+hedge_market = "io:META"
+shm_symbol_id = 1009
+
+[[pairs]]
+pair_id = "xyz_io_nbis"
+primary_market = "xyz:NBIS"
+hedge_market = "io:NBIS"
+shm_symbol_id = 1019
+
+[[pairs]]
 pair_id = "xyz_io_amd"
 primary_market = "xyz:AMD"
 hedge_market = "io:AMD"
 shm_symbol_id = 1018
 
-# Group 2: Arcus (-USD) <-> TradeXYZ (xyz:) — 2 disjoint symbols (6.30 bp RT fee, auto USDG/USDC peg guard)
+[[pairs]]
+pair_id = "xyz_io_intc"
+primary_market = "xyz:INTC"
+hedge_market = "io:INTC"
+shm_symbol_id = 1023
+
+# ---------------------------------------------------------------------------
+# Group 2: Arcus (-USD) <-> TradeXYZ (xyz:) — 23 disjoint symbols (6.30 bp RT fee)
+# TradeXYZ acts as fast first leg (WS IOC / Exit-Only ALO), Arcus hedges second.
+# Concurrent Arcus exposure capped at `max_open_slots_per_venue = { arcus = 2 }`.
+# ---------------------------------------------------------------------------
 [[pairs]]
 pair_id = "arcus_xyz_rklb"
 primary_venue = "arcus"
@@ -131,6 +216,7 @@ hedge_venue = "trade_xyz"
 hedge_market = "xyz:RKLB"
 first_leg_override = "hedge"
 entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
 shm_symbol_id = 1030
 
 [[pairs]]
@@ -145,4 +231,320 @@ hedge_venue = "trade_xyz"
 hedge_market = "xyz:WDC"
 first_leg_override = "hedge"
 entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
 shm_symbol_id = 1033
+
+[[pairs]]
+pair_id = "arcus_xyz_pltr"
+primary_venue = "arcus"
+primary_market = "PLTR-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:PLTR"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1029
+
+[[pairs]]
+pair_id = "arcus_xyz_orcl"
+primary_venue = "arcus"
+primary_market = "ORCL-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:ORCL"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1024
+
+[[pairs]]
+pair_id = "arcus_xyz_crwd"
+primary_venue = "arcus"
+primary_market = "CRWD-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:CRWD"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1034
+
+[[pairs]]
+pair_id = "arcus_xyz_coin"
+primary_venue = "arcus"
+primary_market = "COIN-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:COIN"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1027
+
+[[pairs]]
+pair_id = "arcus_xyz_avgo"
+primary_venue = "arcus"
+primary_market = "AVGO-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:AVGO"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1035
+
+[[pairs]]
+pair_id = "arcus_xyz_tsla"
+primary_venue = "arcus"
+primary_market = "TSLA-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:TSLA"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1016
+
+[[pairs]]
+pair_id = "arcus_xyz_msft"
+primary_venue = "arcus"
+primary_market = "MSFT-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:MSFT"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1010
+
+[[pairs]]
+pair_id = "arcus_xyz_amzn"
+primary_venue = "arcus"
+primary_market = "AMZN-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:AMZN"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1007
+
+[[pairs]]
+pair_id = "arcus_xyz_hood"
+primary_venue = "arcus"
+primary_market = "HOOD-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:HOOD"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1014
+
+[[pairs]]
+pair_id = "arcus_xyz_net"
+primary_venue = "arcus"
+primary_market = "NET-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:NET"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1028
+
+[[pairs]]
+pair_id = "arcus_xyz_nflx"
+primary_venue = "arcus"
+primary_market = "NFLX-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:NFLX"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1036
+
+[[pairs]]
+pair_id = "arcus_xyz_mrvl"
+primary_venue = "arcus"
+primary_market = "MRVL-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:MRVL"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1025
+
+[[pairs]]
+pair_id = "arcus_xyz_mrna"
+primary_venue = "arcus"
+primary_market = "MRNA-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:MRNA"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1026
+
+[[pairs]]
+pair_id = "arcus_xyz_baba"
+primary_venue = "arcus"
+primary_market = "BABA-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:BABA"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1031
+
+[[pairs]]
+pair_id = "arcus_xyz_be"
+primary_venue = "arcus"
+primary_market = "BE-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:BE"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1032
+
+[[pairs]]
+pair_id = "arcus_xyz_spcx"
+primary_venue = "arcus"
+primary_market = "SPCX-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:SPCX"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1013
+
+[[pairs]]
+pair_id = "arcus_xyz_ant"
+primary_venue = "arcus"
+primary_market = "ANT-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:ANT"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1011
+
+[[pairs]]
+pair_id = "arcus_xyz_cbrs"
+primary_venue = "arcus"
+primary_market = "CBRS-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:CBRS"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1037
+
+[[pairs]]
+pair_id = "arcus_xyz_skhy"
+primary_venue = "arcus"
+primary_market = "SKHY-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:SKHY"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1017
+
+[[pairs]]
+pair_id = "arcus_xyz_gme"
+primary_venue = "arcus"
+primary_market = "GME-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:GME"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1038
+
+[[pairs]]
+pair_id = "arcus_xyz_crwv"
+primary_venue = "arcus"
+primary_market = "CRWV-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:CRWV"
+first_leg_override = "hedge"
+entry_bp = 4.2
+session_bands = { enabled = true, us_rth = { entry_bp = 3.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 }, non_rth = { entry_bp = 4.5, exit_bp = 0.0, max_entry_bp = 80.0, slippage_bps = 8.0 } }
+shm_symbol_id = 1021

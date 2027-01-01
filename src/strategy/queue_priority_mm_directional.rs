@@ -299,17 +299,26 @@ pub fn eval_timeout_unwind(
     directional_enabled: bool,
     unrealized_pnl_usd: f64,
 ) -> TimeoutUnwindDecision {
-    if inv_notional_abs_usd < min_notional_usd || hold_ms < max_inventory_hold_ms {
+    if !inv_notional_abs_usd.is_finite() || inv_notional_abs_usd < min_notional_usd {
         return TimeoutUnwindDecision::None;
     }
-    if !passive_cfg.enabled {
-        return TimeoutUnwindDecision::EscalateIoc;
-    }
-    if passive_cfg.max_adverse_excursion_bps > 0.0 && inv_notional_abs_usd > 0.0 {
+    // Check adverse-excursion stop BEFORE hold_ms < max_inventory_hold_ms so fast drawdowns
+    // cannot bleed unguarded for the entire hold window (gated on passive_cfg.enabled).
+    if passive_cfg.enabled
+        && passive_cfg.max_adverse_excursion_bps > 0.0
+        && inv_notional_abs_usd > 0.0
+        && unrealized_pnl_usd.is_finite()
+    {
         let adv_bps = (unrealized_pnl_usd / inv_notional_abs_usd) * 10_000.0;
         if adv_bps.is_finite() && adv_bps <= -passive_cfg.max_adverse_excursion_bps {
             return TimeoutUnwindDecision::EscalateIoc;
         }
+    }
+    if hold_ms < max_inventory_hold_ms {
+        return TimeoutUnwindDecision::None;
+    }
+    if !passive_cfg.enabled {
+        return TimeoutUnwindDecision::EscalateIoc;
     }
     let hard_deadline = max_inventory_hold_ms.saturating_add(passive_cfg.escalate_after_ms);
     if directional_enabled
@@ -564,5 +573,36 @@ mod tests {
         st.record_markout_cooldown_block();
         assert_eq!(st.obi_veto_blocks(), 1);
         assert_eq!(st.markout_cooldown_blocks(), 1);
+    }
+
+    #[test]
+    fn adverse_excursion_stop_fires_before_max_hold_only_when_enabled() {
+        let pcfg = PassiveTimeoutUnwindConfig {
+            enabled: true,
+            max_adverse_excursion_bps: 40.0,
+            ..Default::default()
+        };
+        // Hold=5s << 600s, drawdown=-45 bps on $100 notional -> immediate EscalateIoc!
+        assert_eq!(
+            eval_timeout_unwind(&pcfg, 600_000, 5_000, 100.0, 10.0, 0.25, 0.25, true, -0.45),
+            TimeoutUnwindDecision::EscalateIoc
+        );
+        // Dust below min_notional_usd never triggers IOC.
+        assert_eq!(
+            eval_timeout_unwind(&pcfg, 600_000, 5_000, 5.0, 10.0, 0.01, 0.0, false, -0.45),
+            TimeoutUnwindDecision::None
+        );
+        // Disabled passive_cfg preserves legacy behavior (does not misfire on calibrator/default).
+        let disabled = PassiveTimeoutUnwindConfig {
+            enabled: false,
+            max_adverse_excursion_bps: 40.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            eval_timeout_unwind(
+                &disabled, 600_000, 5_000, 100.0, 10.0, 0.25, 0.0, false, -10.0
+            ),
+            TimeoutUnwindDecision::None
+        );
     }
 }

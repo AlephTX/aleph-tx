@@ -641,7 +641,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         let cross_peg = self.audit().requires_cross_stablecoin_peg;
         let core_cfg = self.core.config();
-        let slip_bps = self.cfg.slippage_bps;
+        let slip_bps = self
+            .cfg
+            .effective_slippage_bps_for_regime(self.cfg.session_regime_at(now_ms));
         let pending = self.active_passive_exit.as_mut()?;
         if !matches!(
             pending.active.phase,

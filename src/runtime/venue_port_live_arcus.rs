@@ -174,6 +174,7 @@ pub struct ArcusLivePort {
     conflicts: std::sync::Mutex<lineage::Conflicts>,
     passive_witness: Option<Arc<passive_ws::ArcusPassiveWsWitness>>,
     meta: super::meta::VenueMetaHandle,
+    last_submit_ack_rtt_ms: std::sync::atomic::AtomicU64,
 }
 
 impl ArcusLivePort {
@@ -289,6 +290,7 @@ impl ArcusLivePort {
             conflicts: Default::default(),
             passive_witness,
             meta,
+            last_submit_ack_rtt_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
         })
     }
 
@@ -711,6 +713,13 @@ impl VenuePort for ArcusLivePort {
         now_ms: u64,
     ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
         self.meta.try_read_oracle(now_ms)
+    }
+
+    fn last_submit_ack_rtt_ms(&self) -> Option<u64> {
+        let v = self
+            .last_submit_ack_rtt_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        (v != u64::MAX).then_some(v)
     }
 }
 

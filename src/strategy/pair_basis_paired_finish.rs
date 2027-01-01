@@ -78,10 +78,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let leg1 = match leg1_res {
             Ok(res) => {
                 clocks.leg1_done_ms = Some(post_leg1_ms);
-                let rtt = post_leg1_ms.saturating_sub(clocks.leg1_dispatch_ms);
-                if !use_passive_first_leg && (rtt > 0 || res.exchange_order_id.is_some()) {
-                    self.record_execution_arrival_ms(rtt as f64);
-                }
                 res
             }
             Err(err) => {
@@ -263,10 +259,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 };
             latest_ms = post_leg2_ms;
             clocks.leg2_done_ms = Some(post_leg2_ms);
-            let leg2_rtt = post_leg2_ms.saturating_sub(leg2_dispatch_ms);
-            if leg2_err.is_none() && (leg2_rtt > 0 || leg2_filled > Decimal::ZERO) {
-                self.record_execution_arrival_ms(leg2_rtt as f64);
-            }
             clocks.second_filled = leg2_filled;
             clocks.residual = (leg1.filled_qty - leg2_filled).max(Decimal::ZERO);
             clocks.set_seq_end(self.decision_range().3);

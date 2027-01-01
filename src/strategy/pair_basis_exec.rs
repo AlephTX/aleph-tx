@@ -70,7 +70,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) entry_cooldown_until_ms: u64,
     pub(super) book_order: metrics::BookOrderState,
     pub(super) leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker,
-    pub(super) arrival_latency: super::leg2_guard::ArrivalLatencyEwma,
+    pub(super) arrival_latency: super::leg2_guard::PairArrivalLatencyTracker,
     pub(super) funding_carry_ranking: FundingCarryRankingConfig,
     pub(super) pending_rotation_exit_override: Option<RotationExitOverride>,
     pub(super) metrics: PairBasisMetrics,
@@ -213,7 +213,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             entry_cooldown_until_ms: 0,
             book_order: metrics::BookOrderState::default(),
             leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker::default(),
-            arrival_latency: super::leg2_guard::ArrivalLatencyEwma::default(),
+            arrival_latency: super::leg2_guard::PairArrivalLatencyTracker::default(),
             funding_carry_ranking: Default::default(),
             pending_rotation_exit_override: None,
             metrics: PairBasisMetrics::with_initial_equity(initial_equity_usd),
@@ -266,17 +266,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub fn observed_arrival_ms(&self) -> Option<f64> {
-        self.arrival_latency.ewma_ms()
+        self.arrival_latency.effective_pair_arrival_ms()
     }
 
     pub fn observed_arrival_samples(&self) -> u64 {
-        self.arrival_latency.samples()
+        self.arrival_latency.total_samples()
     }
 
-    pub fn record_execution_arrival_ms(&mut self, sample_ms: f64) {
-        self.arrival_latency.record(sample_ms);
-        self.metrics.observed_arrival_ewma_ms = self.arrival_latency.ewma_ms();
-        self.metrics.observed_arrival_samples = self.arrival_latency.samples();
+    pub fn record_execution_arrival_rtt_ms(&mut self, leg: LegRole, rtt_ms: f64) {
+        self.arrival_latency.record_rtt_ms(leg, rtt_ms);
+        self.metrics.observed_arrival_ewma_ms = self.arrival_latency.effective_pair_arrival_ms();
+        self.metrics.observed_arrival_samples = self.arrival_latency.total_samples();
     }
 
     pub(super) fn record_passive_exit_route(
@@ -323,10 +323,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub fn effective_exit_bp(&self, now_ms: u64) -> f64 {
-        match self.core.entry_open_ms() {
-            Some(open_ms) => self.cfg.effective_exit_bp(now_ms.saturating_sub(open_ms)),
-            None => self.cfg.exit_bp,
-        }
+        self.effective_exit_bp_for_regime(now_ms, self.cfg.session_regime_at(now_ms))
     }
 
     pub fn has_open_position(&self) -> bool {
@@ -536,8 +533,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             external_daily_loss,
         );
 
-        let effective_exit_bp = self.effective_exit_bp(now_ms);
-        self.core.set_exit_bp(effective_exit_bp);
+        let effective_exit_bp = self.effective_exit_bp_for_regime(now_ms, regime);
         let floor_px =
             metrics::hedge_valuation_floor_px(&hedge_book, self.book_order.last_mid.mid_px);
         let mut action = self.core.on_books_with_context(
@@ -565,6 +561,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 corrupt_fx_fallback,
                 block_voluntary_exit: fx_parity_fallback,
                 rotation_exit_override: self.pending_rotation_exit_override,
+                exit_bp_override: Some(effective_exit_bp),
                 ..BasisMarketContext::default()
             },
         );

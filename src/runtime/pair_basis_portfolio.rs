@@ -42,6 +42,8 @@ pub use shadow::{
     run_portfolio_shadow, run_portfolio_shadow_with_options, run_single_shadow_with_options,
 };
 pub use slot_caps::PortfolioSlotCaps;
+#[cfg(test)]
+pub(crate) use startup::check_slot_clip_quantization;
 pub use types::{
     PortfolioLiveSessionReport, PortfolioLiveSlotReport, PortfolioLoopPolicy, PortfolioRiskCaps,
 };

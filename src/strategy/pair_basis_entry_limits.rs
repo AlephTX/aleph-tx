@@ -1,5 +1,7 @@
 //! Pre-leg-1 economics only. Once inventory exists, the hedge and recovery must remain available.
 use super::{LegRole, PairBasisConfig, PairLimitContext};
+use crate::strategy::basis_core::exit_sizing::l2::book_crossing_vwap_within_limit;
+use crate::strategy::basis_core::{NormalizedLegBook, quantize_shared_step_qty, shared_step_lcm};
 use crate::strategy::oneleg::MAX_EDGE_BOUNDED_LEG1_SLIP_BPS;
 use rust_decimal::{Decimal, prelude::FromPrimitive};
 
@@ -62,12 +64,106 @@ fn tighter(buy: bool, x: Decimal, y: Decimal) -> Decimal {
     if buy { x.min(y) } else { x.max(y) }
 }
 
+fn compute_second_ref(
+    cfg: &PairBasisConfig,
+    raw_second_book: Option<&NormalizedLegBook>,
+    second_buy: bool,
+    second_px: Decimal,
+    planned_qty: Option<Decimal>,
+) -> Option<Decimal> {
+    let Some(reserve_bps) = cfg.leg2_entry_slip_reserve_bps else {
+        return Some(second_px);
+    };
+    let book = raw_second_book?;
+    let anchor = if let Some(q) = planned_qty.filter(|q| *q > Decimal::ZERO) {
+        book_crossing_vwap_within_limit(book, second_buy, Some(second_px), q)?
+    } else {
+        if book.bid_px <= Decimal::ZERO || book.ask_px <= book.bid_px {
+            return None;
+        }
+        let touch = if second_buy { book.ask_px } else { book.bid_px };
+        if touch <= Decimal::ZERO || tighter(second_buy, touch, second_px) != touch {
+            return None;
+        }
+        touch
+    };
+    let res = Decimal::from_f64(reserve_bps)?.checked_div(BPS)?;
+    let mult = if second_buy {
+        Decimal::ONE + res
+    } else {
+        Decimal::ONE - res
+    };
+    let raw_ref = anchor.checked_mul(mult)?;
+    (raw_ref > Decimal::ZERO).then_some(tighter(second_buy, raw_ref, second_px))
+}
+
 impl PairBasisConfig {
     /// Quantize the second leg first. Only tighten the first leg, preserving both original
     /// protective limits. A non-crossing order is not an admissible opening IOC.
     pub(super) fn bounded_entry_limits(
         &self,
         ctx: PairLimitContext<'_>,
+        quantize: impl Fn(LegRole, Decimal, bool) -> Option<Decimal>,
+    ) -> Option<(Decimal, Decimal)> {
+        self.bounded_entry_limits_inner(ctx, None, None, quantize)
+    }
+
+    /// Quantize Leg-2 at its emergency protective limit, anchor Leg-1's economic bound against
+    /// `L2_VWAP(raw_second_book, planned_qty) ± leg2_entry_slip_reserve_bps` (or full `second_px`
+    /// when `leg2_entry_slip_reserve_bps` is `None`), and verify both legs stay marketable.
+    pub(crate) fn bounded_entry_limits_for_qty(
+        &self,
+        ctx: PairLimitContext<'_>,
+        raw_second_book: &NormalizedLegBook,
+        planned_qty: Option<Decimal>,
+        quantize: impl Fn(LegRole, Decimal, bool) -> Option<Decimal>,
+    ) -> Option<(Decimal, Decimal)> {
+        self.bounded_entry_limits_inner(ctx, Some(raw_second_book), planned_qty, quantize)
+    }
+
+    /// Zero-alloc O(1) bounded entry pricing with a 1-step Leg-2 L1 size fallback: when wide
+    /// multi-level `plan_qty` walks Leg-2 L2 and trips the entry floor, retries once at
+    /// `quantize_shared_step(plan_qty.min(second_l1_sz))` so profitable L1 fills are not dropped.
+    pub(crate) fn bounded_entry_limits_with_l1_fallback(
+        &self,
+        ctx: PairLimitContext<'_>,
+        raw_second_book: &NormalizedLegBook,
+        plan_qty: Decimal,
+        quantize: impl Fn(LegRole, Decimal, bool) -> Option<Decimal>,
+    ) -> Option<(Decimal, Decimal, Decimal)> {
+        if let Some((p, h)) =
+            self.bounded_entry_limits_for_qty(ctx, raw_second_book, Some(plan_qty), &quantize)
+        {
+            return Some((p, h, plan_qty));
+        }
+        if self.leg2_entry_slip_reserve_bps.is_none() || plan_qty <= Decimal::ZERO {
+            return None;
+        }
+        let primary_first = ctx.first_leg == LegRole::Primary;
+        let second_buy = !(primary_first == ctx.direction_primary_buy);
+        let l1_sz = if second_buy {
+            raw_second_book.ask_sz
+        } else {
+            raw_second_book.bid_sz
+        };
+        if l1_sz <= Decimal::ZERO || l1_sz >= plan_qty {
+            return None;
+        }
+        let l1_qty =
+            quantize_shared_step_qty(l1_sz, self.primary.step_size, self.hedge.step_size).ok()?;
+        if l1_qty <= Decimal::ZERO || l1_qty >= plan_qty {
+            return None;
+        }
+        let (p, h) =
+            self.bounded_entry_limits_for_qty(ctx, raw_second_book, Some(l1_qty), quantize)?;
+        Some((p, h, l1_qty))
+    }
+
+    fn bounded_entry_limits_inner(
+        &self,
+        ctx: PairLimitContext<'_>,
+        raw_second_book: Option<&NormalizedLegBook>,
+        planned_qty: Option<Decimal>,
         quantize: impl Fn(LegRole, Decimal, bool) -> Option<Decimal>,
     ) -> Option<(Decimal, Decimal)> {
         let factors = EntryFactors::new(self, ctx)?;
@@ -80,6 +176,12 @@ impl PairBasisConfig {
             (ctx.hedge_native_limit, ctx.primary_native_limit)
         };
         let second_px = quantize(first.other(), second_static, !first_buy)?;
+        if second_px <= Decimal::ZERO || tighter(!first_buy, second_px, second_static) != second_px
+        {
+            return None;
+        }
+        let second_ref =
+            compute_second_ref(self, raw_second_book, !first_buy, second_px, planned_qty)?;
         let first_touch = if primary_first {
             if first_buy {
                 ctx.eval_primary.ask_px
@@ -108,10 +210,12 @@ impl PairBasisConfig {
         } else {
             (factors.buy, factors.sell)
         };
-        let mut bound = second_px.checked_mul(numerator)?.checked_div(denominator)?;
+        let mut bound = second_ref
+            .checked_mul(numerator)?
+            .checked_div(denominator)?;
         // A repeating decimal quotient may round in the adverse direction on a venue
         // without a price grid. Move one representable unit inward before quantization.
-        if !factors.covers(first_buy, bound, second_px)? {
+        if !factors.covers(first_buy, bound, second_ref)? {
             bound.rescale(Decimal::MAX_SCALE);
             let unit = Decimal::new(1, bound.scale());
             bound = if first_buy {
@@ -123,10 +227,8 @@ impl PairBasisConfig {
         let limit = tighter(first_buy, tighter(first_buy, bound, first_static), max_move);
         let first_px = quantize(first, limit, first_buy)?;
         if first_px <= Decimal::ZERO
-            || second_px <= Decimal::ZERO
             || tighter(first_buy, first_px, limit) != first_px
-            || tighter(!first_buy, second_px, second_static) != second_px
-            || !factors.covers(first_buy, first_px, second_px)?
+            || !factors.covers(first_buy, first_px, second_ref)?
         {
             return None;
         }
@@ -142,6 +244,73 @@ impl PairBasisConfig {
             common <= ctx.eval_primary.bid_px && hedge >= ctx.hedge_book.ask_px
         };
         marketable.then_some((primary, hedge))
+    }
+
+    /// Pre-dispatch guard check for decoupled `leg2_entry_slip_reserve_bps`: verify `first_wire_px`
+    /// still covers `leg1_edge_bounded_min_net_bps` against the fresh Leg-2 SHM book & fresh FX.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn entry_wire_covers_second_book_ref(
+        &self,
+        first_leg: LegRole,
+        first_buy: bool,
+        primary_price_scale: Decimal,
+        first_wire_px: Decimal,
+        second_wire_px: Decimal,
+        fresh_second_raw: &NormalizedLegBook,
+        qty: Decimal,
+    ) -> Option<bool> {
+        if self.leg1_edge_bounded_min_net_bps.is_none()
+            || self.leg2_entry_slip_reserve_bps.is_none()
+        {
+            return Some(true);
+        }
+        if first_wire_px <= Decimal::ZERO || second_wire_px <= Decimal::ZERO || qty <= Decimal::ZERO
+        {
+            return None;
+        }
+        let direction_primary_buy = (first_leg == LegRole::Primary) == first_buy;
+        let factors = EntryFactors::from_params(self, direction_primary_buy, primary_price_scale)?;
+        let fresh_ref = compute_second_ref(
+            self,
+            Some(fresh_second_raw),
+            !first_buy,
+            second_wire_px,
+            Some(qty),
+        )?;
+        factors.covers(first_buy, first_wire_px, fresh_ref)
+    }
+
+    /// Conservative safe entry quantity capped by `leg2_liquidity_guard` coverage ratio.
+    pub(crate) fn safe_leg2_guarded_qty(
+        &self,
+        second_visible_qty: Decimal,
+        req_ratio: f64,
+    ) -> Decimal {
+        let Some(ratio_dec) = Decimal::from_f64_retain(req_ratio).filter(|r| *r >= Decimal::ONE)
+        else {
+            return Decimal::ZERO;
+        };
+        let Some(raw_safe) = second_visible_qty.checked_div(ratio_dec) else {
+            return Decimal::ZERO;
+        };
+        if raw_safe <= Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        let Ok(mut q) =
+            quantize_shared_step_qty(raw_safe, self.primary.step_size, self.hedge.step_size)
+        else {
+            return Decimal::ZERO;
+        };
+        if q > Decimal::ZERO
+            && q.checked_mul(ratio_dec)
+                .is_none_or(|need| need > second_visible_qty)
+        {
+            let Ok(step) = shared_step_lcm(self.primary.step_size, self.hedge.step_size) else {
+                return Decimal::ZERO;
+            };
+            q = (q - step).max(Decimal::ZERO);
+        }
+        q
     }
 
     /// Worst Leg-2 native price still satisfying `leg1_edge_bounded_min_net_bps` given a realized

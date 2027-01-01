@@ -327,6 +327,11 @@ impl KalmanBasisFilter {
         self.initialized
     }
 
+    /// Timestamp (ms) of the last accepted observation, if initialized.
+    pub fn last_ms(&self) -> Option<u64> {
+        self.last_ms
+    }
+
     /// Cumulative session regime transitions observed.
     pub fn regime_resets(&self) -> u64 {
         self.regime_resets
@@ -383,7 +388,6 @@ impl KalmanBasisFilter {
                 self.config.initial_variance_p,
             );
         }
-
         if self.current_regime.is_some_and(|prev| prev != regime) {
             self.regime_resets += 1;
             return self.initialize_state(
@@ -394,7 +398,6 @@ impl KalmanBasisFilter {
                 self.config.reset_variance_p,
             );
         }
-
         if self
             .last_ms
             .is_some_and(|prev| now_ms - prev > self.config.max_gap_ms)

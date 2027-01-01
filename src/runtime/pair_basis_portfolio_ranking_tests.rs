@@ -663,3 +663,49 @@ async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breac
         "flat slot with pending_position_confirmation must be demoted behind clean lower-edge peer"
     );
 }
+
+#[test]
+fn m49_ranking_marks_entry_floor_rejected_slot_non_actionable_and_admits_decoupled_reserve() {
+    // Both slots have +12 bp gross edge (`100.00` ask vs `100.12` bid), RT fee = 4.0 bp,
+    // `slippage_bps = 15.0`, `entry_bp = 2.0` -> req_edge_bp = 6.0 bp.
+    // Slot 0 (`leg1_edge_bounded_min_net_bps = Some(1.0)`, `leg2_entry_slip_reserve_bps = None`):
+    //   worst-case wire hurdle = 15 + 4 + 1 = 20 bp > 12 bp -> floor-rejected => actionable = false!
+    // Slot 1 (`leg1_edge_bounded_min_net_bps = Some(1.0)`, `leg2_entry_slip_reserve_bps = Some(2.0)`):
+    //   decoupled hurdle = 2 + 4 + 1 = 7 bp <= 12 bp -> executable => actionable = true!
+    let p_book = l2_book(T0, &[("99.99", "10.0")], &[("100.00", "10.0")]);
+    let h_book_high = l2_book(T0, &[("100.14", "10.0")], &[("100.15", "10.0")]);
+    let h_book_ok = l2_book(T0, &[("100.12", "10.0")], &[("100.13", "10.0")]);
+    let s_starved = mk_slot(
+        "starved",
+        "USDC",
+        "USDC",
+        2.0,
+        p_book.clone(),
+        h_book_high,
+        |c| {
+            c.leg1_edge_bounded_min_net_bps = Some(1.0);
+            c.leg2_entry_slip_reserve_bps = None;
+        },
+    );
+    let s_decoupled = mk_slot("decoupled", "USDC", "USDC", 2.0, p_book, h_book_ok, |c| {
+        c.leg1_edge_bounded_min_net_bps = Some(1.0);
+        c.leg2_entry_slip_reserve_bps = Some(2.0);
+    });
+    let mut no_fx = |_a: &str, _b: &str, _ms: u64| None;
+    let sc0 = estimate_fast_net_entry_edge_bp(&s_starved, T0, &mut no_fx).unwrap();
+    let sc1 = estimate_fast_net_entry_edge_bp(&s_decoupled, T0, &mut no_fx).unwrap();
+    assert!(
+        !sc0.actionable,
+        "floor-rejected slot must NEVER rank actionable=true"
+    );
+    assert!(
+        sc1.actionable,
+        "decoupled reserve slot must rank actionable=true"
+    );
+    let coords = [s_starved, s_decoupled];
+    assert_eq!(
+        prioritize_slot_indices(&coords, T0, &mut no_fx),
+        vec![1, 0],
+        "executable decoupled slot must strictly outrank higher-raw-edge floor-rejected slot"
+    );
+}

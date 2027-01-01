@@ -106,7 +106,18 @@ impl ArcusLivePort {
                     )),
             super::lineage::CONFLICT
         );
+        self.last_submit_ack_rtt_ms
+            .store(u64::MAX, std::sync::atomic::Ordering::Release);
+        let submit_started = std::time::Instant::now();
         let place_res = trading.submit_limit(prepared).await;
+        if place_res.is_ok() {
+            let ack_ms = submit_started
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128 - 1) as u64;
+            self.last_submit_ack_rtt_ms
+                .store(ack_ms, std::sync::atomic::Ordering::Release);
+        }
         invalidate_arcus_account_cache(&self.cache_key).await;
         match place_res {
             Ok(receipt) => {

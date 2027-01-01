@@ -667,52 +667,24 @@ mod tests {
             shm_exchange_id: None,
             shm_symbol_id: None,
         };
-        let mk_cfg = |id: &str, pm: &str, hm: &str| PairBasisConfig {
-            pair_id: id.to_owned(),
-            primary: mk_spec(VenueKind::TradeXyz, pm),
-            hedge: mk_spec(VenueKind::Entropy, hm),
-            entry_bp: 6.0,
-            exit_bp: 0.0,
-            max_entry_bp: 80.0,
-            persist_ms: 0,
-            post_trade_refresh_lock: false,
-            clip_usd: 20.0,
-            max_notional_usd: 40.0,
-            max_order_usd: 20.0,
-            max_total_notional_usd: 40.0,
-            max_hold_ms: 3_600_000,
-            max_book_age_ms: 5_000,
-            max_venue_clock_skew_ms: 5_000,
-            slippage_bps: 8.0,
-            orphan_unwind_slippage_bps: 25.0,
-            daily_loss_limit_pct: 0.05,
-            first_leg_override: None,
-            dual_taker_required: true,
-            cross_stablecoin_max_depeg_bps: 30.0,
-            cross_stablecoin_max_fx_age_ms: 60_000,
-            dry_run: false,
-            shm_bbo_path: None,
-            shm_depth_path: None,
-            leg1_edge_bounded_min_net_bps: None,
-            passive_exit_wait_ms: 0,
-            non_blocking_passive_supervision: false,
-            passive_exit_improve_inside_spread: false,
-            passive_exit_cancel_edge_floor_bps: 0.5,
-            passive_exit_ioc_bypass_edge_bp: None,
-            passive_exit_disable_during_us_rth: false,
-            passive_exit_rth_fee_scaled_ioc: None,
-            orphan_unwind_cooldown_ms: 0,
-            exit_taper_start_ms: None,
-            exit_taper_floor_bp: None,
-            timeout_exit_min_edge_bp: None,
-            spread_cost_entry_coeff: 0.0,
-            toxicity_guard: Default::default(),
-            entry_take_fraction: 1.0,
-            leg2_liquidity_guard: Default::default(),
-            market_meta: Default::default(),
-            max_incomplete_cash_cycles: 3,
-            base_imr_fraction: None,
-            off_hours_imr_multiplier: None,
+        let mk_cfg = |id: &str, pm: &str, hm: &str| {
+            let mut c = crate::strategy::pair_basis::test_support::test_cfg(
+                id,
+                mk_spec(VenueKind::TradeXyz, pm),
+                mk_spec(VenueKind::Entropy, hm),
+            );
+            c.entry_bp = 6.0;
+            c.exit_bp = 0.0;
+            c.max_entry_bp = 80.0;
+            c.persist_ms = 0;
+            c.post_trade_refresh_lock = false;
+            c.clip_usd = 20.0;
+            c.max_notional_usd = 40.0;
+            c.max_order_usd = 20.0;
+            c.max_total_notional_usd = 40.0;
+            c.slippage_bps = 8.0;
+            c.orphan_unwind_cooldown_ms = 0;
+            c
         };
         let now = SystemClock.now_unix_ms();
         let b = NormalizedLegBook::from_l1(

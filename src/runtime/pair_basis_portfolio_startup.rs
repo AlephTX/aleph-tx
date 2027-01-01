@@ -436,12 +436,19 @@ pub async fn run_portfolio_preflight(
                 "max_notional_usd": h_acct.equity_usd * cfg.max_venue_leverage,
             }),
         );
+        let p_mid =
+            rust_decimal::prelude::ToPrimitive::to_f64(&p_book.mid_px_upper()).unwrap_or(0.0);
+        let h_mid =
+            rust_decimal::prelude::ToPrimitive::to_f64(&h_book.mid_px_upper()).unwrap_or(0.0);
+        let clip_quant_err =
+            check_slot_clip_quantization(pcfg.clip_usd, p_mid, h_mid, p_port.spec(), h_port.spec());
         let ready = p_port.has_signer()
             && h_port.has_signer()
             && p_acct.open_orders_count == 0
             && h_acct.open_orders_count == 0
             && p_acct.position_qty.is_zero()
-            && h_acct.position_qty.is_zero();
+            && h_acct.position_qty.is_zero()
+            && clip_quant_err.is_none();
         all_ready &= ready;
         rows.push(serde_json::json!({
             "pair_id": pcfg.pair_id,
@@ -458,6 +465,8 @@ pub async fn run_portfolio_preflight(
             "primary_ask": p_book.ask_px.to_string(),
             "hedge_bid": h_book.bid_px.to_string(),
             "hedge_ask": h_book.ask_px.to_string(),
+            "clip_quantization_ok": clip_quant_err.is_none(),
+            "clip_quantization_error": clip_quant_err,
             "ready": ready,
         }));
     }
@@ -479,6 +488,51 @@ pub async fn run_portfolio_preflight(
         "ready_for_live_execution": all_ready,
         "pairs": rows,
     }))
+}
+
+/// Verify `clip_usd` quantizes onto the shared step grid above BOTH legs' venue minimums
+/// evaluated at each leg's own live mid price (fails closed on invalid inputs or Decimal overflow).
+pub(crate) fn check_slot_clip_quantization(
+    clip_usd: f64,
+    p_mid_usd: f64,
+    h_mid_usd: f64,
+    primary: &crate::runtime::venue_port::VenueMarketSpec,
+    hedge: &crate::runtime::venue_port::VenueMarketSpec,
+) -> Option<String> {
+    if !clip_usd.is_finite()
+        || clip_usd <= 0.0
+        || !p_mid_usd.is_finite()
+        || p_mid_usd <= 0.0
+        || !h_mid_usd.is_finite()
+        || h_mid_usd <= 0.0
+    {
+        return Some("invalid_clip_or_mid_price".to_owned());
+    }
+    let ref_mid = p_mid_usd.max(h_mid_usd);
+    let Some(raw_qty) = Decimal::from_f64_retain(clip_usd / ref_mid) else {
+        return Some("clip_qty_decimal_overflow".to_owned());
+    };
+    let Ok(q) = crate::strategy::basis_core::quantize_shared_step_qty(
+        raw_qty,
+        primary.step_size,
+        hedge.step_size,
+    ) else {
+        return Some("shared_step_quantization_failed".to_owned());
+    };
+    let q_f64 = rust_decimal::prelude::ToPrimitive::to_f64(&q).unwrap_or(0.0);
+    let p_ntl = q_f64 * p_mid_usd;
+    let h_ntl = q_f64 * h_mid_usd;
+    if q < primary.min_order_size
+        || q < hedge.min_order_size
+        || p_ntl + 1e-6 < primary.min_order_notional_usd
+        || h_ntl + 1e-6 < hedge.min_order_notional_usd
+    {
+        return Some(format!(
+            "clip_usd={clip_usd:.2} quantizes to qty={q} (p=${p_ntl:.2}/min=${:.2}, h=${h_ntl:.2}/min=${:.2})",
+            primary.min_order_notional_usd, hedge.min_order_notional_usd
+        ));
+    }
+    None
 }
 
 /// RAII guard aborting a background signal-handler task when startup exits early.

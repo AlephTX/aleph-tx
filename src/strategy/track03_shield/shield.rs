@@ -310,16 +310,20 @@ impl RefWindowAnchor {
         };
         let keep_frac = 1.0 - eff_ratio;
         let (bid_l1_collapsed, ask_l1_collapsed) = if self.has_prev {
-            let bid_col = ask <= self.prev_bid
-                || (bid <= self.prev_bid
-                    && self.prev_bid_sz > 0.0
-                    && bid_sz.is_finite()
-                    && bid_sz <= self.prev_bid_sz * keep_frac);
-            let ask_col = bid >= self.prev_ask
-                || (ask >= self.prev_ask
-                    && self.prev_ask_sz > 0.0
-                    && ask_sz.is_finite()
-                    && ask_sz <= self.prev_ask_sz * keep_frac);
+            let bid_col = self.prev_bid > 0.0
+                && (ask <= self.prev_bid
+                    || bid < self.prev_bid
+                    || (bid == self.prev_bid
+                        && self.prev_bid_sz > 0.0
+                        && bid_sz.is_finite()
+                        && bid_sz <= self.prev_bid_sz * keep_frac));
+            let ask_col = self.prev_ask > 0.0
+                && (bid >= self.prev_ask
+                    || ask > self.prev_ask
+                    || (ask == self.prev_ask
+                        && self.prev_ask_sz > 0.0
+                        && ask_sz.is_finite()
+                        && ask_sz <= self.prev_ask_sz * keep_frac));
             (bid_col, ask_col)
         } else {
             (false, false)

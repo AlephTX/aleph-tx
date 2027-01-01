@@ -598,7 +598,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .core
             .entry_open_ms()
             .map_or(0, |open_ms| now_ms.saturating_sub(open_ms));
-        let hard_timeout_cap_ms = self.cfg.max_hold_ms.saturating_mul(2);
+        let hard_timeout_cap_ms = self.cfg.effective_max_hold_ms().saturating_mul(2);
         if !(timed_out
             && !self.core.is_emergency_adl_delta_breach()
             && hold_ms < hard_timeout_cap_ms)

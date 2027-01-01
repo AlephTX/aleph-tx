@@ -26,6 +26,7 @@ pub(crate) use fx::{resolve_fx_with_bounds, scale_book_prices_sided};
 pub(crate) mod ids;
 #[path = "pair_basis_leg2_guard.rs"]
 mod leg2_guard;
+pub(crate) use leg2_guard::preview_kalman_entry_allowed;
 pub use leg2_guard::{
     Leg2LiquidityGuardConfig, Leg2LiquidityGuardOverride, PassiveExitFeeScaledIocConfig,
 };
@@ -41,6 +42,9 @@ mod entry_limits_tests;
 #[cfg(test)]
 #[path = "pair_basis_fx_exit_tests.rs"]
 mod fx_exit_tests;
+#[cfg(test)]
+#[path = "pair_basis_m49_tests.rs"]
+mod m49_tests;
 #[cfg(test)]
 #[path = "pair_basis_prelaunch_tests.rs"]
 mod prelaunch_tests;
@@ -209,6 +213,11 @@ pub struct PairBasisConfig {
     /// Optional entry floor in bps at both final limits, after reserving two taker fees per leg.
     #[serde(default)]
     pub leg1_edge_bounded_min_net_bps: Option<f64>,
+    /// Optional Leg-2 adverse slippage reserve (bps, `<= slippage_bps`) used to anchor
+    /// `leg1_edge_bounded_min_net_bps` on Leg-2 L2 crossing VWAP instead of worst-case
+    /// emergency `slippage_bps` (`None` preserves legacy full-`slippage_bps` wire bounding).
+    #[serde(default)]
+    pub leg2_entry_slip_reserve_bps: Option<f64>,
     /// Optional resting wait window (ms) for Exit-Only `PostOnly` Leg-1 orders (`0` disables).
     #[serde(default)]
     pub passive_exit_wait_ms: u64,
@@ -280,6 +289,12 @@ pub struct PairBasisConfig {
     /// `MarginEfficiency` ranking is active (e.g. `1.0` for 24/7 crypto vs `1.5` for equity RWA).
     #[serde(default)]
     pub off_hours_imr_multiplier: Option<f64>,
+    /// Optional session-regime parameter overrides (US RTH vs Off-Hours entry/exit/slippage).
+    #[serde(default)]
+    pub session_bands: Option<crate::strategy::basis_core::BasisSessionBandsConfig>,
+    /// Optional online 1D Kalman slow-equilibrium basis & OU stationarity filter.
+    #[serde(default)]
+    pub kalman_basis: Option<crate::strategy::kalman_basis::KalmanBasisConfig>,
 }
 
 fn default_max_incomplete_cash_cycles() -> u64 {
@@ -312,7 +327,7 @@ impl PairBasisConfig {
             require_reference_oracle_for_entry: self.market_meta.require_reference_oracle_for_entry,
             residual_policy: ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg,
             adl_delta_breaker: AdlDeltaBreakerConfig::default(),
-            kalman_basis: None,
+            kalman_basis: self.kalman_basis,
             funding_settlement: self.market_meta.funding_settlement,
             multi_oracle: self.market_meta.multi_oracle,
             latency_budget: LatencyBudgetConfig::default(),
@@ -323,7 +338,7 @@ impl PairBasisConfig {
             hedge_exit_fee_bps: self.hedge.taker_fee_bps,
             fee_rebate_bps: 0.0,
             take_fraction: self.entry_take_fraction,
-            session_bands: None,
+            session_bands: self.session_bands,
             toxicity_guard: self.toxicity_guard,
         }
     }
@@ -345,11 +360,12 @@ impl PairBasisConfig {
         let audit = audit_pair_capabilities(&self.primary, &self.hedge, self.dual_taker_required)?;
         self.to_basis_core_config().validate()?;
         self.to_leg_constraints()?;
+        let max_eff_slip = self.max_effective_slippage_bps();
         ensure!(
             self.orphan_unwind_slippage_bps.is_finite()
-                && self.orphan_unwind_slippage_bps >= self.slippage_bps
+                && self.orphan_unwind_slippage_bps >= max_eff_slip
                 && self.orphan_unwind_slippage_bps <= 200.0,
-            "orphan_unwind_slippage_bps must be in [slippage_bps, 200]"
+            "orphan_unwind_slippage_bps must be in [max_effective_slippage_bps, 200]"
         );
         ensure!(
             self.daily_loss_limit_pct.is_finite()
@@ -368,6 +384,12 @@ impl PairBasisConfig {
             ensure!(
                 min_net_bps.is_finite() && (-50.0..=200.0).contains(&min_net_bps),
                 "leg1_edge_bounded_min_net_bps must be finite and in [-50, 200]"
+            );
+        }
+        if let Some(reserve_bps) = self.leg2_entry_slip_reserve_bps {
+            ensure!(
+                reserve_bps.is_finite() && (0.0..=max_eff_slip).contains(&reserve_bps),
+                "leg2_entry_slip_reserve_bps must be finite and in [0, max_effective_slippage_bps]"
             );
         }
         ensure!(
@@ -437,21 +459,12 @@ impl PairBasisConfig {
     }
 
     /// Compute the effective exit hurdle (bps) for an open position held for `hold_ms`.
-    ///
-    /// Returns `self.exit_bp` unchanged until `exit_taper_start_ms`, then linearly relaxes down
-    /// to `exit_taper_floor_bp` as `hold_ms` approaches `max_hold_ms`.
     #[must_use]
     pub fn effective_exit_bp(&self, hold_ms: u64) -> f64 {
-        let (Some(start_ms), Some(floor_bp)) = (self.exit_taper_start_ms, self.exit_taper_floor_bp)
-        else {
-            return self.exit_bp;
-        };
-        if hold_ms <= start_ms || self.max_hold_ms <= start_ms || !floor_bp.is_finite() {
-            return self.exit_bp;
-        }
-        let span = (self.max_hold_ms - start_ms) as f64;
-        let frac = ((hold_ms - start_ms) as f64 / span).clamp(0.0, 1.0);
-        self.exit_bp + frac * (floor_bp - self.exit_bp)
+        self.effective_exit_bp_for_regime(
+            hold_ms,
+            crate::strategy::kalman_basis::SessionRegime::OffHours,
+        )
     }
 
     /// Validate and resolve cross-stablecoin FX multipliers and parity-fallback trust state.
