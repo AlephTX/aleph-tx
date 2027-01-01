@@ -1787,23 +1787,7 @@ async fn run_private_ws_loop(
                                 }
                                 Err(err) => {
                                     let (frame_type, channel) =
-                                        serde_json::from_str::<serde_json::Value>(text.as_str())
-                                            .ok()
-                                            .map_or_else(
-                                                || ("invalid_json".to_owned(), "unknown".to_owned()),
-                                                |v| {
-                                                    (
-                                                        v.get("type")
-                                                            .and_then(|x| x.as_str())
-                                                            .unwrap_or("unknown")
-                                                            .to_owned(),
-                                                        v.get("channel")
-                                                            .and_then(|x| x.as_str())
-                                                            .unwrap_or("none")
-                                                            .to_owned(),
-                                                    )
-                                                },
-                                            );
+                                        parse::extract_error_frame_tags(text.as_str());
                                     lost_reason = Some(format!(
                                         "private frame parse error (type={frame_type}, channel={channel}): {err:#}"
                                     ));
@@ -2125,17 +2109,21 @@ async fn handle_private_frame(
     conn: &mut ConnState,
     event_tx: &mpsc::Sender<PrivateWsEvent>,
 ) -> Result<FrameAction> {
-    let val: serde_json::Value =
-        serde_json::from_str(raw).context("invalid JSON in private WS frame")?;
-    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let is_snapshot_flag = val.get("isSnapshot").and_then(|v| v.as_bool()).or_else(|| {
-        val.get("contents")
-            .and_then(|c| c.get("isSnapshot"))
-            .and_then(|v| v.as_bool())
-    });
+    use crate::exchanges::ws_json_fast::{parse_bool, parse_cow_str, parse_u64};
+
+    let env = match parse::scan_arcus_private_envelope(raw) {
+        Ok(Some(env)) => env,
+        Ok(None) => return Ok(FrameAction::None),
+        Err(()) => {
+            serde_json::from_str::<serde::de::IgnoredAny>(raw)
+                .context("invalid JSON in private WS frame")?;
+            return Err(anyhow!("invalid JSON in private WS frame"));
+        }
+    };
+    let msg_type = env.msg_type_cow();
 
     if matches!(
-        msg_type,
+        msg_type.as_ref(),
         "connected" | "pong" | "ping" | "heartbeat" | "unsubscribed"
     ) {
         return Ok(FrameAction::None);
@@ -2145,13 +2133,12 @@ async fn handle_private_frame(
     // retrying, and "No client action is needed". The consumer stays unhealthy meanwhile
     // because its readiness requires the `subscribed` snapshots.
     if msg_type == "degraded" {
+        let ch = env.channel_cow();
+        let reason = env.reason.and_then(parse_cow_str);
         tracing::warn!(
-            channel = val.get("channel").and_then(|v| v.as_str()).unwrap_or(""),
-            reason = val.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
-            retry_after_ms = val
-                .get("retryAfterMs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
+            channel = ch.as_deref().unwrap_or(""),
+            reason = reason.as_deref().unwrap_or(""),
+            retry_after_ms = env.retry_after_ms.and_then(parse_u64).unwrap_or(0),
             "Arcus private WS subscription degraded; waiting for snapshot"
         );
         return Ok(FrameAction::None);
@@ -2159,20 +2146,21 @@ async fn handle_private_frame(
 
     // `get orders` RPC response (`{"method":"orders","id":1,"status":200,"result":{...}}`
     // or `{"type":"get","id":1,"data":{...}}`).
-    let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let rpc_body = val
-        .get("result")
-        .or_else(|| val.get("data"))
-        .or_else(|| val.get("response"))
-        .or_else(|| val.get("contents"))
-        .unwrap_or(&val);
-    let rpc_id = val.get("id").and_then(|v| v.as_u64());
+    let rpc_id = env.rpc_id();
     let is_pending_rpc = rpc_id.is_some_and(|id| conn.in_flight.contains_key(&id));
     if msg_type == "get"
         || is_pending_rpc
-        || (rpc_id.is_some() && (method == "orders" || rpc_body.get("openOrders").is_some()))
+        || (rpc_id.is_some() && (env.method_cow() == "orders" || env.rpc_body_has_open_orders(raw)))
     {
         use super::ws_codec::{ArcusWsResponseClass, classify_ws_value};
+        let val: serde_json::Value =
+            serde_json::from_str(raw).context("invalid JSON in private WS frame")?;
+        let rpc_body = val
+            .get("result")
+            .or_else(|| val.get("data"))
+            .or_else(|| val.get("response"))
+            .or_else(|| val.get("contents"))
+            .unwrap_or(&val);
         // A reply after its deadline was already counted as a failure and retried.
         if rpc_id.is_some_and(|id| conn.abandoned.remove(&id)) {
             return Ok(FrameAction::None);
@@ -2239,37 +2227,34 @@ async fn handle_private_frame(
     }
 
     if msg_type == "error" {
-        let msg = val
-            .get("message")
-            .or_else(|| val.get("error").and_then(|e| e.get("message").or(Some(e))))
-            .and_then(|v| v.as_str())
-            .unwrap_or("private WS error");
-        return Ok(FrameAction::StreamLost(msg.to_owned()));
+        return Ok(FrameAction::StreamLost(env.error_message().into_owned()));
     }
 
     let is_subscribed = msg_type == "subscribed";
-    let is_snapshot = is_snapshot_flag.unwrap_or(is_subscribed);
-    let Some(channel_name) = val.get("channel").and_then(|v| v.as_str()) else {
+    let Some(channel_name) = env.channel_cow() else {
         return Ok(FrameAction::None);
     };
-    let Some(channel) = PrivateChannel::parse(channel_name) else {
+    let Some(channel) = PrivateChannel::parse(channel_name.as_ref()) else {
         return Ok(FrameAction::None);
     };
-    let contents = val.get("contents").unwrap_or(&val);
-    let envelope_seq = val
-        .get("sequenceNumber")
-        .and_then(|v| v.as_u64())
-        .or_else(|| contents.get("sequenceNumber").and_then(|v| v.as_u64()))
-        .or_else(|| contents.get("lastSequenceId").and_then(|v| v.as_u64()));
+    let contents_raw = env.contents.unwrap_or(raw);
+    let meta = parse::scan_contents_meta(contents_raw);
+    let is_snapshot = env
+        .is_snapshot
+        .and_then(parse_bool)
+        .or(meta.is_snapshot)
+        .unwrap_or(is_subscribed);
+    let envelope_seq = env
+        .sequence_number
+        .and_then(parse_u64)
+        .or(meta.sequence_number)
+        .or(meta.last_sequence_id);
 
     match channel {
         PrivateChannel::Orders => {
-            if is_snapshot
-                || contents.get("openOrders").is_some()
-                || contents.get("recentClosedOrders").is_some()
-            {
+            if is_snapshot || meta.has_open_orders || meta.has_recent_closed {
                 let (open_orders, recent_closed_orders, snap_seq) =
-                    parse_orders_snapshot(contents)?;
+                    parse::parse_orders_snapshot_raw(contents_raw)?;
                 let seq = snap_seq.or(envelope_seq);
                 match seq {
                     Some(s) => seq_tracker.observe_snapshot(PrivateChannel::Orders, Some(s)),
@@ -2289,7 +2274,7 @@ async fn handle_private_frame(
                 return Ok(FrameAction::None);
             }
 
-            let mut orders = parse_orders_delta(contents)?;
+            let mut orders = parse::parse_orders_delta_raw(contents_raw)?;
             let mut rows = order_rows(&orders);
             if rows.is_empty()
                 && let Some(s) = envelope_seq
@@ -2344,7 +2329,7 @@ async fn handle_private_frame(
         }
 
         PrivateChannel::UserFills => {
-            let fills = parse_user_fills(contents, is_subscribed)?;
+            let fills = parse::parse_user_fills_raw(contents_raw, is_subscribed)?;
             let row_seqs: Vec<SequencedRow<'_>> = fills
                 .iter()
                 .filter_map(|f| {
@@ -2406,7 +2391,7 @@ async fn handle_private_frame(
 
         PrivateChannel::Positions => {
             validate_no_duplicate_json_keys(raw)?;
-            let (positions, pos_seq) = parse_positions(contents)?;
+            let (positions, pos_seq) = positions_parser::parse_positions_raw(contents_raw)?;
             let seq = pos_seq.or(envelope_seq);
             if is_snapshot {
                 seq_tracker.observe_snapshot(PrivateChannel::Positions, seq);
@@ -2443,18 +2428,14 @@ async fn handle_private_frame(
         }
 
         PrivateChannel::Account => {
-            if contents
-                .get("noActivity")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                if let Some(addr) = contents.get("address").and_then(|v| v.as_str()) {
+            if meta.no_activity {
+                if let Some(addr) = meta.address.as_deref() {
                     ensure!(
                         addr.eq_ignore_ascii_case(&cfg.address),
                         "Arcus noActivity account WS address mismatch"
                     );
                 }
-                if let Some(idx) = contents.get("accountIndex").and_then(|v| v.as_u64()) {
+                if let Some(idx) = meta.account_index_raw.and_then(parse_u64) {
                     ensure!(
                         idx == u64::from(cfg.account_index),
                         "Arcus noActivity accountIndex mismatch: expected {}, got {idx}",
@@ -2477,20 +2458,17 @@ async fn handle_private_frame(
                 return Ok(FrameAction::None);
             }
 
-            if !is_snapshot
-                && contents.get("accountEquity").is_none()
-                && contents.get("equity").is_none()
-            {
-                if let Some(addr) = contents.get("address").and_then(|v| v.as_str()) {
+            if !is_snapshot && !meta.has_account_equity && !meta.has_equity {
+                if let Some(addr) = meta.address.as_deref() {
                     ensure!(
                         addr.eq_ignore_ascii_case(&cfg.address),
                         "Arcus account WS activity address mismatch"
                     );
                 }
-                if let Some(idx) = contents
-                    .get("accountIndex")
-                    .or_else(|| val.get("accountIndex"))
-                    .and_then(|v| v.as_u64())
+                if let Some(idx) = meta
+                    .account_index_raw
+                    .or(env.account_index)
+                    .and_then(parse_u64)
                 {
                     ensure!(
                         idx == u64::from(cfg.account_index),
@@ -2501,7 +2479,7 @@ async fn handle_private_frame(
                 return Ok(FrameAction::None);
             }
 
-            let snap = parse_account_snapshot(contents)?;
+            let snap = parse::parse_account_snapshot_raw(contents_raw, meta.has_account_equity)?;
             if let Some(addr) = &snap.address {
                 ensure!(
                     addr.eq_ignore_ascii_case(&cfg.address),
@@ -2530,65 +2508,10 @@ async fn handle_private_frame(
     }
 }
 
-/// Parse an `orders` snapshot keeping `openOrders` and `recentClosedOrders` strictly separate.
-pub fn parse_orders_snapshot(
-    contents: &serde_json::Value,
-) -> Result<(Vec<ArcusWsOrder>, Vec<ArcusWsOrder>, Option<u64>)> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct OrdersSnapshotWire {
-        #[serde(default)]
-        open_orders: Vec<ArcusWsOrder>,
-        #[serde(default)]
-        recent_closed_orders: Vec<ArcusWsOrder>,
-        #[serde(default, alias = "lastSequenceId")]
-        sequence_number: Option<u64>,
-    }
-    let parsed: OrdersSnapshotWire =
-        serde_json::from_value(contents.clone()).context("invalid orders snapshot")?;
-    Ok((
-        parsed.open_orders,
-        parsed.recent_closed_orders,
-        parsed.sequence_number,
-    ))
-}
+#[path = "private_ws_parse.rs"]
+mod parse;
 
-fn parse_orders_delta(contents: &serde_json::Value) -> Result<Vec<ArcusWsOrder>> {
-    if contents.is_array() {
-        return Ok(serde_json::from_value(contents.clone())?);
-    }
-    for key in ["orders", "orderUpdates", "updates", "data"] {
-        if let Some(arr) = contents.get(key).and_then(|v| v.as_array()) {
-            return Ok(serde_json::from_value(serde_json::Value::Array(
-                arr.clone(),
-            ))?);
-        }
-    }
-    if let Some(obj) = contents.get("order") {
-        return Ok(vec![serde_json::from_value(obj.clone())?]);
-    }
-    if contents.is_object() && contents.get("orderId").is_none() {
-        return Ok(Vec::new());
-    }
-    Ok(vec![serde_json::from_value(contents.clone())?])
-}
-
-fn parse_user_fills(c: &serde_json::Value, is_sub: bool) -> Result<Vec<ArcusWsFill>> {
-    if c.is_array() {
-        return Ok(serde_json::from_value(c.clone())?);
-    }
-    if let Some(arr) = c.get("fills").filter(|v| v.is_array()) {
-        return Ok(serde_json::from_value(arr.clone())?);
-    }
-    if let Some(obj) = c.get("fill").filter(|v| !v.is_null()) {
-        return Ok(vec![serde_json::from_value(obj.clone())?]);
-    }
-    let no_id = c.get("tradeId").is_none() && c.get("orderId").is_none();
-    if is_sub && c.is_object() && no_id && c.get("fills").is_none_or(serde_json::Value::is_null) {
-        return Ok(Vec::new());
-    }
-    Ok(vec![serde_json::from_value(c.clone())?])
-}
+pub use parse::{ArcusPrivateFastClass, classify_arcus_private_frame, parse_orders_snapshot};
 
 #[path = "private_ws_positions.rs"]
 mod positions_parser;
@@ -2596,18 +2519,6 @@ mod positions_parser;
 pub use positions_parser::{
     parse_positions, parse_positions_from_str, validate_no_duplicate_json_keys,
 };
-
-fn parse_account_snapshot(contents: &serde_json::Value) -> Result<ArcusWsAccountSnapshot> {
-    // Support both `accountEquity` and `equity` key aliases cleanly.
-    let mut normalized = contents.clone();
-    if let Some(obj) = normalized.as_object_mut()
-        && !obj.contains_key("accountEquity")
-        && let Some(eq) = obj.get("equity").cloned()
-    {
-        obj.insert("accountEquity".to_owned(), eq);
-    }
-    serde_json::from_value(normalized).context("invalid Arcus account snapshot")
-}
 
 #[cfg(test)]
 #[path = "private_ws_tests.rs"]

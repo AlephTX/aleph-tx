@@ -63,9 +63,11 @@ pub(super) struct FillDedup {
 impl FillDedup {
     pub(super) fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
+        // Double initial map capacity so FIFO evict-then-insert keeps `len <= buckets / 2`
+        // and lets hashbrown clear tombstones via zero-alloc `rehash_in_place`.
         Self {
             capacity,
-            seen: HashMap::with_capacity(capacity),
+            seen: HashMap::with_capacity(capacity.saturating_mul(2)),
             order: VecDeque::with_capacity(capacity),
         }
     }

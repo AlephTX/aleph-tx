@@ -107,3 +107,170 @@ async fn zero_write_timeout_is_rejected() {
     cfg.write_timeout = Duration::ZERO;
     assert!(HyperliquidPrivateWs::spawn(cfg).is_err());
 }
+
+#[test]
+fn zero_dom_classifier_covers_acks_keepalives_and_depth_limit() {
+    let cfg = HyperliquidPrivateWsConfig::new("ws://127.0.0.1:1", SYNTH_USER).unwrap();
+    assert_eq!(
+        classify_hyperliquid_private_frame(r#"{"channel":"pong"}"#, &cfg),
+        HyperliquidPrivateFastClass::Keepalive
+    );
+    let ack_orders = json!({
+        "channel": "subscriptionResponse",
+        "data": {
+            "method": "subscribe",
+            "subscription": { "type": "orderUpdates", "user": SYNTH_USER }
+        }
+    })
+    .to_string();
+    assert_eq!(
+        classify_hyperliquid_private_frame(&ack_orders, &cfg),
+        HyperliquidPrivateFastClass::SubscriptionAck(HyperliquidPrivateChannel::OrderUpdates)
+    );
+    let ack_unsub = json!({
+        "channel": "subscriptionResponse",
+        "data": {
+            "method": "unsubscribe",
+            "subscription": { "type": "userFills", "user": SYNTH_USER }
+        }
+    })
+    .to_string();
+    assert_eq!(
+        classify_hyperliquid_private_frame(&ack_unsub, &cfg),
+        HyperliquidPrivateFastClass::Keepalive
+    );
+    assert_eq!(
+        classify_hyperliquid_private_frame(r#"{"channel":"orderUpdates","data":[]}"#, &cfg),
+        HyperliquidPrivateFastClass::Stateful
+    );
+    assert_eq!(
+        classify_hyperliquid_private_frame("42", &cfg),
+        HyperliquidPrivateFastClass::NonObject
+    );
+    assert_eq!(
+        classify_hyperliquid_private_frame("{bad", &cfg),
+        HyperliquidPrivateFastClass::Malformed
+    );
+    let deep = format!(
+        "{{\"channel\":\"pong\",\"x\":{}{}}}",
+        "[".repeat(128),
+        "]".repeat(128)
+    );
+    assert_eq!(
+        classify_hyperliquid_private_frame(&deep, &cfg),
+        HyperliquidPrivateFastClass::Malformed
+    );
+}
+
+#[tokio::test]
+async fn zero_dom_handler_parses_object_shapes_errors_and_user_mismatch() {
+    let cfg = HyperliquidPrivateWsConfig::new("ws://127.0.0.1:1", SYNTH_USER).unwrap();
+    let metrics = HyperliquidPrivateWsMetrics::default();
+    let mut fills_seen = FillDedup::new(8);
+    let (tx, mut rx) = mpsc::channel(8);
+
+    // Object-form orderUpdates with nested isSnapshot.
+    let obj_orders = json!({
+        "channel": "orderUpdates",
+        "data": {
+            "isSnapshot": true,
+            "orders": [{
+                "order": {
+                    "coin": "BTC", "side": "B", "limitPx": "95000", "sz": "0.5",
+                    "oid": 77, "timestamp": 1700000001000_u64
+                },
+                "status": "open",
+                "statusTimestamp": 1700000001001_u64
+            }]
+        }
+    })
+    .to_string();
+    assert_eq!(
+        handle_private_frame(&obj_orders, 1, &cfg, &tx, &mut fills_seen, &metrics)
+            .await
+            .unwrap(),
+        FrameEffect::Continue
+    );
+    match rx.try_recv().unwrap() {
+        HyperliquidPrivateWsEvent::OrderUpdate {
+            is_snapshot,
+            orders,
+            ..
+        } => {
+            assert!(is_snapshot);
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].order.oid, 77);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Error object & string forms.
+    assert_eq!(
+        handle_private_frame(
+            r#"{"channel":"error","data":{"message":"rate limit"}}"#,
+            1,
+            &cfg,
+            &tx,
+            &mut fills_seen,
+            &metrics
+        )
+        .await
+        .unwrap(),
+        FrameEffect::Lost("rate limit".to_owned())
+    );
+    assert_eq!(
+        handle_private_frame(
+            r#"{"channel":"error","data":"plain error"}"#,
+            1,
+            &cfg,
+            &tx,
+            &mut fills_seen,
+            &metrics
+        )
+        .await
+        .unwrap(),
+        FrameEffect::Lost("plain error".to_owned())
+    );
+    // Foreign user in userFills payload must fail closed.
+    let wrong_user = json!({
+        "channel": "userFills",
+        "data": {
+            "user": "0x2222222222222222222222222222222222222222",
+            "fills": []
+        }
+    })
+    .to_string();
+    assert!(
+        handle_private_frame(&wrong_user, 1, &cfg, &tx, &mut fills_seen, &metrics)
+            .await
+            .is_err()
+    );
+    // Non-object valid JSON is ignored, malformed JSON fails closed.
+    assert_eq!(
+        handle_private_frame("[]", 1, &cfg, &tx, &mut fills_seen, &metrics)
+            .await
+            .unwrap(),
+        FrameEffect::Continue
+    );
+    assert!(
+        handle_private_frame("{bad", 1, &cfg, &tx, &mut fills_seen, &metrics)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn fill_dedup_fifo_rollover_remains_bounded_with_doubled_capacity() {
+    let mut dedup = FillDedup::new(16);
+    for i in 1_u64..=128 {
+        let fill: UserFill = serde_json::from_value(json!({
+            "coin": "BTC", "px": "95000", "sz": "0.1", "side": "B",
+            "time": 1700000000000_u64 + i, "oid": i, "tid": i,
+            "crossed": false, "fee": "0.01", "feeToken": "USDC"
+        }))
+        .unwrap();
+        assert_eq!(dedup.insert(&fill), FillObservation::New);
+        assert_eq!(dedup.insert(&fill), FillObservation::Duplicate);
+    }
+    assert_eq!(dedup.len(), 16);
+}

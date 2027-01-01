@@ -18,11 +18,15 @@
 use super::client::{LocatedOrder, UserFill};
 use super::model::{Network, validate_hex};
 use super::ws_codec::hyperliquid_ws_url;
+use crate::exchanges::ws_json_fast::{
+    FastObjectScan, parse_bool, parse_cow_str, scan_top_level_fields,
+};
 use crate::transport::ReconnectBackoff;
 use anyhow::{Context, Result, anyhow, ensure};
 use futures::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::HashSet,
     sync::{
         Arc,
@@ -350,7 +354,9 @@ pub fn build_subscribe_messages(cfg: &HyperliquidPrivateWsConfig) -> Result<Vec<
 }
 
 mod fill_dedup;
+mod parse;
 use fill_dedup::{FillDedup, FillObservation};
+pub use parse::{HyperliquidPrivateFastClass, classify_hyperliquid_private_frame};
 
 /// Why one connection ended.
 enum ConnectionEnd {
@@ -658,16 +664,6 @@ async fn run_connection(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserFillsPayload {
-    #[serde(default)]
-    is_snapshot: Option<bool>,
-    #[serde(default)]
-    user: Option<String>,
-    fills: Vec<UserFill>,
-}
-
 /// Result of handling one text frame.
 #[derive(Debug, PartialEq, Eq)]
 enum FrameEffect {
@@ -678,34 +674,6 @@ enum FrameEffect {
     ReceiverDropped,
 }
 
-fn subscription_ack_channel(
-    val: &serde_json::Value,
-    cfg: &HyperliquidPrivateWsConfig,
-) -> Option<HyperliquidPrivateChannel> {
-    let data = val.get("data")?;
-    if data
-        .get("method")
-        .and_then(|v| v.as_str())
-        .is_some_and(|m| m != "subscribe")
-    {
-        return None;
-    }
-    let sub = data.get("subscription")?;
-    if sub
-        .get("user")
-        .and_then(|v| v.as_str())
-        .is_some_and(|u| !u.eq_ignore_ascii_case(&cfg.user))
-    {
-        return None;
-    }
-    let channel = match sub.get("type").and_then(|v| v.as_str())? {
-        "orderUpdates" => HyperliquidPrivateChannel::OrderUpdates,
-        "userFills" => HyperliquidPrivateChannel::UserFills,
-        _ => return None,
-    };
-    cfg.channels.contains(&channel).then_some(channel)
-}
-
 async fn handle_private_frame(
     raw: &str,
     epoch: u64,
@@ -714,47 +682,29 @@ async fn handle_private_frame(
     fills_seen: &mut FillDedup,
     metrics: &HyperliquidPrivateWsMetrics,
 ) -> Result<FrameEffect> {
-    let val: serde_json::Value =
-        serde_json::from_str(raw).context("invalid JSON in Hyperliquid private WS frame")?;
-    let channel = val.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+    let [f_channel, f_is_snap, f_data] =
+        match scan_top_level_fields(raw, ["channel", "isSnapshot", "data"]) {
+            FastObjectScan::Fields(fields) => fields,
+            FastObjectScan::NonObjectValid => return Ok(FrameEffect::Continue),
+            FastObjectScan::Malformed => {
+                serde_json::from_str::<serde::de::IgnoredAny>(raw)
+                    .context("invalid JSON in Hyperliquid private WS frame")?;
+                anyhow::bail!("invalid JSON in Hyperliquid private WS frame");
+            }
+        };
+    let channel = f_channel
+        .and_then(parse_cow_str)
+        .unwrap_or(Cow::Borrowed(""));
 
-    let event = match channel {
+    let event = match channel.as_ref() {
         "subscriptionResponse" => {
-            return Ok(subscription_ack_channel(&val, cfg)
+            return Ok(parse::subscription_ack_channel_raw(f_data, cfg)
                 .map_or(FrameEffect::Continue, FrameEffect::Acked));
         }
-        "error" => {
-            let reason = val
-                .get("data")
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
-                })
-                .unwrap_or_else(|| "Hyperliquid WS error frame".to_owned());
-            return Ok(FrameEffect::Lost(reason));
-        }
+        "error" => return Ok(FrameEffect::Lost(parse::parse_error_reason(f_data))),
         "orderUpdates" => {
-            let top_snapshot = val.get("isSnapshot").and_then(|v| v.as_bool());
-            let data = val
-                .get("data")
-                .ok_or_else(|| anyhow!("missing orderUpdates data"))?;
-            let (is_snapshot, mut orders) = if data.is_array() {
-                let parsed: Vec<LocatedOrder> =
-                    serde_json::from_value(data.clone()).context("invalid orderUpdates array")?;
-                (top_snapshot.unwrap_or(false), parsed)
-            } else if data.is_object() {
-                let data_snapshot = data.get("isSnapshot").and_then(|v| v.as_bool());
-                let raw_orders = data
-                    .get("orders")
-                    .ok_or_else(|| anyhow!("missing orders in orderUpdates object"))?;
-                let parsed: Vec<LocatedOrder> = serde_json::from_value(raw_orders.clone())
-                    .context("invalid orderUpdates orders list")?;
-                (top_snapshot.or(data_snapshot).unwrap_or(false), parsed)
-            } else {
-                anyhow::bail!("unexpected orderUpdates data shape");
-            };
-
+            let (is_snapshot, mut orders) =
+                parse::parse_order_updates_raw(f_is_snap.and_then(parse_bool), f_data)?;
             orders.retain(|o| cfg.coin_filter.matches(&o.order.coin));
             if !is_snapshot && orders.is_empty() {
                 return Ok(FrameEffect::Continue);
@@ -766,28 +716,8 @@ async fn handle_private_frame(
             }
         }
         "userFills" => {
-            let top_snapshot = val.get("isSnapshot").and_then(|v| v.as_bool());
-            let data = val
-                .get("data")
-                .ok_or_else(|| anyhow!("missing userFills data"))?;
-            let (is_snapshot, mut fills) = if data.is_array() {
-                let parsed: Vec<UserFill> =
-                    serde_json::from_value(data.clone()).context("invalid userFills array")?;
-                (top_snapshot.unwrap_or(false), parsed)
-            } else {
-                let parsed: UserFillsPayload =
-                    serde_json::from_value(data.clone()).context("invalid userFills payload")?;
-                if let Some(user) = &parsed.user {
-                    ensure!(
-                        user.eq_ignore_ascii_case(&cfg.user),
-                        "Hyperliquid userFills user mismatch"
-                    );
-                }
-                (
-                    top_snapshot.or(parsed.is_snapshot).unwrap_or(false),
-                    parsed.fills,
-                )
-            };
+            let (is_snapshot, mut fills) =
+                parse::parse_user_fills_raw(f_is_snap.and_then(parse_bool), f_data, &cfg.user)?;
 
             let mut disputes = std::collections::BTreeSet::new();
             let mut dropped = 0;
@@ -1579,15 +1509,23 @@ mod tests {
         let other_user = json!({ "channel": "subscriptionResponse", "data": {
             "method": "subscribe",
             "subscription": { "type": "userFills", "user": "0x2222222222222222222222222222222222222222" }
-        }});
-        assert_eq!(subscription_ack_channel(&other_user, &core), None);
+        }})
+        .to_string();
+        assert_eq!(
+            classify_hyperliquid_private_frame(&other_user, &core),
+            HyperliquidPrivateFastClass::Keepalive
+        );
         let mut fills_only = core.clone();
         fills_only.channels = vec![HyperliquidPrivateChannel::UserFills];
         let order_ack = json!({ "channel": "subscriptionResponse", "data": {
             "method": "subscribe",
             "subscription": { "type": "orderUpdates", "user": SYNTH_USER.to_ascii_lowercase() }
-        }});
-        assert_eq!(subscription_ack_channel(&order_ack, &fills_only), None);
+        }})
+        .to_string();
+        assert_eq!(
+            classify_hyperliquid_private_frame(&order_ack, &fills_only),
+            HyperliquidPrivateFastClass::Keepalive
+        );
     }
 }
 

@@ -266,30 +266,20 @@ enum ChannelKind {
 }
 
 impl ChannelKind {
-    fn parse(msg_type: &str, normalized_channel: &str) -> Option<(Self, bool)> {
+    fn parse(msg_type: &str, channel: &str) -> Option<(Self, bool)> {
         let (is_snapshot, kind_str) = msg_type
             .strip_prefix("subscribed/")
             .map(|rest| (true, rest))
             .or_else(|| msg_type.strip_prefix("update/").map(|rest| (false, rest)))?;
-
-        let kind = match kind_str {
-            "account_all_orders" => Self::AllOrders,
-            "account_market" => Self::Market,
-            "account_all_positions" => Self::AllPositions,
-            "account_all_trades" => Self::AllTrades,
+        let (kind, name) = match kind_str {
+            "account_all_orders" => (Self::AllOrders, "account_all_orders"),
+            "account_market" => (Self::Market, "account_market"),
+            "account_all_positions" => (Self::AllPositions, "account_all_positions"),
+            "account_all_trades" => (Self::AllTrades, "account_all_trades"),
             _ => return None,
         };
-
-        let prefix = match kind {
-            Self::AllOrders => "account_all_orders/",
-            Self::Market => "account_market/",
-            Self::AllPositions => "account_all_positions/",
-            Self::AllTrades => "account_all_trades/",
-        };
-        if !normalized_channel.starts_with(prefix) {
-            return None;
-        }
-        Some((kind, is_snapshot))
+        let rest = channel.trim().strip_prefix(name)?;
+        (rest.starts_with('/') || rest.starts_with(':')).then_some((kind, is_snapshot))
     }
 }
 
@@ -1468,9 +1458,8 @@ async fn run_connection(
                 if matches!(msg_opt, Some(Ok(_))) {
                     stale_sleep.as_mut().reset(Instant::now() + stale_timeout);
                 }
-                let text = match msg_opt {
-                    Some(Ok(Message::Text(text))) => Some(text.as_str().to_owned()),
-                    Some(Ok(Message::Binary(bytes))) => std::str::from_utf8(&bytes).ok().map(str::to_owned),
+                let frame_msg = match msg_opt {
+                    Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => Some(msg),
                     Some(Ok(Message::Ping(payload))) => {
                         match send_ws_bounded(
                             &mut ws,
@@ -1498,8 +1487,16 @@ async fn run_connection(
                     None => return lost("unexpected private WS EOF".to_owned(), ready_at),
                     Some(Err(err)) => return lost(format!("private WS read error: {err}"), ready_at),
                 };
-                let Some(text) = text else { continue };
-                match handle_private_frame(&text, cfg, &mut sub_guard, tracker, event_tx, metrics).await {
+                let Some(frame_msg) = frame_msg else { continue };
+                let text = match &frame_msg {
+                    Message::Text(text) => text.as_str(),
+                    Message::Binary(bytes) => match std::str::from_utf8(bytes) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    },
+                    _ => continue,
+                };
+                match handle_private_frame(text, cfg, &mut sub_guard, tracker, event_tx, metrics).await {
                     Ok(FrameControl::Continue) => {}
                     Ok(FrameControl::SendPong) => {
                         match send_ws_bounded(
@@ -1591,37 +1588,42 @@ async fn handle_private_frame(
     event_tx: &mpsc::Sender<LighterPrivateWsEvent>,
     metrics: &LighterPrivateWsMetrics,
 ) -> Result<FrameControl> {
-    let val: serde_json::Value =
-        serde_json::from_str(raw).context("invalid JSON in Lighter private WS frame")?;
-    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    use crate::exchanges::ws_json_fast::is_json_null;
+
+    let env = match parse::scan_lighter_private_envelope(raw) {
+        Ok(Some(env)) => env,
+        Ok(None) => return Ok(FrameControl::Continue),
+        Err(()) => {
+            serde_json::from_str::<serde::de::IgnoredAny>(raw)
+                .context("invalid JSON in Lighter private WS frame")?;
+            bail!("invalid JSON in Lighter private WS frame");
+        }
+    };
+    let msg_type = env.msg_type_cow();
 
     if msg_type == "ping" {
         return Ok(FrameControl::SendPong);
     }
-    if matches!(msg_type, "connected" | "pong" | "heartbeat") {
+    if matches!(msg_type.as_ref(), "connected" | "pong" | "heartbeat") {
         return Ok(FrameControl::Continue);
     }
 
     // Never include raw frame contents in error messages (servers may echo auth payloads).
-    let has_non_null_error = val.get("error").is_some_and(|v| !v.is_null());
-    if msg_type == "error" || has_non_null_error {
-        let code = val
-            .get("code")
-            .or_else(|| val.get("error").and_then(|e| e.get("code")))
-            .and_then(|v| v.as_i64());
+    if msg_type == "error" || env.has_non_null_error() {
+        let code = env.error_code();
         return Ok(FrameControl::StreamLost(format!(
             "Lighter private WS server error (code={code:?})"
         )));
     }
 
-    let Some(raw_channel) = val.get("channel").and_then(|v| v.as_str()) else {
+    let Some(raw_channel) = env.channel_cow() else {
         return Ok(FrameControl::Continue);
     };
-    let normalized_channel = normalize_channel(raw_channel);
-
-    let Some((kind, is_snapshot)) = ChannelKind::parse(msg_type, &normalized_channel) else {
+    let Some((kind, is_snapshot)) = ChannelKind::parse(msg_type.as_ref(), raw_channel.as_ref())
+    else {
         return Ok(FrameControl::Continue);
     };
+    let normalized_channel = normalize_channel(raw_channel.as_ref());
     if !sub_guard.accepts_channel(&normalized_channel) {
         return Ok(FrameControl::Continue);
     }
@@ -1630,7 +1632,7 @@ async fn handle_private_frame(
     }
 
     // Validate account identity if present on envelope.
-    if let Some(acct) = val.get("account").and_then(|v| v.as_i64()) {
+    if let Some(acct) = env.account() {
         ensure!(
             acct == cfg.account_index,
             "Lighter private WS account mismatch: expected {}, got {acct}",
@@ -1639,26 +1641,24 @@ async fn handle_private_frame(
     }
 
     // The frame's own account `transaction_time`; never a stream-wide high-water mark.
-    let tx_time = val
-        .get("transaction_time")
-        .and_then(|v| v.as_u64())
-        .filter(|&t| t > 0);
+    let tx_time = env.transaction_time();
     let account = cfg.account_index;
     let fills = if matches!(kind, ChannelKind::Market | ChannelKind::AllTrades) {
-        let raw = parse_trades_field(val.get("trades"))?;
-        ensure_fills_account(&raw, account)?;
+        let raw_fills = parse::parse_trades_raw(env.trades)?;
+        ensure_fills_account(&raw_fills, account)?;
         if let Some(market) = account_market_id(&normalized_channel) {
             ensure!(
-                raw.iter().all(|f| f.market_id == market),
+                raw_fills.iter().all(|f| f.market_id == market),
                 "Lighter fill market mismatch on {normalized_channel}"
             );
         }
         let frame_time = tx_time.or_else(|| {
-            raw.iter()
+            raw_fills
+                .iter()
                 .filter_map(|f| f.transaction_time.filter(|&t| t > 0))
                 .max()
         });
-        match tracker.plan_fills(account, raw, tx_time) {
+        match tracker.plan_fills(account, raw_fills, tx_time) {
             Ok(batch) => Some((batch, frame_time)),
             Err(err) => {
                 if let Some(FillConflict(cursors)) = err.downcast_ref::<FillConflict>()
@@ -1686,7 +1686,7 @@ async fn handle_private_frame(
     let mut events = Vec::with_capacity(3);
     match kind {
         ChannelKind::AllOrders | ChannelKind::Market => {
-            let orders = parse_orders_field(val.get("orders"), account)?;
+            let orders = parse::parse_orders_raw(env.orders, account)?;
             if let Err(err) = tracker.observe_orders(&orders, is_snapshot) {
                 return Ok(FrameControl::StreamLost(err.to_string()));
             }
@@ -1717,8 +1717,8 @@ async fn handle_private_frame(
             // Lighter sometimes sends `"position": null` between real updates; ignore null
             // so the caller never overwrites a known position with 0, and do not treat
             // it as position evidence.
-            if let Some(pos_val) = val.get("position").filter(|v| !v.is_null()) {
-                let mut positions = parse_positions_value(pos_val)?;
+            if let Some(pos_raw) = env.position.filter(|s| !is_json_null(s)) {
+                let mut positions = parse::parse_positions_raw(pos_raw)?;
                 let channel_market = account_market_id(&normalized_channel);
                 for pos in &mut positions {
                     if let Some(expected_mkt) = channel_market
@@ -1754,8 +1754,8 @@ async fn handle_private_frame(
             }
         }
         ChannelKind::AllPositions => {
-            let positions = match val.get("positions") {
-                Some(v) if !v.is_null() => parse_positions_value(v)?,
+            let positions = match env.positions {
+                Some(v) if !is_json_null(v) => parse::parse_positions_raw(v)?,
                 _ => Vec::new(),
             };
             if is_snapshot {
@@ -1841,95 +1841,13 @@ fn validate_orders_account(orders: &[LighterWsOrder], expected_account_index: i6
     Ok(())
 }
 
-/// Parse Lighter `orders` field supporting flat array (`[...]`), market-keyed map
-/// (`{"0": [...], "15": [...]}`), or single object (`{...}`).
-pub fn parse_orders_field(
-    val: Option<&serde_json::Value>,
-    expected_account_index: i64,
-) -> Result<Vec<LighterWsOrder>> {
-    let Some(v) = val.filter(|v| !v.is_null()) else {
-        return Ok(Vec::new());
-    };
-    let mut orders = if v.is_array() {
-        serde_json::from_value::<Vec<LighterWsOrder>>(v.clone())
-            .context("invalid Lighter WS orders array")?
-    } else if let Some(obj) = v.as_object() {
-        if obj.contains_key("order_index") {
-            vec![
-                serde_json::from_value::<LighterWsOrder>(v.clone())
-                    .context("invalid Lighter WS single order object")?,
-            ]
-        } else {
-            let map: BTreeMap<String, Vec<LighterWsOrder>> =
-                serde_json::from_value(v.clone()).context("invalid Lighter WS orders map")?;
-            map.into_values().flatten().collect()
-        }
-    } else {
-        bail!("unexpected Lighter WS orders payload shape");
-    };
-    for order in &mut orders {
-        if order.order_id.is_empty() {
-            order.order_id = order.order_index.to_string();
-        }
-    }
-    validate_orders_account(&orders, expected_account_index)?;
-    Ok(orders)
-}
+#[path = "private_ws_parse.rs"]
+mod parse;
 
-/// Parse Lighter `trades` (array, single object, or market-keyed map) into typed
-/// [`LighterWsFill`] structs.
-pub fn parse_trades_field(val: Option<&serde_json::Value>) -> Result<Vec<LighterWsFill>> {
-    let Some(v) = val.filter(|v| !v.is_null()) else {
-        return Ok(Vec::new());
-    };
-    if v.is_array() {
-        serde_json::from_value::<Vec<LighterWsFill>>(v.clone())
-            .context("invalid Lighter WS trades array")
-    } else if v
-        .as_object()
-        .is_some_and(|obj| !obj.contains_key("trade_id"))
-    {
-        // `account_all_trades`: `{"{MARKET_INDEX}": [Trade]}`.
-        let map: BTreeMap<String, Vec<LighterWsFill>> =
-            serde_json::from_value(v.clone()).context("invalid Lighter WS trades map")?;
-        Ok(map.into_values().flatten().collect())
-    } else {
-        Ok(vec![
-            serde_json::from_value::<LighterWsFill>(v.clone())
-                .context("invalid Lighter WS single trade object")?,
-        ])
-    }
-}
-
-/// Parse Lighter `position` / `positions` payload supporting single object, array,
-/// or market-keyed map (`{"0": {...}, "15": {...}}`).
-pub fn parse_positions_value(val: &serde_json::Value) -> Result<Vec<LighterWsPosition>> {
-    if val.is_null() {
-        return Ok(Vec::new());
-    }
-    if val.is_array() {
-        let items: Vec<LighterWsPositionWire> =
-            serde_json::from_value(val.clone()).context("invalid Lighter WS positions array")?;
-        return items
-            .into_iter()
-            .map(LighterWsPositionWire::into_position)
-            .collect();
-    }
-    if let Some(obj) = val.as_object() {
-        if obj.contains_key("market_id") {
-            let single: LighterWsPositionWire = serde_json::from_value(val.clone())
-                .context("invalid Lighter WS single position")?;
-            return Ok(vec![single.into_position()?]);
-        }
-        let map: BTreeMap<String, LighterWsPositionWire> =
-            serde_json::from_value(val.clone()).context("invalid Lighter WS positions map")?;
-        return map
-            .into_values()
-            .map(LighterWsPositionWire::into_position)
-            .collect();
-    }
-    bail!("unexpected Lighter WS positions payload shape")
-}
+pub use parse::{
+    LighterPrivateFastClass, classify_lighter_private_frame, parse_orders_field,
+    parse_positions_value, parse_trades_field,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2940,3 +2858,7 @@ mod extra_tests;
 #[cfg(test)]
 #[path = "private_ws_fill_evidence_tests.rs"]
 mod fill_evidence_tests;
+
+#[cfg(test)]
+#[path = "private_ws_m47_tests.rs"]
+mod m47_tests;

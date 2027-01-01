@@ -523,3 +523,147 @@ async fn stalled_handshake_cancels_promptly_on_shutdown() {
     assert!(started.elapsed() < Duration::from_millis(500));
     server.abort();
 }
+
+#[test]
+fn zero_dom_classifier_and_error_tags_match_all_arcus_frame_shapes() {
+    for keepalive in [
+        r#"{"type":"connected"}"#,
+        r#"{"type":"pong"}"#,
+        r#"{"type":"ping"}"#,
+        r#"{"type":"heartbeat"}"#,
+        r#"{"type":"unsubscribed","channel":"orders"}"#,
+    ] {
+        assert_eq!(
+            classify_arcus_private_frame(keepalive),
+            ArcusPrivateFastClass::Keepalive
+        );
+    }
+    assert_eq!(
+        classify_arcus_private_frame(
+            r#"{"type":"degraded","channel":"orders","reason":"warming","retryAfterMs":500}"#
+        ),
+        ArcusPrivateFastClass::Degraded
+    );
+    assert_eq!(
+        classify_arcus_private_frame(
+            r#"{"type":"channel_data","channel":"other","contents":{"nested":[1,2,3]}}"#
+        ),
+        ArcusPrivateFastClass::UnknownChannel
+    );
+    assert_eq!(
+        classify_arcus_private_frame("[]"),
+        ArcusPrivateFastClass::NonObject
+    );
+    assert_eq!(
+        classify_arcus_private_frame("{"),
+        ArcusPrivateFastClass::Malformed
+    );
+    // Exact serde_json 128-level container nesting limit must fail closed.
+    let deep = format!(
+        "{{\"type\":\"pong\",\"x\":{}{}}}",
+        "[".repeat(128),
+        "]".repeat(128)
+    );
+    assert_eq!(
+        classify_arcus_private_frame(&deep),
+        ArcusPrivateFastClass::Malformed
+    );
+    for stateful in [
+        r#"{"type":"channel_data","channel":"orders","contents":[]}"#,
+        r#"{"type":"channel_data","channel":"userFills","contents":[]}"#,
+        r#"{"type":"channel_data","channel":"positions","contents":[]}"#,
+        r#"{"type":"channel_data","channel":"account","contents":{"noActivity":true}}"#,
+        r#"{"type":"error","message":"auth failed"}"#,
+        r#"{"type":"get","id":7,"data":{"openOrders":[]}}"#,
+    ] {
+        assert_eq!(
+            classify_arcus_private_frame(stateful),
+            ArcusPrivateFastClass::Stateful
+        );
+    }
+
+    assert_eq!(
+        parse::extract_error_frame_tags(r#"{"type":"channel_data","channel":"orders"}"#),
+        ("channel_data".into(), "orders".into())
+    );
+    assert_eq!(
+        parse::extract_error_frame_tags("123"),
+        ("unknown".into(), "none".into())
+    );
+    assert_eq!(
+        parse::extract_error_frame_tags("{bad"),
+        ("invalid_json".into(), "unknown".into())
+    );
+}
+
+#[test]
+fn zero_dom_account_snapshot_and_positions_preserve_strict_parity() {
+    let with_acct_eq = r#"{"accountEquity":"126.10","equity":"not-a-number","freeCollateral":"100.0","netQuoteBalance":"126.10","lastSequenceId":12}"#;
+    let snap = parse::parse_account_snapshot_raw(with_acct_eq, true).unwrap();
+    assert_eq!(snap.account_equity, Decimal::new(12610, 2));
+    assert_eq!(snap.last_sequence_id, Some(12));
+
+    let with_alias = r#"{"equity":"99.50","freeCollateral":"80.0","netQuoteBalance":"99.50","sequenceNumber":13}"#;
+    let snap_alias = parse::parse_account_snapshot_raw(with_alias, false).unwrap();
+    assert_eq!(snap_alias.account_equity, Decimal::new(9950, 2));
+    assert_eq!(snap_alias.last_sequence_id, Some(13));
+
+    assert!(
+        parse::parse_account_snapshot_raw(
+            r#"{"accountEquity":null,"equity":"99.50","freeCollateral":"80.0","netQuoteBalance":"99.50"}"#,
+            true
+        )
+        .is_err()
+    );
+
+    // Zero-DOM positions parser must match Value-based parser across map, array, and single-object shapes.
+    for payload in [
+        r#"{"sequenceNumber":40,"positions":{"15":{"marketId":15,"side":"LONG","size":"2.5","entryPrice":"100.0"}}}"#,
+        r#"[{"marketId":15,"side":"LONG","size":"2.5","sequenceNumber":41}]"#,
+        r#"{"marketId":15,"side":"SHORT","size":"1.25","sequenceNumber":42}"#,
+    ] {
+        let from_str = parse_positions_from_str(payload).unwrap();
+        let val: serde_json::Value = serde_json::from_str(payload).unwrap();
+        let from_val = parse_positions(&val).unwrap();
+        assert_eq!(from_str, from_val);
+    }
+
+    // Duplicate keys (including unicode-escaped alias) and non-canonical market keys must fail closed.
+    let dup_escaped = r#"{"\u00315":{"marketId":15,"size":"1"},"15":{"marketId":15,"size":"2"}}"#;
+    assert!(parse_positions_from_str(dup_escaped).is_err());
+    let non_canonical = r#"{"015":{"marketId":15,"size":"1"}}"#;
+    assert!(parse_positions_from_str(non_canonical).is_err());
+}
+
+#[tokio::test]
+async fn zero_dom_error_message_precedence_and_non_object_parity() {
+    let mut tracker = AccountSequenceTracker::default();
+    let mut conn = ConnState::default();
+    let (tx, _rx) = mpsc::channel(8);
+
+    // Non-string top-level `message` still masks nested `error.message`, matching Value `.get("message").or_else(...)`.
+    assert!(matches!(
+        frame(
+            r#"{"type":"error","message":123,"error":{"message":"inner"}}"#,
+            &mut tracker,
+            &mut conn,
+            &tx,
+        )
+        .await,
+        FrameAction::StreamLost(ref msg) if msg == "private WS error"
+    ));
+    assert!(matches!(
+        frame(
+            r#"{"type":"error","error":{"message":"inner error"}}"#,
+            &mut tracker,
+            &mut conn,
+            &tx,
+        )
+        .await,
+        FrameAction::StreamLost(ref msg) if msg == "inner error"
+    ));
+    assert!(matches!(
+        frame("[]", &mut tracker, &mut conn, &tx).await,
+        FrameAction::None
+    ));
+}

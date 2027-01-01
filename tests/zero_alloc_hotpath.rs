@@ -784,6 +784,8 @@ fn sequential_basis_and_sparse_depletion_zero_alloc_hotpath() {
     );
 }
 
+#[path = "zero_alloc/private_ws_and_track02.rs"]
+mod private_ws_and_track02;
 #[path = "zero_alloc/track01.rs"]
 mod track01;
 #[path = "zero_alloc/track03_and_ws.rs"]

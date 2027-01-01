@@ -342,6 +342,49 @@ pub(crate) fn parse_u64(raw: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
+/// Parse a raw JSON signed integer slice into `i64` matching `serde_json::Value::as_i64`
+/// (rejecting `-0`, fractional, and exponential representations) with zero heap allocation.
+#[inline]
+pub(crate) fn parse_i64(raw: &str) -> Option<i64> {
+    let s = raw.trim_matches(JSON_WS);
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let digits = if bytes[0] == b'-' {
+        let rest = &bytes[1..];
+        if rest.is_empty() || rest[0] == b'0' {
+            return None;
+        }
+        rest
+    } else {
+        if bytes.len() > 1 && bytes[0] == b'0' {
+            return None;
+        }
+        bytes
+    };
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+/// Parse a raw JSON boolean literal with zero heap allocation.
+#[inline]
+pub(crate) fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim_matches(JSON_WS) {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Return `true` iff the raw JSON slice is the literal `null`.
+#[inline]
+pub(crate) fn is_json_null(raw: &str) -> bool {
+    raw.trim_matches(JSON_WS) == "null"
+}
+
 pub(crate) fn deserialize_seeded<'de, S: DeserializeSeed<'de>>(
     raw: &'de str,
     seed: S,
@@ -473,6 +516,75 @@ pub(crate) fn visit_array_raw<'a>(
                 pos += 1;
                 skip_ws(bytes, &mut pos);
                 return if pos == bytes.len() { Ok(()) } else { Err(()) };
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
+/// Visit each `(key, raw_value)` entry of a JSON object with zero heap allocation for
+/// unescaped keys. Returns `Err(())` if `raw` is not a valid JSON object, or `Ok(Err(e))`
+/// if `on_entry` returns a domain error.
+pub(crate) fn visit_object_raw<'a, E>(
+    raw: &'a str,
+    mut on_entry: impl FnMut(Cow<'a, str>, &'a str) -> Result<(), E>,
+) -> Result<Result<(), E>, ()> {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    skip_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return Err(());
+    }
+    pos += 1;
+    skip_ws(bytes, &mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        pos += 1;
+        skip_ws(bytes, &mut pos);
+        return if pos == bytes.len() {
+            Ok(Ok(()))
+        } else {
+            Err(())
+        };
+    }
+    loop {
+        let key_start = pos;
+        let Some(has_escape) = scan_json_string(bytes, &mut pos) else {
+            return Err(());
+        };
+        let key_raw = &raw[key_start..pos];
+        skip_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return Err(());
+        }
+        pos += 1;
+        skip_ws(bytes, &mut pos);
+        let val_start = pos;
+        if !skip_json_value(raw, bytes, &mut pos, 1) {
+            return Err(());
+        }
+        let val_slice = &raw[val_start..pos];
+        let key = if !has_escape {
+            Cow::Borrowed(&key_raw[1..key_raw.len() - 1])
+        } else {
+            Cow::Owned(serde_json::from_str::<String>(key_raw).map_err(|_| ())?)
+        };
+        if let Err(err) = on_entry(key, val_slice) {
+            return Ok(Err(err));
+        }
+        skip_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos += 1;
+                skip_ws(bytes, &mut pos);
+            }
+            Some(&b'}') => {
+                pos += 1;
+                skip_ws(bytes, &mut pos);
+                return if pos == bytes.len() {
+                    Ok(Ok(()))
+                } else {
+                    Err(())
+                };
             }
             _ => return Err(()),
         }
