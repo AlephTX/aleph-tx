@@ -13,6 +13,7 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, replace
 from math import gcd
+from typing import Any
 
 if sys.flags.isolated and not __package__:
     from pathlib import Path
@@ -213,13 +214,15 @@ def _cut(order: list[Pair], rank: int, leg: str, gross: int) -> dict:
     return result
 
 
-def analyze(data: dict) -> dict:
+def analyze(data: dict[str, Any]) -> dict[str, Any]:
     require(type(data) is dict and data.keys() == {"schema", "slots", "post_cancel", "no_pending", "no_orders"})
     require(data["schema"] in (SCHEMA, LOCAL_SCHEMA))
     require(all(data[k] is True for k in ("post_cancel", "no_pending", "no_orders")))
     with_local = data["schema"] == LOCAL_SCHEMA
-    require(type(data["slots"]) is list and len(data["slots"]) == len(SLOTS))
-    pairs = [Pair.parse(raw, with_local=with_local) for raw in data["slots"]]
+    raw_slots: Any = data["slots"]
+    require(type(raw_slots) is list and len(raw_slots) == len(SLOTS))
+    slots: list[Any] = raw_slots
+    pairs = [Pair.parse(raw, with_local=with_local) for raw in slots]
     require({p.slot for p in pairs} == SLOTS and Counter(p.primary_bucket for p in pairs) == PRIMARY_BUCKETS)
     order = sorted(pairs, key=Pair.key)
     gross = sum((abs(p.primary) + abs(p.hedge)) * p.risk_per_atom for p in pairs)

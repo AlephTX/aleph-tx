@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from heapq import heappop, heappush
+from typing import Any
 
 if __package__:
     from .pair_basis_egress_history import charge
@@ -76,7 +77,7 @@ class RollingCharges:
         return self._used[venue]
 
 
-def order_pool_snapshot(snapshot, *, address, account_index, elapsed_ns, other_debits):
+def order_pool_snapshot(snapshot: Any, *, address: Any, account_index: Any, elapsed_ns: Any, other_debits: Any):
     """Compare a scoped /v1/rateLimit observation with the 38-slot stress workload.
 
     The caller binds the current request and clocks. Other debits include
@@ -84,24 +85,28 @@ def order_pool_snapshot(snapshot, *, address, account_index, elapsed_ns, other_d
     This projection never clears a prior 429 or claims future availability.
     """
     require(type(snapshot) is dict and type(address) is str and re.fullmatch(r"0x[0-9a-fA-F]{40}", address))
-    require(type(snapshot["address"]) is str and snapshot["address"].lower() == address.lower())
-    require(natural(snapshot["accountIndex"], zero=True) == natural(account_index, zero=True) < 256)
+    snap: dict[str, Any] = snapshot
+    addr: str = address
+    snap_addr: Any = snap["address"]
+    require(type(snap_addr) is str and snap_addr.lower() == addr.lower())
+    require(natural(snap["accountIndex"], zero=True) == natural(account_index, zero=True) < 256)
     require(0 < natural(elapsed_ns) < 750_000_000)
     for key in ("order", "cancel"):
-        pool = snapshot[key]
-        require(type(pool) is dict)
+        raw_pool: Any = snap[key]
+        require(type(raw_pool) is dict)
+        pool: dict[str, Any] = raw_pool
         used = pool["used"]
         require(type(used) is int and -(2**63) <= used < 2**63)
         cap = natural(pool["cap"])
         delay = natural(pool["nextAvailableMs"], zero=True)
         require(max(cap, delay) < 2**63 and (used >= cap or delay == 0))
-    pool = snapshot["order"]
+    order_pool: dict[str, Any] = snap["order"]
     # Like the adapter, ignore bonus credit and never spend beyond the cap.
-    available = max(0, pool["cap"] - max(0, pool["used"]) - natural(other_debits, zero=True))
+    available = max(0, order_pool["cap"] - max(0, order_pool["used"]) - natural(other_debits, zero=True))
     slots = PRIMARY_BUCKETS["arcus"]
     return dict(
         status="SNAPSHOT_ONLY",
-        zero_delay=pool["nextAvailableMs"] == 0,
+        zero_delay=order_pool["nextAvailableMs"] == 0,
         covers_primaries=available >= slots,
         covers_one_residual=available >= slots + 1,
         covers_one_residual_per_slot=available >= 2 * slots,

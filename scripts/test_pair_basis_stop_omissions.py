@@ -52,8 +52,8 @@ class OmissionTests(unittest.TestCase):
     def fenced(self) -> dict:
         s = self.s
         parent = terminal._cut(s.record).parent
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-            Ed25519PrivateKey,  # type: ignore[import-not-found]
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # type: ignore[import-not-found]
+            Ed25519PrivateKey,
         )
 
         key = Ed25519PrivateKey.generate()

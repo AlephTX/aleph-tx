@@ -30,27 +30,30 @@ def _check(ok):
         raise ValueError("invalid_projection")
 
 
-def _uint(x, allow_zero=False):
+def _uint(x: Any, allow_zero: bool = False) -> int:
     _check(type(x) is int and (0 if allow_zero else 1) <= x < 2**64)
-    return x
+    return int(x)
 
 
-def _positive(x):
+def _positive(x: Any) -> Decimal:
     _check(type(x) is str and _NUMBER.fullmatch(x))
     n = Decimal(x)
     _check(n > 0)
     return n
 
 
-def _book(source, levels):
+def _book(source: Any, levels: Any):
     _check(type(levels) is list and len(levels) == 2)
+    levels_list: list[Any] = levels
     sides = []
-    for sign, side in zip((-1, 1), levels, strict=True):
+    for sign, side in zip((-1, 1), levels_list, strict=True):
         _check(type(side) is list and 0 < len(side) <= 128)
+        side_list: list[Any] = side
         depth = {}
-        for pair in side:
+        for pair in side_list:
             _check(type(pair) is list and len(pair) == 2)
-            px, size = map(_positive, pair)
+            pair_list: list[Any] = pair
+            px, size = map(_positive, pair_list)
             _check(not depth or sign * (px - next(reversed(depth))) > 0)
             depth[px] = size
         sides.append(depth)
@@ -59,17 +62,24 @@ def _book(source, levels):
     return Book(_UNUSED, _uint(source), source, Decimal(1), bids, asks)
 
 
-def _controls(orders, *, local=False):
+def _controls(orders: Any, *, local: bool = False):
     _check(type(orders) is list and 0 < len(orders) <= 10_000)
+    orders_list: list[Any] = orders
     indexed, markets = defaultdict(list), defaultdict(list)
-    for i, row in enumerate(orders):
-        _check(type(row) is dict and row.keys() == (_LOCAL if local else _CONTROL))
-        market = row["market"]
-        _check(re.fullmatch(r"(xyz|io):[A-Za-z0-9_.-]{1,40}", market) and row["side"] in ("buy", "sell"))
+    for i, raw_row in enumerate(orders_list):
+        _check(type(raw_row) is dict and raw_row.keys() == (_LOCAL if local else _CONTROL))
+        row: dict[str, Any] = raw_row
+        market: Any = row["market"]
+        _check(
+            type(market) is str
+            and re.fullmatch(r"(xyz|io):[A-Za-z0-9_.-]{1,40}", market)
+            and row["side"] in ("buy", "sell")
+        )
         if local:
             opened, closed = _uint(row["intent_ms"]), _uint(row["terminal_ms"])
             _check(opened <= _uint(row["resting_ms"]) < closed)
-            _check(type(row["other_qty"]) is str and _NUMBER.fullmatch(row["other_qty"]))
+            other_qty: Any = row["other_qty"]
+            _check(type(other_qty) is str and _NUMBER.fullmatch(other_qty))
         else:
             opened, closed = _uint(row["arrival_ms"]), _uint(row["cancel_ms"])
             _check(opened < closed)
@@ -117,8 +127,10 @@ def _index(indexed, events, age):
             if len(row) == 8:
                 book = _book(row[6], row[7])
             else:
-                _check(type(row[6]) is list)
-                for tick in row[6]:
+                raw_ticks: Any = row[6]
+                _check(type(raw_ticks) is list)
+                ticks: list[Any] = raw_ticks
+                for tick in ticks:
                     _check(type(tick) is list and len(tick) == 5)
                     tid, source, side, px, qty = tick
                     _check(side in ("B", "A"))

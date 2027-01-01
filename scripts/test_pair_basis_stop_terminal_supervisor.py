@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pair_basis_e4_http as http
@@ -143,7 +144,8 @@ class SupervisorTests(unittest.TestCase):
                         self.assertEqual(s.check()["private_terminal"], "full")
 
     def test_signed_supervisor_prefix_cannot_hide_earlier_throttle_or_pending_read(self):
-        for opts in (dict(status=429), dict(crossing=True), dict(headers=False)):
+        cases: tuple[dict[str, Any], ...] = (dict(status=429), dict(crossing=True), dict(headers=False))
+        for opts in cases:
             with self.subTest(**opts):
                 s = self.evidence()
                 _earlier_attempt(s.record, **opts)

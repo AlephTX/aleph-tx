@@ -15,6 +15,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from fractions import Fraction
+from typing import Any
 
 if __package__:
     from . import pair_basis_queue_calibration as qc
@@ -110,12 +111,13 @@ def _continuous(rows, market_times):
     return True
 
 
-def _public_index(trades):
+def _public_index(trades: Any):
     if trades is None:
         return {}
     _require(type(trades) is list and len(trades) <= 100_000)
+    trades_list: list[Any] = trades
     result = {}
-    for row in trades:
+    for row in trades_list:
         key = row["coin"], qc._int(row["tid"])
         _require(type(key[0]) is str and key[0] and key not in result)
         _require(row["side"] in ("B", "A") and "oid" not in row and "cloid" not in row)
@@ -137,12 +139,13 @@ def _public_match(trade, fill):
     return True
 
 
-def _terminal(replies, order):
+def _terminal(replies: Any, order: Any):
     """Allow an explicit unknown response. Never use one to infer a cancellation."""
     oid, wire, market, side, qty, price, filled, _, _ = order
     _require(type(replies) is list and 1 <= len(replies) <= 2)
+    replies_list: list[Any] = replies
     confirmed = None
-    for reply in replies:
+    for reply in replies_list:
         if reply == {"status": "unknownOid"}:
             continue
         _require(reply.keys() == {"status", "order"} and reply["status"] == "order")
@@ -255,12 +258,13 @@ _HISTORY_FIELDS = frozenset(
 )
 
 
-def _history_pairs(orders, ids, wires, historical_orders, *, observed=None):
+def _history_pairs(orders: Any, ids: Any, wires: Any, historical_orders: Any, *, observed: Any = None):
     """Match native events within one archive. Missing either side supplies no interval."""
     _require(type(historical_orders) is list and len(historical_orders) <= 10_000)
+    history_list: list[Any] = historical_orders
     targets = {order[0]: order for order in orders}
     events = defaultdict(dict)
-    for event in historical_orders:
+    for event in history_list:
         _require(event.keys() == {"order", "status", "statusTimestamp"})
         row = event["order"]
         _require(row.keys() <= _HISTORY_FIELDS)
@@ -457,6 +461,7 @@ def review_hl_archives(
         _require(type(archives) is list and 1 <= len(archives) <= 100)
         orders, ids, wires = _local_orders(triples, fills, account_scope, zero=zero)
         _require(type(responses) is dict and all(type(k) is int for k in responses) and responses.keys() <= ids)
+        responses_map: dict[int, list[Any]] = responses
         observed = {}
         archived = {}
         for rows in archives:
@@ -467,12 +472,12 @@ def review_hl_archives(
         looked_up = {}
         for order in orders:
             oid = order[0]
-            if oid not in responses:
+            if oid not in responses_map:
                 continue
-            interval = _terminal(responses[oid], order)
+            interval = _terminal(responses_map[oid], order)
             if interval is None:
                 continue
-            for reply in responses[oid]:
+            for reply in responses_map[oid]:
                 if reply["status"] == "order":
                     _require(reply["order"]["order"].keys() <= _HISTORY_FIELDS)
             opened, closed = interval
