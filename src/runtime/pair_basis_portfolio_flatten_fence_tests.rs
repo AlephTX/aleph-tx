@@ -760,3 +760,84 @@ async fn flatten_separate_recovery_covers_22_pairs_without_replaying_disputed_io
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn m51_portfolio_flatten_uses_authoritative_step_size_for_7dec_arcus_dust() -> Result<()> {
+    #[derive(Clone)]
+    struct FineStepPort {
+        sim: SimVenuePort,
+        auth_step: Decimal,
+    }
+
+    #[async_trait]
+    impl VenuePort for FineStepPort {
+        fn spec(&self) -> &VenueMarketSpec {
+            self.sim.spec()
+        }
+        fn authoritative_step_size(&self) -> Option<Decimal> {
+            Some(self.auth_step)
+        }
+        async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+            self.sim.fetch_book(now_ms).await
+        }
+        async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+            self.sim.fetch_account(now_ms).await
+        }
+        async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+            self.sim.submit_order(req).await
+        }
+        async fn cancel_all(&self) -> Result<usize> {
+            self.sim.cancel_all().await
+        }
+    }
+
+    // Coarse TOML step_size = 0.001, but live Arcus WDC-USD exposes authoritative_step_size = 1e-7.
+    let mut primary = test_spec(VenueKind::Arcus, "WDC-USD");
+    primary.step_size = Decimal::new(1, 3);
+    primary.min_order_size = Decimal::new(1, 3);
+    let mut hedge = test_spec(VenueKind::TradeXyz, "xyz:WDC");
+    hedge.step_size = Decimal::new(1, 3);
+    hedge.min_order_size = Decimal::new(1, 3);
+    let mut cfg = test_cfg("arcus_xyz_wdc", primary.clone(), hedge.clone());
+    cfg.dry_run = false;
+
+    let now = SystemClock.now_unix_ms();
+    let p_sim = SimVenuePort::new(primary, 500.0)?;
+    p_sim.set_position(Decimal::new(2745, 7)); // +0.0002745 (< 0.001 coarse TOML step!)
+    p_sim.set_book(test_book_sz(now, "338.00", "10", "338.10", "10"));
+    let h_sim = SimVenuePort::new(hedge, 500.0)?;
+    h_sim.set_book(test_book_sz(now, "338.00", "10", "338.10", "10"));
+
+    let dir = std::env::temp_dir().join(format!("m51-fine-step-{}", uuid::Uuid::new_v4()));
+    let opts = PairPortfolioFlattenOptions {
+        state_dir: dir.clone(),
+        confirm_live_canary: true,
+        reconcile_journal: true,
+        verify_rounds: 2,
+        verify_delay_ms: 0,
+        ..Default::default()
+    };
+    let report = run_portfolio_flatten_with_ports(
+        "m51_wdc_dust",
+        vec![(
+            cfg,
+            FineStepPort {
+                sim: p_sim.clone(),
+                auth_step: Decimal::new(1, 7),
+            },
+            FineStepPort {
+                sim: h_sim.clone(),
+                auth_step: Decimal::new(1, 3),
+            },
+        )],
+        &opts,
+    )
+    .await?;
+    assert!(report.all_verified_flat);
+    assert_eq!(p_sim.position(), Decimal::ZERO);
+    assert_eq!(p_sim.submitted_orders().len(), 1);
+    assert_eq!(p_sim.submitted_orders()[0].qty, Decimal::new(2745, 7));
+    assert!(p_sim.submitted_orders()[0].reduce_only);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

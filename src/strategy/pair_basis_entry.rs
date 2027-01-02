@@ -93,7 +93,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
             self.core.check_unplanned_residual_adl_halt(now_ms)
         {
-            self.halted = true;
+            self.halt_risk_flatten_allowed();
             return Ok(BookFetchOutcome::Early(PairStepOutcome::HaltedRisk {
                 reason,
             }));
@@ -123,7 +123,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         {
             return Ok(BookFetchOutcome::Early(match action {
                 BasisCoreAction::HaltAndFlatten { reason, .. } => {
-                    self.halted = true;
+                    self.halt_risk_flatten_allowed();
                     PairStepOutcome::HaltedRisk { reason }
                 }
                 BasisCoreAction::EmergencyReducePrimary {
@@ -208,7 +208,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         {
             return Ok(BookFetchOutcome::Early(match action {
                 BasisCoreAction::HaltAndFlatten { reason, .. } => {
-                    self.halted = true;
+                    self.halt_risk_flatten_allowed();
                     PairStepOutcome::HaltedRisk { reason }
                 }
                 BasisCoreAction::EmergencyReduceHedge {
@@ -268,7 +268,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             && let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
                 self.core.check_unplanned_residual_adl_halt(now_ms)
         {
-            self.halted = true;
+            self.halt_risk_flatten_allowed();
             return Ok(ResolvedPrimaryBook::Early(PairStepOutcome::HaltedRisk {
                 reason,
             }));
@@ -320,13 +320,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
             self.core.check_unplanned_residual_adl_halt(now_ms)
         {
-            self.halted = true;
+            self.halt_risk_flatten_allowed();
             return BookFetchOutcome::Early(PairStepOutcome::HaltedRisk { reason });
         }
         if !self.core.has_active_adl_delta_breach()
             && let Some(reason) = self.core.record_blocked_forced_exit_if_breach(now_ms)
         {
-            self.halted = true;
+            self.halt_risk_flatten_allowed();
             return BookFetchOutcome::Early(PairStepOutcome::HaltedRisk { reason });
         }
         BookFetchOutcome::Early(PairStepOutcome::Hold {
@@ -354,7 +354,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
                 self.core.check_unplanned_residual_adl_halt(fetch_ms)
             {
-                self.halted = true;
+                self.halt_risk_flatten_allowed();
                 return Ok(BookFetchOutcome::Early(PairStepOutcome::HaltedRisk {
                     reason,
                 }));

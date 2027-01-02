@@ -231,12 +231,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         now_ms: u64,
         budget: &mut ShutdownBudget,
     ) -> Result<()> {
-        if self.cfg.dry_run || self.halted {
+        if self.shutdown_flatten_blocked() {
             return Ok(());
         }
         let p_local_open = !self.core.inv_primary().is_zero();
         let h_local_open = !self.core.inv_hedge().is_zero();
         let start = ShutdownBudget::mono_now();
+        if start >= budget.write_until {
+            self.shutdown_state.unverified = true;
+            self.halt_uncertain();
+            bail!("single pair shutdown prepare deadline");
+        }
         let prev_fence = budget.last_fence;
         let fences = SweepFences::for_preparation(budget);
         let prep = prep_both_legs_for_shutdown(
@@ -248,17 +253,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             prev_fence,
             &fences,
         );
-        if start >= budget.write_until {
-            self.shutdown_state.unverified = true;
-            self.halted = true;
-            bail!("single pair shutdown prepare deadline");
-        }
         let prepared = tokio::time::timeout_at(budget.write_until.into(), prep).await;
         // A stalled sibling must not erase the other leg's limit.
         fences.apply(budget);
         let Ok((p_prep, h_prep, prep_fence)) = prepared else {
             self.shutdown_state.unverified = true;
-            self.halted = true;
+            self.halt_uncertain();
             bail!("single pair shutdown prepare timeout");
         };
         budget.last_fence = Some(budget.last_fence.map_or(prep_fence, |f| f.max(prep_fence)));
@@ -310,7 +310,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         accts: &(Result<VenueAccountState>, Result<VenueAccountState>),
         budget: &mut ShutdownBudget,
     ) -> (bool, Result<()>) {
-        if self.cfg.dry_run || self.halted {
+        if self.shutdown_flatten_blocked() {
             return (false, Ok(()));
         }
         budget.observe_initial_leg(self.cfg.primary.venue, &cancels.0, &accts.0);
@@ -334,7 +334,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             && ShutdownBudget::mono_now() < budget.write_until
             && let Err(error) = self.finish_deferred_held_read(fence, round_ms, now_ms, *p, *h)
         {
-            self.halted = true;
+            self.halt_uncertain();
             return (false, Err(error));
         }
         self.flatten_with_prepared_positions(now_ms, p_prep, h_prep, budget, true)
@@ -410,7 +410,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         prepared: bool,
     ) -> (bool, Result<()>) {
         let (Some(p), Some(h)) = (p_prep, h_prep) else {
-            self.halted = true;
+            self.halt_uncertain();
             return (
                 false,
                 Err(anyhow::anyhow!(
@@ -438,7 +438,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             self.pending_reconcile_verification = false;
         }
         if let Err(err) = self.check_shutdown_intents() {
-            self.halted = true;
+            self.halt_uncertain();
             return (false, Err(err));
         }
         let mut positions = [Some(p), Some(h)];
@@ -498,7 +498,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             self.core.reconcile_positions(p, h, 0, 0, pass.now());
         }
         if result.is_err() {
-            self.halted = true;
+            self.halt_uncertain();
         }
         (pass.sent, result)
     }

@@ -619,7 +619,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
                 self.core.check_unplanned_residual_adl_halt(now_ms)
             {
-                self.halted = true;
+                self.halt_risk_flatten_allowed();
                 return Ok(PairStepOutcome::HaltedRisk { reason });
             }
             return Ok(PairStepOutcome::Hold {
@@ -733,7 +733,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         post_ms = sample_now().max(post_ms);
                     }
                 }
+                let prev_gross = self.core.inv_primary().abs() + self.core.inv_hedge().abs();
                 record_fill(self, &mut fx, filled, avg_px, post_ms);
+                if filled > Decimal::ZERO {
+                    self.core
+                        .record_residual_recovery_progress(prev_gross, post_ms);
+                }
                 Ok(PairStepOutcome::SingleLegReduced { leg, filled })
             }
             Ok(CappedDispatchOutcome::HaltedUncertain {
@@ -748,7 +753,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 } else {
                     self.clear_in_flight_no_fill(post_ms);
                 }
-                self.halted = true;
+                self.halt_uncertain();
                 self.metrics.uncertain_halts += 1;
                 Ok(PairStepOutcome::HaltedUncertain {
                     client_order_id,
@@ -771,7 +776,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     reason: adl_reason, ..
                 }) = self.core.check_unplanned_residual_adl_halt(post_ms)
                 {
-                    self.halted = true;
+                    self.halt_risk_flatten_allowed();
                     return Ok(PairStepOutcome::HaltedRisk { reason: adl_reason });
                 }
                 if filled > Decimal::ZERO {
@@ -786,7 +791,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     self.clear_in_flight_no_fill(post_ms);
                 }
                 if self.journal.is_some() || filled > Decimal::ZERO {
-                    self.halted = true;
+                    self.halt_uncertain();
                     self.metrics.uncertain_halts += 1;
                 }
                 Err(err)

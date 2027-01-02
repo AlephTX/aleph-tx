@@ -584,7 +584,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             bail!("cannot reconcile from non-authoritative account state");
         }
         if p_acct.open_orders_count != 0 || h_acct.open_orders_count != 0 {
-            self.halted = true;
+            self.halt_uncertain();
             self.pending_reconcile_verification = true;
             bail!(
                 "unexpected open orders during IOC reconciliation: primary={}, hedge={}",
@@ -607,7 +607,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let transferable = self.portfolio_managed_daily_loss
                 && !self.pending_reconcile_verification
                 && !self.core.in_flight()
-                && !self.halted
+                && !self.is_halted()
                 && !self.cfg.dry_run
                 && self
                     .journal
@@ -656,7 +656,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 "cannot confirm imbalance from non-authoritative account state"
             );
             if p_acct.open_orders_count != 0 || h_acct.open_orders_count != 0 {
-                self.halted = true;
+                self.halt_uncertain();
                 bail!(
                     "unexpected open orders during imbalance confirmation: primary={}, hedge={}",
                     p_acct.open_orders_count,
@@ -734,7 +734,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if !self.portfolio_managed_daily_loss
             && let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(post_now))
         {
-            self.halted = true;
+            self.halt_risk_flatten_allowed();
             return Err(err);
         }
         Ok(())

@@ -44,6 +44,19 @@ use std::path::PathBuf;
 
 const FX_ENTRY_HOLD_REASON: &str = "cross_stablecoin_fx_blocked";
 
+/// Monotonic halt latch (`Running < RiskFlattenAllowed < UncertainFailClosed`).
+///
+/// Deterministic risk halts (`HaltAndFlatten`, daily loss) stop new trading while still permitting
+/// proof-checked graceful shutdown flattening; uncertain or unverified halts stay strictly
+/// fail-closed and require explicit operator `--portfolio-flatten-once`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HaltState {
+    #[default]
+    Running,
+    RiskFlattenAllowed,
+    UncertainFailClosed,
+}
+
 /// Exchange-agnostic paired-venue basis coordinator.
 pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) cfg: PairBasisConfig,
@@ -58,7 +71,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     dust_qty: Decimal,
     namespace: OrderNamespace,
     seq_counter: u64,
-    halted: bool,
+    halt_state: HaltState,
     shutdown_state: shutdown::StopState,
     pub(super) route: route::RouteTrace,
     pub(super) pending_position_confirmation: bool,
@@ -154,15 +167,27 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         portfolio: Option<OrderIdentityScope<'_>>,
     ) -> Result<Self> {
         // Sync live exchange sizing metadata from connected VenuePorts so coarse TOML defaults
-        // can never generate cross-venue precision-mismatch stubs.
-        for (dst, src) in [
-            (&mut cfg.primary, primary.spec()),
-            (&mut cfg.hedge, hedge.spec()),
+        // can never strand finer exchange partial fills (e.g. Arcus 1e-7 stepSize) or generate
+        // cross-venue precision-mismatch stubs.
+        for (dst, port) in [
+            (&mut cfg.primary, &primary as &dyn VenuePort),
+            (&mut cfg.hedge, &hedge as &dyn VenuePort),
         ] {
-            if src.step_size > Decimal::ZERO {
+            let src = port.spec();
+            if let Some(auth_step) = port
+                .authoritative_step_size()
+                .filter(|s| *s > Decimal::ZERO)
+            {
+                dst.step_size = auth_step;
+            } else if src.step_size > Decimal::ZERO {
                 dst.step_size = dst.step_size.max(src.step_size);
             }
-            if src.min_order_size > Decimal::ZERO {
+            if let Some(auth_min) = port
+                .authoritative_min_order_size()
+                .filter(|s| *s > Decimal::ZERO)
+            {
+                dst.min_order_size = auth_min;
+            } else if src.min_order_size > Decimal::ZERO {
                 dst.min_order_size = dst.min_order_size.max(src.min_order_size);
             }
             dst.min_order_size = dst.min_order_size.max(dst.step_size);
@@ -201,7 +226,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             hedge,
             dust_qty,
             seq_counter: 0,
-            halted: false,
+            halt_state: HaltState::Running,
             shutdown_state: shutdown::StopState::default(),
             route: route::RouteTrace::default(),
             pending_position_confirmation: false,
@@ -293,7 +318,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub fn is_halted(&self) -> bool {
-        self.halted
+        self.halt_state != HaltState::Running
+    }
+
+    pub(super) fn halt_risk_flatten_allowed(&mut self) {
+        if self.halt_state == HaltState::Running {
+            self.halt_state = HaltState::RiskFlattenAllowed;
+        }
+    }
+
+    pub(super) fn halt_uncertain(&mut self) {
+        self.halt_state = HaltState::UncertainFailClosed;
+    }
+
+    pub(super) fn shutdown_flatten_blocked(&self) -> bool {
+        self.cfg.dry_run
+            || self.halt_state == HaltState::UncertainFailClosed
+            || self.metrics.uncertain_halts > 0
+            || self.shutdown_state.blocks_flatten()
     }
 
     pub fn has_pending_position_confirmation(&self) -> bool {
@@ -441,11 +483,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.pending_rotation_exit_override = None;
             }
         }
-        if self.halted || !self.has_open_position() {
+        if self.is_halted() || !self.has_open_position() {
             self.route.end_deferral(
                 clock.now_unix_ms(),
                 &self.cfg.pair_id,
-                if self.halted { "halt" } else { "flat" },
+                if self.is_halted() { "halt" } else { "flat" },
             );
         }
         self.log_route(&out);
@@ -459,7 +501,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
         check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> entry::EntryGateDecision + Send),
     ) -> Result<PairStepOutcome> {
-        if self.halted {
+        if self.is_halted() {
             return Ok(PairStepOutcome::HaltedRisk {
                 reason: "coordinator_halted".to_owned(),
             });
@@ -594,7 +636,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 reason: reason.to_owned(),
             }),
             BasisCoreAction::HaltAndFlatten { reason, .. } => {
-                self.halted = true;
+                self.halt_risk_flatten_allowed();
                 Ok(PairStepOutcome::HaltedRisk { reason })
             }
             BasisCoreAction::EmergencyReducePrimary {

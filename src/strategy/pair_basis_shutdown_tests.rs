@@ -740,6 +740,229 @@ fn passive_exit_ioc_bypass_uses_l2_vwap_and_rejects_thin_l1_mirages() {
     ));
 }
 
+#[tokio::test]
+async fn m51_deterministic_risk_halt_flattens_on_shutdown_while_uncertain_halt_stays_fail_closed() {
+    let t0 = 1_700_000_000_000_u64;
+    // Part A: Deterministic HaltedRisk (ADL SLA breach, unresolved_count == 0) blocks live steps
+    // yet flattens cleanly on graceful shutdown (both single and portfolio prepared paths).
+    for use_prepared in [false, true] {
+        let mut primary = spec(VenueKind::Arcus, "WDC-USD");
+        primary.settlement_currency = Some("USDG".to_owned());
+        primary.step_size = Decimal::new(1, 7);
+        primary.min_order_size = Decimal::new(1, 7);
+        primary.min_order_notional_usd = 5.0;
+        let hedge = spec(VenueKind::TradeXyz, "xyz:WDC");
+        let cfg = mk_test_cfg("wdc_risk_sd", primary.clone(), hedge.clone(), false);
+        let p = SimVenuePort::new(primary, 500.0).unwrap();
+        let h = SimVenuePort::new(hedge, 500.0).unwrap();
+        p.set_position(Decimal::new(232745, 7)); // +0.0232745
+        p.set_book(book(t0, "339.69", "339.71"));
+        h.set_book(book(t0, "339.99", "340.01"));
+
+        let (dir, journal) = temp_journal("m51_risk", t0);
+        let mut coord =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1_000.0, 20_000, Some(journal))
+                .unwrap();
+        coord.reconcile_from_venues(t0).await.unwrap();
+
+        // Advance > 200ms with fresh books -> deterministic HaltedRisk.
+        let t_halt = t0 + 300;
+        p.set_book(book(t_halt, "339.69", "339.71"));
+        h.set_book(book(t_halt, "339.99", "340.01"));
+        let fx = Some(FxQuote::new(1.0, 1.0, t_halt));
+        let out = coord.step(t_halt, fx, SessionRegime::UsRth).await.unwrap();
+        assert!(matches!(out, PairStepOutcome::HaltedRisk { .. }));
+        assert!(coord.is_halted());
+        assert_eq!(coord.metrics().uncertain_halts, 0);
+
+        // New live step remains blocked.
+        let blocked = coord
+            .step(t_halt + 1, fx, SessionRegime::UsRth)
+            .await
+            .unwrap();
+        assert!(matches!(blocked, PairStepOutcome::HaltedRisk { .. }));
+
+        // Graceful shutdown MUST flatten confirmed +0.0232745 and verify clean shutdown!
+        let t_sd = t_halt + 10;
+        p.set_book(book(t_sd, "339.69", "339.71"));
+        h.set_book(book(t_sd, "339.99", "340.01"));
+        if use_prepared {
+            let cancels = coord.cancel_orders_for_shutdown(t_sd, None).await;
+            let accts = coord.fetch_accounts_for_shutdown(t_sd, None).await;
+            let (sent, res) = coord
+                .flatten_prepared_for_shutdown(t_sd, &cancels, &accts)
+                .await;
+            assert!(sent && res.is_ok(), "prepared risk flatten failed: {res:?}");
+        } else {
+            coord.flatten_for_shutdown(t_sd).await.unwrap();
+        }
+        assert_eq!(p.position(), Decimal::ZERO);
+        assert_eq!(p.submitted_orders().len(), 1);
+        assert_eq!(p.submitted_orders()[0].qty, Decimal::new(232745, 7));
+        coord.verify_clean_shutdown(t_sd + 5).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part B: Uncertain halt MUST stay fail-closed (never auto-flatten on shutdown).
+    {
+        let primary = spec(VenueKind::TradeXyz, "xyz:MU");
+        let hedge = spec(VenueKind::Entropy, "io:MU");
+        let cfg = mk_test_cfg("mu_unc_sd", primary.clone(), hedge.clone(), false);
+        let p = SimVenuePort::new(primary, 500.0).unwrap();
+        let h = SimVenuePort::new(hedge, 500.0).unwrap();
+        p.set_book(book(t0, "99.98", "100.00"));
+        h.set_book(book(t0, "100.20", "100.22"));
+        p.push_outcome(SimOrderOutcome::UncertainTimeout);
+        let (dir, journal) = temp_journal("m51_unc", t0);
+        let mut coord =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1_000.0, 20_000, Some(journal))
+                .unwrap();
+        let out = coord.step(t0, None, SessionRegime::UsRth).await.unwrap();
+        assert!(matches!(out, PairStepOutcome::HaltedUncertain { .. }));
+        assert!(coord.is_halted());
+        assert_eq!(coord.metrics().uncertain_halts, 1);
+
+        // Even if venue reports a position, shutdown flatten MUST submit 0 orders.
+        p.set_position(Decimal::new(2, 1));
+        let before_orders = p.submitted_orders().len();
+        coord.flatten_for_shutdown(t0 + 10).await.unwrap();
+        let cancels = coord.cancel_orders_for_shutdown(t0 + 11, None).await;
+        let accts = coord.fetch_accounts_for_shutdown(t0 + 11, None).await;
+        let (sent, res) = coord
+            .flatten_prepared_for_shutdown(t0 + 11, &cancels, &accts)
+            .await;
+        assert!(!sent && res.is_ok());
+        assert_eq!(p.submitted_orders().len(), before_orders);
+        assert!(coord.verify_clean_shutdown(t0 + 15).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part C: Monotonic upgrade — a RiskFlattenAllowed slot whose shutdown flatten errors
+    // upgrades permanently to UncertainFailClosed and refuses any subsequent flatten call.
+    {
+        let primary = spec(VenueKind::TradeXyz, "xyz:NVDA");
+        let hedge = spec(VenueKind::Entropy, "io:NVDA");
+        let cfg = mk_test_cfg("nvda_mono_sd", primary.clone(), hedge.clone(), false);
+        let p = SimVenuePort::new(primary, 500.0).unwrap();
+        let h = SimVenuePort::new(hedge, 500.0).unwrap();
+        p.set_position(Decimal::new(2, 1));
+        let mut coord =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1_000.0, 20_000, None).unwrap();
+        coord.reconcile_from_venues(t0).await.unwrap();
+        p.set_book(book(t0 + 300, "100.00", "100.02"));
+        h.set_book(book(t0 + 300, "100.00", "100.02"));
+        let out = coord
+            .step(t0 + 300, None, SessionRegime::UsRth)
+            .await
+            .unwrap();
+        assert!(matches!(out, PairStepOutcome::HaltedRisk { .. }));
+
+        // Make shutdown flatten fail via UncertainTimeout -> upgrades to UncertainFailClosed.
+        p.push_outcome(SimOrderOutcome::UncertainTimeout);
+        assert!(coord.flatten_for_shutdown(t0 + 310).await.is_err());
+        let count_after_err = p.submitted_orders().len();
+        assert_eq!(count_after_err, 1);
+
+        // Subsequent shutdown flatten attempt MUST be skipped (0 additional orders).
+        coord.flatten_for_shutdown(t0 + 320).await.unwrap();
+        assert_eq!(p.submitted_orders().len(), count_after_err);
+    }
+
+    // Part D: Single-leg residual dispatch Err taking > 200ms with a live journal MUST return Err,
+    // increment uncertain_halts, and latch UncertainFailClosed (0 orders on shutdown flatten).
+    {
+        use crate::runtime::venue_port::{
+            VenueAccountState, VenueOrderReq, VenueOrderResult, VenuePort,
+        };
+        use aleph_domain::{Clock, MonotonicNs};
+        use async_trait::async_trait;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Clone)]
+        struct ErrClock(Arc<AtomicU64>);
+        impl Clock for ErrClock {
+            fn now_unix_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+            fn now_unix_ns(&self) -> u64 {
+                self.0.load(Ordering::SeqCst).saturating_mul(1_000_000)
+            }
+            fn now_monotonic_ns(&self) -> MonotonicNs {
+                MonotonicNs(self.0.load(Ordering::SeqCst).saturating_mul(1_000_000))
+            }
+        }
+
+        #[derive(Clone)]
+        struct SlowErrPort {
+            inner: SimVenuePort,
+            clock: Arc<AtomicU64>,
+        }
+
+        #[async_trait]
+        impl VenuePort for SlowErrPort {
+            fn spec(&self) -> &VenueMarketSpec {
+                self.inner.spec()
+            }
+            async fn fetch_book(&self, now_ms: u64) -> anyhow::Result<NormalizedLegBook> {
+                self.inner.fetch_book(now_ms).await
+            }
+            async fn fetch_account(&self, now_ms: u64) -> anyhow::Result<VenueAccountState> {
+                self.inner.fetch_account(now_ms).await
+            }
+            async fn submit_order(&self, req: &VenueOrderReq) -> anyhow::Result<VenueOrderResult> {
+                self.clock.fetch_add(250, Ordering::SeqCst);
+                self.inner.submit_order(req).await
+            }
+            async fn cancel_all(&self) -> anyhow::Result<usize> {
+                self.inner.cancel_all().await
+            }
+        }
+
+        let clk = Arc::new(AtomicU64::new(t0));
+        let primary = spec(VenueKind::TradeXyz, "xyz:AMD");
+        let hedge = spec(VenueKind::Entropy, "io:AMD");
+        let cfg = mk_test_cfg("amd_err_sd", primary.clone(), hedge.clone(), false);
+        let p_sim = SimVenuePort::new(primary, 500.0).unwrap();
+        let h_sim = SimVenuePort::new(hedge, 500.0).unwrap();
+        p_sim.set_position(Decimal::new(2, 1));
+        p_sim.push_outcome(SimOrderOutcome::SubmitError("http 502 bad gateway".into()));
+        let (dir, journal) = temp_journal("m51_err", t0);
+        let mut coord = PairBasisCoordinator::new(
+            cfg,
+            SlowErrPort {
+                inner: p_sim.clone(),
+                clock: clk.clone(),
+            },
+            h_sim.clone(),
+            1_000.0,
+            20_000,
+            Some(journal),
+        )
+        .unwrap();
+        coord.reconcile_from_venues(t0).await.unwrap();
+        clk.store(t0 + 1, Ordering::SeqCst);
+        p_sim.set_book(book(t0 + 1, "100.00", "100.02"));
+        h_sim.set_book(book(t0 + 1, "100.00", "100.02"));
+        let res = coord
+            .step_live(&ErrClock(clk.clone()), |_, _, _| None, |_| None)
+            .await;
+        assert!(res.is_err(), "journaled slow submit error must return Err");
+        assert!(coord.is_halted());
+        assert_eq!(coord.metrics().uncertain_halts, 1);
+        let before = p_sim.submitted_orders().len();
+        coord.flatten_for_shutdown(t0 + 300).await.unwrap();
+        let cancels = coord.cancel_orders_for_shutdown(t0 + 301, None).await;
+        let accts = coord.fetch_accounts_for_shutdown(t0 + 301, None).await;
+        let (sent, prep_res) = coord
+            .flatten_prepared_for_shutdown(t0 + 301, &cancels, &accts)
+            .await;
+        assert!(!sent && prep_res.is_ok());
+        assert_eq!(p_sim.submitted_orders().len(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[path = "pair_basis_shutdown_proof_tests.rs"]
 mod proof;
 

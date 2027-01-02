@@ -785,3 +785,406 @@ async fn carbon_r5_p1_1_corrupt_fx_overflow_never_leaks_into_paired_exit_and_p1_
         );
     }
 }
+
+#[tokio::test]
+async fn m51_wdc_incident_slow_step1_rtt_completes_step2_and_closes_7dec_arcus_exact_zero() {
+    use aleph_domain::{Clock, MonotonicNs};
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone)]
+    struct SharedClock(Arc<AtomicU64>);
+    impl Clock for SharedClock {
+        fn now_unix_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn now_unix_ns(&self) -> u64 {
+            self.0.load(Ordering::SeqCst).saturating_mul(1_000_000)
+        }
+        fn now_monotonic_ns(&self) -> MonotonicNs {
+            MonotonicNs(self.0.load(Ordering::SeqCst).saturating_mul(1_000_000))
+        }
+    }
+
+    #[derive(Clone)]
+    struct AuthStepRttPort {
+        inner: SimVenuePort,
+        auth_step: Option<Decimal>,
+        clock: Arc<AtomicU64>,
+        submit_rtt_ms: u64,
+    }
+
+    #[async_trait]
+    impl crate::runtime::venue_port::VenuePort for AuthStepRttPort {
+        fn spec(&self) -> &crate::runtime::venue_port::VenueMarketSpec {
+            self.inner.spec()
+        }
+        fn authoritative_step_size(&self) -> Option<Decimal> {
+            self.auth_step
+        }
+        async fn fetch_book(&self, now_ms: u64) -> anyhow::Result<NormalizedLegBook> {
+            self.inner.fetch_book(now_ms).await
+        }
+        async fn fetch_account(
+            &self,
+            now_ms: u64,
+        ) -> anyhow::Result<crate::runtime::venue_port::VenueAccountState> {
+            self.inner.fetch_account(now_ms).await
+        }
+        async fn submit_order(
+            &self,
+            req: &crate::runtime::venue_port::VenueOrderReq,
+        ) -> anyhow::Result<crate::runtime::venue_port::VenueOrderResult> {
+            if self.submit_rtt_ms > 0 {
+                self.clock.fetch_add(self.submit_rtt_ms, Ordering::SeqCst);
+            }
+            self.inner.submit_order(req).await
+        }
+        async fn cancel_all(&self) -> anyhow::Result<usize> {
+            self.inner.cancel_all().await
+        }
+    }
+
+    // Exact 2027-01-02 06:30:38Z WDC reproduction:
+    // - Coarse TOML default step_size = 0.001 on Arcus WDC-USD, authoritative market step = 1e-7
+    // - Arcus partially filled +0.0232745 ($7.91), TradeXYZ unwound to -0.024 ($8.16 < $10)
+    // - Step 1 (TradeXYZ +0.024) takes 742 ms HL on-chain confirmation RTT (> 200 ms halt_sla_ms)
+    // - Step 2 MUST dispatch immediately after Step 1 and close exact 0.0232745 to zero!
+    let clk = Arc::new(AtomicU64::new(T0));
+    let p_spec = mk_spec(VenueKind::Arcus, "WDC-USD", "0.001", "0.001", 5.0);
+    let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:WDC", "0.001", "0.001", 10.0);
+    let cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Hedge, 40.0);
+    let p_sim = SimVenuePort::new(p_spec, 500.0).unwrap();
+    let h_sim = SimVenuePort::new(h_spec, 500.0).unwrap();
+    p_sim.set_position(d("0.0232745"));
+    h_sim.set_position(d("-0.024"));
+    let p_port = AuthStepRttPort {
+        inner: p_sim.clone(),
+        auth_step: Some(d("0.0000001")),
+        clock: clk.clone(),
+        submit_rtt_ms: 99,
+    };
+    let h_port = AuthStepRttPort {
+        inner: h_sim.clone(),
+        auth_step: Some(d("0.001")),
+        clock: clk.clone(),
+        submit_rtt_ms: 742,
+    };
+    let mut c =
+        PairBasisCoordinator::new(cfg, p_port, h_port, 1_000.0, utc_day_from_ms(T0), None).unwrap();
+    assert_eq!(c.config().primary.step_size, d("0.0000001"));
+    assert_eq!(c.config().hedge.step_size, d("0.001"));
+    c.reconcile_from_venues(T0).await.unwrap();
+    assert_eq!(c.confirmed_unplanned_residual_since_ms(), Some(T0));
+
+    // Tick 1 at T0 + 1ms: dispatches slow Hedge full close (0.024, 742 ms RTT).
+    clk.store(T0 + 1, Ordering::SeqCst);
+    p_sim.set_book(mk_book(T0 + 1, "339.69", "339.71"));
+    h_sim.set_book(mk_book(T0 + 1, "339.99", "340.01"));
+    let out1 = c
+        .step_live(&SharedClock(clk.clone()), fx_one, |_| None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out1, PairStepOutcome::SingleLegReduced { leg: LegRole::Hedge, filled } if filled == d("0.024")),
+        "expected Step 1 Hedge full close, got {out1:?}"
+    );
+    assert_eq!(clk.load(Ordering::SeqCst), T0 + 743);
+    assert_eq!(c.confirmed_unplanned_residual_since_ms(), Some(T0 + 743));
+    assert!(!c.is_halted());
+
+    // Tick 2 at T0 + 744ms (1 ms after Step 1 confirmed): MUST NOT trip 200ms SLA; MUST close exact 0.0232745!
+    clk.store(T0 + 744, Ordering::SeqCst);
+    p_sim.set_book(mk_book(T0 + 744, "339.69", "339.71"));
+    h_sim.set_book(mk_book(T0 + 744, "339.99", "340.01"));
+    let out2 = c
+        .step_live(&SharedClock(clk.clone()), fx_one, |_| None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out2, PairStepOutcome::SingleLegReduced { leg: LegRole::Primary, filled } if filled == d("0.0232745")),
+        "expected Step 2 exact 7-decimal Arcus close, got {out2:?}"
+    );
+    assert_eq!(
+        (p_sim.position(), h_sim.position()),
+        (Decimal::ZERO, Decimal::ZERO)
+    );
+    assert!(!c.is_halted());
+    assert_eq!(c.confirmed_unplanned_residual_since_ms(), None);
+}
+
+#[tokio::test]
+async fn m51_bounded_progress_resets_still_halt_on_dripping_fills_and_stalled_zero_fills() {
+    use crate::runtime::venue_port::adapters::SimOrderOutcome;
+    use aleph_domain::{Clock, MonotonicNs};
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone)]
+    struct SharedClock(Arc<AtomicU64>);
+    impl Clock for SharedClock {
+        fn now_unix_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn now_unix_ns(&self) -> u64 {
+            self.0.load(Ordering::SeqCst).saturating_mul(1_000_000)
+        }
+        fn now_monotonic_ns(&self) -> MonotonicNs {
+            MonotonicNs(self.0.load(Ordering::SeqCst).saturating_mul(1_000_000))
+        }
+    }
+
+    #[derive(Clone)]
+    struct SlowSim {
+        inner: SimVenuePort,
+        clock: Arc<AtomicU64>,
+        rtt_ms: u64,
+    }
+
+    #[async_trait]
+    impl crate::runtime::venue_port::VenuePort for SlowSim {
+        fn spec(&self) -> &crate::runtime::venue_port::VenueMarketSpec {
+            self.inner.spec()
+        }
+        async fn fetch_book(&self, now_ms: u64) -> anyhow::Result<NormalizedLegBook> {
+            self.inner.fetch_book(now_ms).await
+        }
+        async fn fetch_account(
+            &self,
+            now_ms: u64,
+        ) -> anyhow::Result<crate::runtime::venue_port::VenueAccountState> {
+            self.inner.fetch_account(now_ms).await
+        }
+        async fn submit_order(
+            &self,
+            req: &crate::runtime::venue_port::VenueOrderReq,
+        ) -> anyhow::Result<crate::runtime::venue_port::VenueOrderResult> {
+            self.clock.fetch_add(self.rtt_ms, Ordering::SeqCst);
+            self.inner.submit_order(req).await
+        }
+        async fn cancel_all(&self) -> anyhow::Result<usize> {
+            self.inner.cancel_all().await
+        }
+    }
+
+    // 1. Dripping 250 ms partial fills exhaust MAX_RESIDUAL_PROGRESS_RESETS (2) and halt on step 4.
+    let clk = Arc::new(AtomicU64::new(T0));
+    let p_spec = mk_spec(VenueKind::Arcus, "DRIP-USD", "0.01", "0.01", 5.0);
+    let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:DRIP", "0.01", "0.01", 10.0);
+    let cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Primary, 500.0);
+    let p_sim = SimVenuePort::new(p_spec, 5_000.0).unwrap();
+    let h_sim = SimVenuePort::new(h_spec, 5_000.0).unwrap();
+    p_sim.set_position(d("1.00"));
+    for _ in 0..4 {
+        p_sim.push_outcome(SimOrderOutcome::FillRatio(d("0.10")));
+    }
+    let mut c = PairBasisCoordinator::new(
+        cfg,
+        SlowSim {
+            inner: p_sim.clone(),
+            clock: clk.clone(),
+            rtt_ms: 250,
+        },
+        h_sim.clone(),
+        10_000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .unwrap();
+    c.reconcile_from_venues(T0).await.unwrap();
+    for step_idx in 0..3 {
+        let now = clk.load(Ordering::SeqCst) + 1;
+        clk.store(now, Ordering::SeqCst);
+        p_sim.set_book(mk_book(now, "100.00", "100.02"));
+        h_sim.set_book(mk_book(now, "100.00", "100.02"));
+        let out = c
+            .step_live(&SharedClock(clk.clone()), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::SingleLegReduced { filled, .. } if filled > Decimal::ZERO),
+            "step {step_idx} should reduce, got {out:?}"
+        );
+        assert!(!c.is_halted());
+    }
+    // After 3 fills (resets exhausted on fill #2, fill #3 took 250ms without resetting), next tick MUST halt!
+    let now = clk.load(Ordering::SeqCst) + 1;
+    clk.store(now, Ordering::SeqCst);
+    p_sim.set_book(mk_book(now, "100.00", "100.02"));
+    h_sim.set_book(mk_book(now, "100.00", "100.02"));
+    let halt = c
+        .step_live(&SharedClock(clk.clone()), fx_one, |_| None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(halt, PairStepOutcome::HaltedRisk { ref reason } if reason.contains("sla_breached")),
+        "dripping partial fills past reset cap must halt, got {halt:?}"
+    );
+    assert!(c.is_halted());
+
+    // 2. Rejected/zero-fill order taking 250 ms MUST NOT advance the SLA clock and MUST halt.
+    let clk2 = Arc::new(AtomicU64::new(T0));
+    let p_spec2 = mk_spec(VenueKind::Arcus, "ZERO-USD", "0.01", "0.01", 5.0);
+    let h_spec2 = mk_spec(VenueKind::TradeXyz, "xyz:ZERO", "0.01", "0.01", 10.0);
+    let cfg2 = mk_cfg(p_spec2.clone(), h_spec2.clone(), LegRole::Primary, 500.0);
+    let p_sim2 = SimVenuePort::new(p_spec2, 5_000.0).unwrap();
+    let h_sim2 = SimVenuePort::new(h_spec2, 5_000.0).unwrap();
+    p_sim2.set_position(d("0.50"));
+    p_sim2.push_outcome(SimOrderOutcome::Reject("ioc_unfilled".into()));
+    let mut c2 = PairBasisCoordinator::new(
+        cfg2,
+        SlowSim {
+            inner: p_sim2.clone(),
+            clock: clk2.clone(),
+            rtt_ms: 250,
+        },
+        h_sim2.clone(),
+        10_000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .unwrap();
+    c2.reconcile_from_venues(T0).await.unwrap();
+    clk2.store(T0 + 1, Ordering::SeqCst);
+    p_sim2.set_book(mk_book(T0 + 1, "100.00", "100.02"));
+    h_sim2.set_book(mk_book(T0 + 1, "100.00", "100.02"));
+    let _ = c2
+        .step_live(&SharedClock(clk2.clone()), fx_one, |_| None)
+        .await
+        .unwrap();
+    assert_eq!(c2.confirmed_unplanned_residual_since_ms(), Some(T0));
+    clk2.store(T0 + 252, Ordering::SeqCst);
+    p_sim2.set_book(mk_book(T0 + 252, "100.00", "100.02"));
+    h_sim2.set_book(mk_book(T0 + 252, "100.00", "100.02"));
+    let halt2 = c2
+        .step_live(&SharedClock(clk2.clone()), fx_one, |_| None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(halt2, PairStepOutcome::HaltedRisk { ref reason } if reason.contains("sla_breached")),
+        "zero-fill must never reset ADL SLA clock, got {halt2:?}"
+    );
+}
+
+#[tokio::test]
+async fn m51_authoritative_step_and_min_size_close_sub_toml_dust_live_and_shutdown() {
+    use async_trait::async_trait;
+
+    #[derive(Clone)]
+    struct AuthSizingPort {
+        inner: SimVenuePort,
+        step: Decimal,
+        min_sz: Decimal,
+    }
+
+    #[async_trait]
+    impl crate::runtime::venue_port::VenuePort for AuthSizingPort {
+        fn spec(&self) -> &crate::runtime::venue_port::VenueMarketSpec {
+            self.inner.spec()
+        }
+        fn authoritative_step_size(&self) -> Option<Decimal> {
+            Some(self.step)
+        }
+        fn authoritative_min_order_size(&self) -> Option<Decimal> {
+            Some(self.min_sz)
+        }
+        async fn fetch_book(&self, now_ms: u64) -> anyhow::Result<NormalizedLegBook> {
+            self.inner.fetch_book(now_ms).await
+        }
+        async fn fetch_account(
+            &self,
+            now_ms: u64,
+        ) -> anyhow::Result<crate::runtime::venue_port::VenueAccountState> {
+            self.inner.fetch_account(now_ms).await
+        }
+        async fn submit_order(
+            &self,
+            req: &crate::runtime::venue_port::VenueOrderReq,
+        ) -> anyhow::Result<crate::runtime::venue_port::VenueOrderResult> {
+            self.inner.submit_order(req).await
+        }
+        async fn cancel_all(&self) -> anyhow::Result<usize> {
+            self.inner.cancel_all().await
+        }
+    }
+
+    // 1. Live single-leg close of +0.0004 on Entropy io:SNDK (non-exempt venue, auth step/min=1e-4)
+    //    starting from coarse TOML 0.001/0.001 defaults.
+    {
+        let p_spec = mk_spec(VenueKind::TradeXyz, "xyz:SNDK", "0.001", "0.001", 10.0);
+        let h_spec = mk_spec(VenueKind::Entropy, "io:SNDK", "0.001", "0.001", 10.0);
+        let cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Hedge, 40.0);
+        let p_sim = SimVenuePort::new(p_spec, 500.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 500.0).unwrap();
+        h_sim.set_position(d("0.0004"));
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            AuthSizingPort {
+                inner: p_sim.clone(),
+                step: d("0.001"),
+                min_sz: d("0.001"),
+            },
+            AuthSizingPort {
+                inner: h_sim.clone(),
+                step: d("0.0001"),
+                min_sz: d("0.0001"),
+            },
+            1_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.config().hedge.step_size, d("0.0001"));
+        assert_eq!(c.config().hedge.min_order_size, d("0.0001"));
+        c.reconcile_from_venues(T0).await.unwrap();
+        p_sim.set_book(mk_book(T0 + 10, "80.00", "80.02"));
+        h_sim.set_book(mk_book(T0 + 10, "80.00", "80.02"));
+        let out = c
+            .step_live(&VirtualClock::new(T0 + 10), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::SingleLegReduced { leg: LegRole::Hedge, filled } if filled == d("0.0004")),
+            "expected exact 0.0004 io:SNDK live close, got {out:?}"
+        );
+        assert_eq!(h_sim.position(), Decimal::ZERO);
+    }
+
+    // 2. Shutdown flatten of +0.0002745 on Arcus WDC-USD (auth step/min=1e-7) starting from
+    //    coarse TOML 0.001/0.001 defaults.
+    {
+        let p_spec = mk_spec(VenueKind::Arcus, "WDC-USD", "0.001", "0.001", 5.0);
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:WDC", "0.001", "0.001", 10.0);
+        let cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Hedge, 40.0);
+        let p_sim = SimVenuePort::new(p_spec, 500.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 500.0).unwrap();
+        p_sim.set_position(d("0.0002745"));
+        p_sim.set_book(mk_book(T0, "338.00", "338.10"));
+        h_sim.set_book(mk_book(T0, "338.00", "338.10"));
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            AuthSizingPort {
+                inner: p_sim.clone(),
+                step: d("0.0000001"),
+                min_sz: d("0.0000001"),
+            },
+            AuthSizingPort {
+                inner: h_sim.clone(),
+                step: d("0.001"),
+                min_sz: d("0.001"),
+            },
+            1_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.config().primary.step_size, d("0.0000001"));
+        assert_eq!(c.config().primary.min_order_size, d("0.0000001"));
+        c.flatten_for_shutdown(T0).await.unwrap();
+        assert_eq!(p_sim.position(), Decimal::ZERO);
+        assert_eq!(p_sim.submitted_orders().len(), 1);
+        assert_eq!(p_sim.submitted_orders()[0].qty, d("0.0002745"));
+    }
+}

@@ -495,6 +495,14 @@ impl VenuePort for HyperliquidLivePort {
         &self.spec
     }
 
+    fn authoritative_step_size(&self) -> Option<Decimal> {
+        Decimal::try_new(1, self.market.asset.sz_decimals).ok()
+    }
+
+    fn authoritative_min_order_size(&self) -> Option<Decimal> {
+        Decimal::try_new(1, self.market.asset.sz_decimals).ok()
+    }
+
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
         if let Some(shm) = &self.shm
             && let Some(book) = shm.try_read_fresh(now_ms, Some(self.max_shm_age_ms))

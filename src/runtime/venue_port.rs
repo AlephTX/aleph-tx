@@ -522,6 +522,23 @@ pub type BeforeSend<'a> = dyn FnMut(&VenueOrderReq, Option<u32>) -> Result<()> +
 #[async_trait]
 pub trait VenuePort: Send + Sync {
     fn spec(&self) -> &VenueMarketSpec;
+
+    /// Authoritative live exchange contract quantity step size (e.g., Arcus `market.stepSize`
+    /// `0.0000001` or Hyperliquid `10^-szDecimals`). Returning `Some(step)` prevents a coarser
+    /// shared TOML default (`0.001`) from stranding finer exchange partial fills during live
+    /// full-closes, graceful shutdown, or `--portfolio-flatten-once`.
+    fn authoritative_step_size(&self) -> Option<Decimal> {
+        None
+    }
+
+    /// Authoritative live exchange contract minimum order size (e.g., Arcus `market.minOrderSize`
+    /// or Hyperliquid `10^-szDecimals`). Paired with [`Self::authoritative_step_size`] so coarse
+    /// shared TOML defaults (`0.001`) never block closing finer exchange partial fills on venues
+    /// without sub-`min_order_size` full-close exemptions (e.g. `io:SNDK` `1e-4`).
+    fn authoritative_min_order_size(&self) -> Option<Decimal> {
+        None
+    }
+
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook>;
     async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState>;
 

@@ -98,7 +98,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 clocks.leg1_done_ms = Some(post_leg1_ms);
                 self.clear_in_flight_no_fill(post_leg1_ms);
                 if use_passive_first_leg || self.journal.is_some() {
-                    self.halted = true;
+                    self.halt_uncertain();
                     self.metrics.uncertain_halts += 1;
                 }
                 clocks.terminal_status = "leg1_dispatch_err";
@@ -108,7 +108,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         clocks.first_filled = leg1.filled_qty;
         if leg1.status == VenueOrderStatus::UncertainTimeout {
             self.clear_in_flight_no_fill(post_leg1_ms);
-            self.halted = true;
+            self.halt_uncertain();
             self.metrics.uncertain_halts += 1;
             clocks.terminal_status = "leg1_uncertain";
             return Ok(PairStepOutcome::HaltedUncertain {
@@ -186,7 +186,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             rec_hedge_rx,
                             fail_ms,
                         );
-                        self.halted = true;
+                        self.halt_uncertain();
                         self.metrics.uncertain_halts += 1;
                         clocks.mark_terminal(
                             "leg2_reprice_err",
@@ -312,7 +312,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     rec_hedge_rx,
                     post_leg2_ms,
                 );
-                self.halted = true;
+                self.halt_uncertain();
                 self.metrics.uncertain_halts += 1;
                 clocks.terminal_status = "leg2_dispatch_err";
                 return Err(err);
@@ -328,9 +328,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     rec_hedge_rx,
                     post_leg2_ms,
                 );
-                self.halted = true;
                 if matches!(halt, PairStepOutcome::HaltedUncertain { .. }) {
+                    self.halt_uncertain();
                     self.metrics.uncertain_halts += 1;
+                } else {
+                    self.halt_risk_flatten_allowed();
                 }
                 clocks.terminal_status = "leg2_halt";
                 return Ok(halt);
@@ -452,7 +454,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             rec_hedge_rx,
                             unwind_ms,
                         );
-                        self.halted = true;
+                        self.halt_uncertain();
                         self.metrics.uncertain_halts += 1;
                         clocks.mark_terminal("unwind_price_err", self.decision_range().3, residual);
                         return Err(err);
@@ -540,7 +542,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         rec_hedge_rx,
                         post_unwind_ms,
                     );
-                    self.halted = true;
+                    self.halt_uncertain();
                     self.metrics.uncertain_halts += 1;
                     clocks.second_filled = second_filled;
                     clocks.residual = (residual - orphan_unwound).max(Decimal::ZERO);
@@ -559,9 +561,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         rec_hedge_rx,
                         post_unwind_ms,
                     );
-                    self.halted = true;
                     if matches!(halt, PairStepOutcome::HaltedUncertain { .. }) {
+                        self.halt_uncertain();
                         self.metrics.uncertain_halts += 1;
+                    } else {
+                        self.halt_risk_flatten_allowed();
                     }
                     clocks.second_filled = second_filled;
                     clocks.residual = (residual - orphan_unwound).max(Decimal::ZERO);

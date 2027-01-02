@@ -1120,6 +1120,7 @@ pub struct BasisCoreEngine {
     residual_blocked_reason: Option<&'static str>,
     entry_open_ms: Option<u64>,
     unplanned_residual_since_ms: Option<u64>,
+    residual_progress_resets: u8,
     last_trade_primary_rx_ms: u64,
     last_trade_hedge_rx_ms: u64,
     armed_dir: Option<i8>,
@@ -1180,6 +1181,7 @@ impl BasisCoreEngine {
             residual_blocked_reason: None,
             entry_open_ms: None,
             unplanned_residual_since_ms: None,
+            residual_progress_resets: 0,
             last_trade_primary_rx_ms: 0,
             last_trade_hedge_rx_ms: 0,
             armed_dir: None,
@@ -1300,11 +1302,7 @@ impl BasisCoreEngine {
             self.residual_blocked_reason = None;
             self.forced_paired_exit_blocked_since_ms = None;
         }
-        if !self.has_active_adl_delta_breach() {
-            self.unplanned_residual_since_ms = None;
-        } else if self.unplanned_residual_since_ms.is_none() {
-            self.unplanned_residual_since_ms = Some(now_ms);
-        }
+        self.sync_unplanned_residual_clock(now_ms);
         self.last_trade_primary_rx_ms = self.last_trade_primary_rx_ms.max(primary_rx_ms);
         self.last_trade_hedge_rx_ms = self.last_trade_hedge_rx_ms.max(hedge_rx_ms);
         if self.inv_primary.abs() <= self.dust_qty && self.inv_hedge.abs() <= self.dust_qty {
@@ -1473,11 +1471,7 @@ impl BasisCoreEngine {
         if !ctx.corrupt_fx_fallback && bbo_quotes_ordered && !ctx.hedge_quote_blocked {
             self.last_primary_bbo = Some((primary.bid_px, primary.ask_px));
             self.last_hedge_bbo = Some((hedge.bid_px, hedge.ask_px));
-            if !self.has_active_adl_delta_breach() {
-                self.unplanned_residual_since_ms = None;
-            } else if self.unplanned_residual_since_ms.is_none() {
-                self.unplanned_residual_since_ms = Some(now_ms);
-            }
+            self.sync_unplanned_residual_clock(now_ms);
         }
 
         // Priority 0: Handle unplanned residual / ADL imbalance on either leg.

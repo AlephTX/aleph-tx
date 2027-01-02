@@ -440,13 +440,32 @@ pub async fn run_portfolio_preflight(
             rust_decimal::prelude::ToPrimitive::to_f64(&p_book.mid_px_upper()).unwrap_or(0.0);
         let h_mid =
             rust_decimal::prelude::ToPrimitive::to_f64(&h_book.mid_px_upper()).unwrap_or(0.0);
+        let hydrate_preflight_spec = |port: &dyn VenuePort| {
+            let mut sp = port.spec().clone();
+            if let Some(auth_step) = port
+                .authoritative_step_size()
+                .filter(|s| *s > Decimal::ZERO)
+            {
+                sp.step_size = auth_step;
+            }
+            if let Some(auth_min) = port
+                .authoritative_min_order_size()
+                .filter(|s| *s > Decimal::ZERO)
+            {
+                sp.min_order_size = auth_min;
+            }
+            sp.min_order_size = sp.min_order_size.max(sp.step_size);
+            sp
+        };
+        let p_spec = hydrate_preflight_spec(p_port);
+        let h_spec = hydrate_preflight_spec(h_port);
         let clip_quant_err = check_slot_clip_quantization_with_slippage(
             pcfg.clip_usd,
             p_mid,
             h_mid,
             pcfg.max_effective_slippage_bps(),
-            p_port.spec(),
-            h_port.spec(),
+            &p_spec,
+            &h_spec,
         );
         let ready = p_port.has_signer()
             && h_port.has_signer()
@@ -461,8 +480,8 @@ pub async fn run_portfolio_preflight(
             "primary": format!("{}:{}", pcfg.primary.venue, pcfg.primary.market),
             "hedge": format!("{}:{}", pcfg.hedge.venue, pcfg.hedge.market),
             "rt_taker_fee_bps": audit.roundtrip_taker_fee_bps,
-            "primary_step_size": p_port.spec().step_size.to_string(),
-            "hedge_step_size": h_port.spec().step_size.to_string(),
+            "primary_step_size": p_spec.step_size.to_string(),
+            "hedge_step_size": h_spec.step_size.to_string(),
             "primary_equity_usd": p_acct.equity_usd,
             "hedge_equity_usd": h_acct.equity_usd,
             "primary_pos": p_acct.position_qty.to_string(),

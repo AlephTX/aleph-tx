@@ -39,7 +39,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         } else {
             return None;
         };
-        self.halted = true;
+        self.halt_uncertain();
         self.shutdown_state.unverified = true;
         Some(venue)
     }
@@ -79,7 +79,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.shutdown_state.passive = None;
         fences.apply(budget);
         if res.is_err() || matches!(res, Ok(Some(PairStepOutcome::HaltedUncertain { .. }))) {
-            self.halted = true;
+            self.halt_uncertain();
             self.shutdown_state.unverified = true;
         }
         res

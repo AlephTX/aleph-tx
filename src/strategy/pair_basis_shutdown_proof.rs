@@ -22,6 +22,12 @@ pub(in crate::strategy::pair_basis::exec) struct StopState {
     pub(in crate::strategy::pair_basis::exec) passive: Option<std::sync::Arc<super::SweepFences>>,
 }
 
+impl StopState {
+    pub(in crate::strategy::pair_basis::exec) fn blocks_flatten(&self) -> bool {
+        self.unverified || self.journal_error
+    }
+}
+
 #[derive(Debug)]
 struct LocalPreSendAbort(anyhow::Error);
 

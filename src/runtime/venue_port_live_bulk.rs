@@ -325,6 +325,10 @@ impl VenuePort for BulkLivePort {
         &self.spec
     }
 
+    fn authoritative_step_size(&self) -> Option<Decimal> {
+        (self.step_size > Decimal::ZERO).then_some(self.step_size)
+    }
+
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
         if let Some(shm) = &self.shm
             && let Some(book) = shm.try_read_fresh(now_ms, Some(self.max_shm_age_ms))

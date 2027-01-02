@@ -533,7 +533,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let Ok(PairStepOutcome::Hold { reason }) = out else {
             return None;
         };
-        if self.halted || self.active_passive_exit.is_some() || !self.has_open_position() {
+        if self.is_halted() || self.active_passive_exit.is_some() || !self.has_open_position() {
             return None;
         }
         let retry = if reason == "alo_imminent_funding_ioc" {

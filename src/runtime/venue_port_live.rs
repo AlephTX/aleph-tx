@@ -313,6 +313,28 @@ impl VenuePort for LiveVenuePort {
         }
     }
 
+    fn authoritative_step_size(&self) -> Option<Decimal> {
+        match self {
+            Self::Arcus(p) => p.authoritative_step_size(),
+            Self::Hyperliquid(p) => p.authoritative_step_size(),
+            #[cfg(feature = "venue-bulk")]
+            Self::Bulk(p) => p.authoritative_step_size(),
+            #[cfg(feature = "venue-lighter")]
+            Self::Lighter(p) => p.authoritative_step_size(),
+        }
+    }
+
+    fn authoritative_min_order_size(&self) -> Option<Decimal> {
+        match self {
+            Self::Arcus(p) => p.authoritative_min_order_size(),
+            Self::Hyperliquid(p) => p.authoritative_min_order_size(),
+            #[cfg(feature = "venue-bulk")]
+            Self::Bulk(p) => p.authoritative_min_order_size(),
+            #[cfg(feature = "venue-lighter")]
+            Self::Lighter(p) => p.authoritative_min_order_size(),
+        }
+    }
+
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
         match self {
             Self::Arcus(p) => p.fetch_book(now_ms).await,

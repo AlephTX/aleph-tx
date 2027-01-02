@@ -234,8 +234,14 @@ pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
     let mut prepared = Vec::new();
     for ((cfg, p, h), id) in slots.iter().zip(&ids) {
         let constraints = cfg.to_leg_constraints()?;
-        let ps = constraints.primary_step_size.max(p.spec().step_size);
-        let hs = constraints.hedge_step_size.max(h.spec().step_size);
+        let ps = p
+            .authoritative_step_size()
+            .filter(|s| *s > Decimal::ZERO)
+            .unwrap_or_else(|| constraints.primary_step_size.max(p.spec().step_size));
+        let hs = h
+            .authoritative_step_size()
+            .filter(|s| *s > Decimal::ZERO)
+            .unwrap_or_else(|| constraints.hedge_step_size.max(h.spec().step_size));
         sizing.push((ps, hs));
         for (spec, port) in [(&cfg.primary, p.spec()), (&cfg.hedge, h.spec())] {
             ensure!(

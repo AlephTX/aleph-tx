@@ -9,6 +9,8 @@ use super::{
 use crate::strategy::tail_risk::{AdlDeltaAction, NetDeltaSnapshot, evaluate_adl_delta_breaker};
 use rust_decimal::RoundingStrategy;
 
+const MAX_RESIDUAL_PROGRESS_RESETS: u8 = 2;
+
 fn ceil_step_for_notional(
     min_order_notional_usd: f64,
     cons_px: Decimal,
@@ -41,6 +43,35 @@ fn ceil_step_for_notional(
 }
 
 impl BasisCoreEngine {
+    pub(super) fn sync_unplanned_residual_clock(&mut self, now_ms: u64) {
+        if !self.has_active_adl_delta_breach() {
+            self.unplanned_residual_since_ms = None;
+            self.residual_progress_resets = 0;
+        } else if self.unplanned_residual_since_ms.is_none() {
+            self.unplanned_residual_since_ms = Some(now_ms);
+        }
+    }
+
+    /// Advance the per-step ADL SLA clock after a confirmed `reduce_only` execution strictly
+    /// reduces total gross exposure (`|inv_primary| + |inv_hedge|`), bounded to at most
+    /// [`MAX_RESIDUAL_PROGRESS_RESETS`] advances so legitimate multi-step unpairable closes
+    /// survive real on-chain venue RTT while stalled, rejected, or dripping loops fail closed.
+    pub fn record_residual_recovery_progress(&mut self, prev_gross: Decimal, now_ms: u64) -> bool {
+        let new_gross = self.inv_primary.abs() + self.inv_hedge.abs();
+        if new_gross >= prev_gross {
+            return false;
+        }
+        if let Some(since) = self.unplanned_residual_since_ms
+            && now_ms > since
+            && self.residual_progress_resets < MAX_RESIDUAL_PROGRESS_RESETS
+        {
+            self.unplanned_residual_since_ms = Some(now_ms);
+            self.residual_progress_resets = self.residual_progress_resets.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
     /// Size a paired exit while keeping mandatory (`timed_out` / `forced_residual_exit`), natural
     /// convergence, and imminent-funding exits 100% unclipped, and capping rotation-subsidized
     /// partial-tranche depth strictly at `max_close_qty` (`Milestone 23A`, Round 6 `[P1-1]`).

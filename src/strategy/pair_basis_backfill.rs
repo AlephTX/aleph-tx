@@ -88,7 +88,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         reason: String,
     ) -> PairStepOutcome {
         if reduce_only && let Some(halt) = self.core.record_blocked_forced_exit_if_breach(now_ms) {
-            self.halted = true;
+            self.halt_risk_flatten_allowed();
             return PairStepOutcome::HaltedRisk { reason: halt };
         }
         PairStepOutcome::Hold { reason }
