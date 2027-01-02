@@ -73,6 +73,8 @@ struct LighterPosEntry {
     position: String,
 }
 
+const MAX_LIGHTER_REST_BODY_BYTES: usize = 1_048_576;
+
 fn parse_f64_or_zero(s: &str) -> f64 {
     s.trim()
         .parse::<f64>()
@@ -208,15 +210,18 @@ impl LighterLivePort {
             "{}/api/v1/orderBookOrders?market_id={}&limit=5",
             self.base_url, self.market_id
         );
-        let resp: LighterOrderBookResp = self
+        let http_resp = self
             .http
             .get(&url)
             .send()
             .await
-            .context("Lighter orderBookOrders request")?
-            .error_for_status()
-            .context("Lighter orderBookOrders status")?
-            .json()
+            .context("Lighter orderBookOrders request")?;
+        let resp: LighterOrderBookResp =
+            crate::transport::http_rest::check_bounded_response_waf_and_json(
+                http_resp,
+                &url,
+                MAX_LIGHTER_REST_BODY_BYTES,
+            )
             .await
             .context("Lighter orderBookOrders parse")?;
         ensure!(
@@ -246,15 +251,18 @@ impl LighterLivePort {
             "{}/api/v1/account?by=index&value={}",
             self.base_url, self.account_index
         );
-        let resp: LighterAccountsResp = self
+        let http_resp = self
             .http
             .get(&url)
             .send()
             .await
-            .context("Lighter account request")?
-            .error_for_status()
-            .context("Lighter account status")?
-            .json()
+            .context("Lighter account request")?;
+        let resp: LighterAccountsResp =
+            crate::transport::http_rest::check_bounded_response_waf_and_json(
+                http_resp,
+                &url,
+                MAX_LIGHTER_REST_BODY_BYTES,
+            )
             .await
             .context("Lighter account parse")?;
         ensure!(
@@ -562,5 +570,61 @@ mod tests {
             port.quantize_limit_price(Decimal::new(10003, 2), false),
             Some(Decimal::new(10005, 2))
         );
+    }
+
+    #[tokio::test]
+    async fn lighter_live_port_surfaces_waf_challenge_on_book_and_account() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = "<html>challenge</html>";
+                let resp = format!(
+                    "HTTP/1.1 202 Accepted\r\nx-amzn-waf-action: challenge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let spec: VenueMarketSpec = serde_json::from_value(json!({
+            "venue": "lighter",
+            "market": "15",
+            "maker_fee_bps": 0.0,
+            "taker_fee_bps": 0.0
+        }))
+        .unwrap();
+        let port = LighterLivePort {
+            spec,
+            market_id: 15,
+            account_index: 77,
+            domain_label: "core",
+            base_url: format!("http://{addr}"),
+            http: reqwest::Client::new(),
+            trading: None,
+            tick_size: Decimal::new(5, 2),
+            step_size: Decimal::new(1, 2),
+            shm: None,
+            max_shm_age_ms: 0,
+            meta: super::super::meta::VenueMetaHandle::empty("15", "lighter:core"),
+        };
+
+        let book_err = port.fetch_book(1_700_000_000_000).await.unwrap_err();
+        assert!(
+            format!("{book_err:#}").contains("awswaf challenge"),
+            "unexpected book error: {book_err:#}"
+        );
+        let acct_err = port.fetch_account(1_700_000_000_000).await.unwrap_err();
+        assert!(
+            format!("{acct_err:#}").contains("awswaf challenge"),
+            "unexpected account error: {acct_err:#}"
+        );
+        server.await.unwrap();
     }
 }

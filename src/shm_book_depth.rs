@@ -3,6 +3,7 @@
 use super::{FastPriceLevels, MAX_DEPTH_BBO_SKEW_NS};
 use crate::shm_depth_reader::ShmDepthSnapshot;
 use crate::shm_reader::ShmBboMessage;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DepthOutcome {
@@ -19,6 +20,37 @@ pub enum DepthOutcome {
 }
 
 impl DepthOutcome {
+    const fn to_tag(self) -> u8 {
+        match self {
+            Self::Valid => 1,
+            Self::Detached => 2,
+            Self::Unreadable => 3,
+            Self::Identity => 4,
+            Self::ZeroTime => 5,
+            Self::Skew => 6,
+            Self::Ladder => 7,
+            Self::TouchPrice => 8,
+            Self::TouchSize => 9,
+            Self::Decimal => 10,
+        }
+    }
+
+    const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Valid),
+            2 => Some(Self::Detached),
+            3 => Some(Self::Unreadable),
+            4 => Some(Self::Identity),
+            5 => Some(Self::ZeroTime),
+            6 => Some(Self::Skew),
+            7 => Some(Self::Ladder),
+            8 => Some(Self::TouchPrice),
+            9 => Some(Self::TouchSize),
+            10 => Some(Self::Decimal),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -68,73 +100,176 @@ impl DepthProvenance {
     }
 }
 
-/// Single-writer counters indexed by exchange within one symbol reader. Never
+/// Lock-free seqlock container for diagnostic [`DepthProvenance`] telemetry.
+#[derive(Debug, Default)]
+pub(crate) struct AtomicDepthProvenance {
+    /// Even = stable snapshot; odd = writer updating fields.
+    seq: AtomicU64,
+    /// Bits 0..=3: `0` = `None`, `1..=10` = `DepthOutcome`; bit 4 = has `depth_source_ms`;
+    /// bit 5 = has `bbo_depth_skew_ms`.
+    tag: AtomicU8,
+    depth_source_ms: AtomicU64,
+    bbo_depth_skew_ms: AtomicU64,
+}
+
+impl AtomicDepthProvenance {
+    const HAS_DEPTH_SOURCE_MS: u8 = 1 << 4;
+    const HAS_SKEW_MS: u8 = 1 << 5;
+    const OUTCOME_MASK: u8 = 0x0F;
+    const MAX_STORE_SPINS: usize = 64;
+    const MAX_LOAD_RETRIES: usize = 16;
+
+    #[inline(always)]
+    pub(crate) fn store(&self, prov: Option<DepthProvenance>) {
+        // Claim exclusive odd sequence so concurrent readers never observe torn tuples.
+        let mut claimed = None;
+        for _ in 0..Self::MAX_STORE_SPINS {
+            let cur = self.seq.load(Ordering::Relaxed);
+            if cur & 1 == 0
+                && self
+                    .seq
+                    .compare_exchange_weak(
+                        cur,
+                        cur.wrapping_add(1),
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                claimed = Some(cur);
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let Some(even) = claimed else {
+            // Diagnostic-only telemetry: never block hot path under pathological contention.
+            return;
+        };
+        // Publish odd `seq` before writing payload fields so concurrent readers retry.
+        fence(Ordering::Release);
+        match prov {
+            None => {
+                self.tag.store(0, Ordering::Relaxed);
+                self.depth_source_ms.store(0, Ordering::Relaxed);
+                self.bbo_depth_skew_ms.store(0, Ordering::Relaxed);
+            }
+            Some(p) => {
+                self.depth_source_ms
+                    .store(p.depth_source_ms.unwrap_or(0), Ordering::Relaxed);
+                self.bbo_depth_skew_ms
+                    .store(p.bbo_depth_skew_ms.unwrap_or(0), Ordering::Relaxed);
+                let mut bits = p.outcome.to_tag();
+                if p.depth_source_ms.is_some() {
+                    bits |= Self::HAS_DEPTH_SOURCE_MS;
+                }
+                if p.bbo_depth_skew_ms.is_some() {
+                    bits |= Self::HAS_SKEW_MS;
+                }
+                self.tag.store(bits, Ordering::Relaxed);
+            }
+        }
+        self.seq.store(even.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub(crate) fn load(&self) -> Option<DepthProvenance> {
+        for _ in 0..Self::MAX_LOAD_RETRIES {
+            let seq1 = self.seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let bits = self.tag.load(Ordering::Relaxed);
+            let raw_depth_source_ms = self.depth_source_ms.load(Ordering::Relaxed);
+            let raw_bbo_depth_skew_ms = self.bbo_depth_skew_ms.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let seq2 = self.seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                let outcome = DepthOutcome::from_tag(bits & Self::OUTCOME_MASK)?;
+                let depth_source_ms =
+                    (bits & Self::HAS_DEPTH_SOURCE_MS != 0).then_some(raw_depth_source_ms);
+                let bbo_depth_skew_ms =
+                    (bits & Self::HAS_SKEW_MS != 0).then_some(raw_bbo_depth_skew_ms);
+                return Some(DepthProvenance {
+                    outcome,
+                    depth_source_ms,
+                    bbo_depth_skew_ms,
+                });
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+}
+
+/// Lock-free atomic diagnostic counters indexed by exchange within one symbol reader. Never
 /// infer the number of fills, valid decisions or unique venue messages from them.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 pub(crate) struct BookReadStats {
-    pub(crate) l2: u64,
-    pub(crate) failed: u64,
-    pub(crate) peer_skipped: u64,
-    pub(crate) detached: u64,
-    pub(crate) unreadable: u64,
-    pub(crate) identity: u64,
-    pub(crate) zero_time: u64,
-    pub(crate) skew: u64,
-    pub(crate) ladder: u64,
-    pub(crate) touch_price: u64,
-    pub(crate) touch_size: u64,
-    pub(crate) decimal: u64,
-    pub(crate) bbo_frames_seen: u64,
-    last_bbo: Option<(u32, u64)>,
-    pub(super) last_provenance: Option<DepthProvenance>,
-    reported: u64,
+    pub(crate) l2: AtomicU64,
+    pub(crate) failed: AtomicU64,
+    pub(crate) peer_skipped: AtomicU64,
+    pub(crate) detached: AtomicU64,
+    pub(crate) unreadable: AtomicU64,
+    pub(crate) identity: AtomicU64,
+    pub(crate) zero_time: AtomicU64,
+    pub(crate) skew: AtomicU64,
+    pub(crate) ladder: AtomicU64,
+    pub(crate) touch_price: AtomicU64,
+    pub(crate) touch_size: AtomicU64,
+    pub(crate) decimal: AtomicU64,
+    pub(crate) bbo_frames_seen: AtomicU64,
+    last_bbo_seq: AtomicU32,
+    last_bbo_ts_ns: AtomicU64,
+    pub(super) last_provenance: AtomicDepthProvenance,
+    reported: AtomicU64,
 }
 
 impl BookReadStats {
     #[inline(always)]
     pub(super) fn observe(
-        &mut self,
+        &self,
         msg: &ShmBboMessage,
         outcome: DepthOutcome,
         depth_ts_ns: Option<u64>,
-    ) {
-        self.last_provenance = Some(DepthProvenance::from_timestamps(
-            outcome,
-            depth_ts_ns,
-            msg.timestamp_ns,
-        ));
+    ) -> DepthProvenance {
+        let prov = DepthProvenance::from_timestamps(outcome, depth_ts_ns, msg.timestamp_ns);
+        self.last_provenance.store(Some(prov));
         // Consecutive polls of one publication count once, even when the depth
         // slot has changed. A seqlock reset cannot prove global uniqueness.
-        let frame = (msg.seqlock, msg.timestamp_ns);
-        if self.last_bbo != Some(frame) {
-            self.bbo_frames_seen += 1;
-            self.last_bbo = Some(frame);
+        let prev_ts = self
+            .last_bbo_ts_ns
+            .swap(msg.timestamp_ns, Ordering::Relaxed);
+        let prev_seq = self.last_bbo_seq.swap(msg.seqlock, Ordering::Relaxed);
+        if prev_ts != msg.timestamp_ns || prev_seq != msg.seqlock {
+            self.bbo_frames_seen.fetch_add(1, Ordering::Relaxed);
         }
         let bucket = match outcome {
-            DepthOutcome::Valid => &mut self.l2,
-            DepthOutcome::Detached => &mut self.detached,
-            DepthOutcome::Unreadable => &mut self.unreadable,
-            DepthOutcome::Identity => &mut self.identity,
-            DepthOutcome::ZeroTime => &mut self.zero_time,
-            DepthOutcome::Skew => &mut self.skew,
-            DepthOutcome::Ladder => &mut self.ladder,
-            DepthOutcome::TouchPrice => &mut self.touch_price,
-            DepthOutcome::TouchSize => &mut self.touch_size,
-            DepthOutcome::Decimal => &mut self.decimal,
+            DepthOutcome::Valid => &self.l2,
+            DepthOutcome::Detached => &self.detached,
+            DepthOutcome::Unreadable => &self.unreadable,
+            DepthOutcome::Identity => &self.identity,
+            DepthOutcome::ZeroTime => &self.zero_time,
+            DepthOutcome::Skew => &self.skew,
+            DepthOutcome::Ladder => &self.ladder,
+            DepthOutcome::TouchPrice => &self.touch_price,
+            DepthOutcome::TouchSize => &self.touch_size,
+            DepthOutcome::Decimal => &self.decimal,
         };
-        *bucket += 1;
+        bucket.fetch_add(1, Ordering::Relaxed);
+        prov
     }
 
     pub(super) fn l1(&self) -> u64 {
-        self.detached
-            + self.unreadable
-            + self.identity
-            + self.zero_time
-            + self.skew
-            + self.ladder
-            + self.touch_price
-            + self.touch_size
-            + self.decimal
+        self.detached.load(Ordering::Relaxed)
+            + self.unreadable.load(Ordering::Relaxed)
+            + self.identity.load(Ordering::Relaxed)
+            + self.zero_time.load(Ordering::Relaxed)
+            + self.skew.load(Ordering::Relaxed)
+            + self.ladder.load(Ordering::Relaxed)
+            + self.touch_price.load(Ordering::Relaxed)
+            + self.touch_size.load(Ordering::Relaxed)
+            + self.decimal.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -143,43 +278,42 @@ impl BookReadStats {
         if l1 == 0 {
             0.0
         } else {
-            (self.touch_size as f64 / l1 as f64) * 100.0
+            (self.touch_size.load(Ordering::Relaxed) as f64 / l1 as f64) * 100.0
         }
     }
 
-    pub(super) fn emit_if_changed(&mut self, symbol_id: u16, exchange_id: usize, reader: u64) {
+    pub(super) fn emit_if_changed(&self, symbol_id: u16, exchange_id: usize, reader: u64) {
+        let l2 = self.l2.load(Ordering::Relaxed);
         let l1 = self.l1();
-        let failed = self.failed + self.peer_skipped;
-        let reads = self.l2 + l1 + failed;
-        if self.reported == reads {
+        let peer_skipped = self.peer_skipped.load(Ordering::Relaxed);
+        let failed = self.failed.load(Ordering::Relaxed) + peer_skipped;
+        let reads = l2 + l1 + failed;
+        if self.reported.swap(reads, Ordering::Relaxed) == reads {
             return;
         }
-        self.reported = reads;
+        let last_prov = self.last_provenance.load();
         tracing::info!(
             reader,
             symbol_id,
             exchange_id,
             reads,
-            l2 = self.l2,
+            l2,
             l1,
             failed,
-            peer_skipped = self.peer_skipped,
-            bbo_frames_seen = self.bbo_frames_seen,
-            detached = self.detached,
-            unreadable = self.unreadable,
-            identity = self.identity,
-            zero_time = self.zero_time,
-            skew = self.skew,
-            ladder = self.ladder,
-            touch_price = self.touch_price,
-            touch_size = self.touch_size,
-            decimal = self.decimal,
-            last_outcome = self
-                .last_provenance
-                .map(|p| p.outcome.as_str())
-                .unwrap_or("none"),
-            last_depth_source_ms = self.last_provenance.and_then(|p| p.depth_source_ms),
-            last_bbo_depth_skew_ms = self.last_provenance.and_then(|p| p.bbo_depth_skew_ms),
+            peer_skipped,
+            bbo_frames_seen = self.bbo_frames_seen.load(Ordering::Relaxed),
+            detached = self.detached.load(Ordering::Relaxed),
+            unreadable = self.unreadable.load(Ordering::Relaxed),
+            identity = self.identity.load(Ordering::Relaxed),
+            zero_time = self.zero_time.load(Ordering::Relaxed),
+            skew = self.skew.load(Ordering::Relaxed),
+            ladder = self.ladder.load(Ordering::Relaxed),
+            touch_price = self.touch_price.load(Ordering::Relaxed),
+            touch_size = self.touch_size.load(Ordering::Relaxed),
+            decimal = self.decimal.load(Ordering::Relaxed),
+            last_outcome = last_prov.map(|p| p.outcome.as_str()).unwrap_or("none"),
+            last_depth_source_ms = last_prov.and_then(|p| p.depth_source_ms),
+            last_bbo_depth_skew_ms = last_prov.and_then(|p| p.bbo_depth_skew_ms),
             "shm_book_read_totals"
         );
     }
@@ -191,7 +325,7 @@ pub(super) fn resolve_fast_depth(
     symbol_id: u16,
     exchange_id: u8,
     msg: &ShmBboMessage,
-    depth_fallback_count: &mut u64,
+    depth_fallback_count: &AtomicU64,
     outcome: &mut DepthOutcome,
     out_depth_ts_ns: &mut Option<u64>,
 ) -> (FastPriceLevels, FastPriceLevels) {
@@ -212,8 +346,7 @@ pub(super) fn resolve_fast_depth(
         Ok(levels) => levels,
         Err(reason) => {
             *outcome = reason;
-            *depth_fallback_count += 1;
-            let count = *depth_fallback_count;
+            let count = depth_fallback_count.fetch_add(1, Ordering::Relaxed) + 1;
             if count == 1 || count.is_multiple_of(50_000) {
                 tracing::warn!(
                     symbol_id,
@@ -306,8 +439,8 @@ mod tests {
             ..Default::default()
         };
         let mut snap = ShmDepthSnapshot::default();
-        let mut stats = BookReadStats::default();
-        let mut observe = |snap: Option<&ShmDepthSnapshot>, expected| {
+        let stats = BookReadStats::default();
+        let observe = |snap: Option<&ShmDepthSnapshot>, expected| {
             let result = validated_fast_depth_levels(snap, &bbo)
                 .err()
                 .unwrap_or(DepthOutcome::Valid);
@@ -336,17 +469,31 @@ mod tests {
         observe(Some(&snap), DepthOutcome::TouchSize);
         snap.bids[0].size = 1.;
         observe(Some(&snap), DepthOutcome::Valid);
-        assert_eq!((stats.l1(), stats.l2, stats.bbo_frames_seen), (7, 1, 1));
+        assert_eq!(
+            (
+                stats.l1(),
+                stats.l2.load(Ordering::Relaxed),
+                stats.bbo_frames_seen.load(Ordering::Relaxed)
+            ),
+            (7, 1, 1)
+        );
         bbo.seqlock = 2;
         stats.observe(&bbo, DepthOutcome::Decimal, Some(snap.timestamp_ns));
         stats.observe(&bbo, DepthOutcome::Detached, None);
-        assert_eq!((stats.l1(), stats.l2, stats.bbo_frames_seen), (9, 1, 2));
+        assert_eq!(
+            (
+                stats.l1(),
+                stats.l2.load(Ordering::Relaxed),
+                stats.bbo_frames_seen.load(Ordering::Relaxed)
+            ),
+            (9, 1, 2)
+        );
         stats.emit_if_changed(0, 0, 1);
-        assert_eq!(stats.reported, 10);
+        assert_eq!(stats.reported.load(Ordering::Relaxed), 10);
         stats.emit_if_changed(0, 0, 1);
-        assert_eq!(stats.reported, 10);
+        assert_eq!(stats.reported.load(Ordering::Relaxed), 10);
         // A replacement feed starts a separate, zeroed set of cumulative counters.
-        assert_eq!(BookReadStats::default().reported, 0);
+        assert_eq!(BookReadStats::default().reported.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -408,7 +555,7 @@ mod tests {
             primary_exchange_id: 7,
             hedge_exchange_id: 10,
         };
-        let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
+        let feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
         assert_eq!(feed.read_exchange(7).unwrap().bids.len(), 2);
         let prov = feed.last_depth_provenance(7).unwrap();
         assert_eq!(prov.outcome, DepthOutcome::Valid);
@@ -434,7 +581,7 @@ mod tests {
             DepthOutcome::Skew
         );
 
-        let mut feed_det = GenericShmBookFeed::open(&ShmPairFeedConfig {
+        let feed_det = GenericShmBookFeed::open(&ShmPairFeedConfig {
             depth_shm_path: missing_depth.display().to_string(),
             ..cfg
         })
@@ -452,5 +599,62 @@ mod tests {
 
         let _ = fs::remove_file(&bbo_path);
         let _ = fs::remove_file(&depth_path);
+    }
+
+    #[test]
+    fn atomic_depth_provenance_seqlock_never_returns_torn_tuple() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let cell = Arc::new(AtomicDepthProvenance::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let a = DepthProvenance {
+            outcome: DepthOutcome::Valid,
+            depth_source_ms: Some(1_774_000_001_111),
+            bbo_depth_skew_ms: Some(17),
+        };
+        let b = DepthProvenance {
+            outcome: DepthOutcome::Skew,
+            depth_source_ms: Some(1_774_000_002_222),
+            bbo_depth_skew_ms: Some(612),
+        };
+        let c = DepthProvenance {
+            outcome: DepthOutcome::Detached,
+            depth_source_ms: None,
+            bbo_depth_skew_ms: None,
+        };
+
+        let w_cell = Arc::clone(&cell);
+        let w_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for i in 0_u32..40_000 {
+                match i % 4 {
+                    0 => w_cell.store(Some(a)),
+                    1 => w_cell.store(Some(b)),
+                    2 => w_cell.store(Some(c)),
+                    _ => w_cell.store(None),
+                }
+            }
+            w_done.store(true, Ordering::Release);
+        });
+
+        let mut observed = 0_usize;
+        while !done.load(Ordering::Acquire) {
+            if let Some(p) = cell.load() {
+                assert!(
+                    p == a || p == b || p == c,
+                    "observed torn AtomicDepthProvenance tuple: {p:?}"
+                );
+                observed += 1;
+            }
+        }
+        writer.join().unwrap();
+        cell.store(Some(a));
+        assert_eq!(cell.load(), Some(a));
+        cell.store(None);
+        assert_eq!(cell.load(), None);
+        assert!(observed > 0 || cell.load().is_none());
     }
 }

@@ -190,15 +190,14 @@ def _is_workspace_crate_rust_path(rel: str) -> bool:
 
 
 _PATH_ATTR_RE = re.compile(r"^#\[\s*path\s*=", re.DOTALL)
+_RAW_ERROR_FOR_STATUS_RE = re.compile(r"\.\s*error_for_status\s*\(")
 
 
-def _count_prod_loc_and_path_attrs(src: str) -> tuple[int, int]:
-    """Return `(prod_loc, prod_path_directives)` excluding `#[cfg(test)]`-attributed items."""
-    total_lines = len(src.splitlines())
-    cleaned = _strip_rust_comments_and_literals(src)
+def _collect_cfg_test_spans_and_prod_paths(cleaned: str) -> tuple[list[tuple[int, int]], int]:
+    """Return `([(start, end), ...], prod_path_directives)` for `#[cfg(test)]` items in stripped Rust source."""
     n = len(cleaned)
     i = 0
-    test_line_spans: list[tuple[int, int]] = []
+    test_char_spans: list[tuple[int, int]] = []
     prod_paths = 0
     while i < n:
         if not cleaned.startswith("#[", i) or cleaned.startswith("#![", i):
@@ -219,28 +218,53 @@ def _count_prod_loc_and_path_attrs(src: str) -> tuple[int, int]:
                 break
         if any(_CFG_TEST_RE.match(a) for a in attrs):
             end_item = _skip_item_body(cleaned, j)
-            end_nonws = end_item
-            while end_nonws > i and cleaned[end_nonws - 1].isspace():
-                end_nonws -= 1
-            start_line = cleaned.count("\n", 0, i)
-            end_line = cleaned.count("\n", 0, max(i, end_nonws - 1))
-            test_line_spans.append((start_line, end_line))
-            i = end_item
+            test_char_spans.append((i, end_item))
+            i = end_item if end_item > i else i + 1
             continue
         for attr in attrs:
             if _PATH_ATTR_RE.match(attr):
                 prod_paths += 1
-        i = j
-    if not test_line_spans:
+        i = j if j > i else i + 1
+    return test_char_spans, prod_paths
+
+
+def _blank_cfg_test_items(cleaned: str) -> str:
+    """Blank `#[cfg(test)]`-attributed spans with spaces while preserving newlines."""
+    spans, _ = _collect_cfg_test_spans_and_prod_paths(cleaned)
+    if not spans:
+        return cleaned
+    out: list[str] = []
+    pos = 0
+    for start, end in spans:
+        if start > pos:
+            out.append(cleaned[pos:start])
+        out.append("".join("\n" if ch == "\n" else " " for ch in cleaned[start:end]))
+        pos = max(pos, end)
+    if pos < len(cleaned):
+        out.append(cleaned[pos:])
+    return "".join(out)
+
+
+def _count_prod_loc_and_path_attrs(src: str) -> tuple[int, int]:
+    """Return `(prod_loc, prod_path_directives)` excluding `#[cfg(test)]`-attributed items."""
+    total_lines = len(src.splitlines())
+    cleaned = _strip_rust_comments_and_literals(src)
+    char_spans, prod_paths = _collect_cfg_test_spans_and_prod_paths(cleaned)
+    if not char_spans:
         return total_lines, prod_paths
     test_lines: set[int] = set()
-    for start_line, end_line in test_line_spans:
+    for start, end_item in char_spans:
+        end_nonws = end_item
+        while end_nonws > start and cleaned[end_nonws - 1].isspace():
+            end_nonws -= 1
+        start_line = cleaned.count("\n", 0, start)
+        end_line = cleaned.count("\n", 0, max(start, end_nonws - 1))
         test_lines.update(range(start_line, min(end_line + 1, total_lines)))
     return total_lines - len(test_lines), prod_paths
 
 
 def _check_raw_error_for_status_in_prod(repo_root: Path, rust_paths: set[str], errors: list[str]) -> None:
-    """Enforce ARCH-03 / LBUG-029: disallow raw `.error_for_status(` in lighter/runner prod code."""
+    """Enforce ARCH-03 / LBUG-029: disallow raw `.error_for_status(` in lighter/runner/transport prod code."""
     resolved_root = repo_root.resolve()
     prefixes = (
         "src/exchanges/lighter/",
@@ -248,23 +272,28 @@ def _check_raw_error_for_status_in_prod(repo_root: Path, rust_paths: set[str], e
         "src/runtime/pegs",
         "src/runtime/hl_private_ws",
     )
+    exact_paths = frozenset(
+        {
+            "crates/aleph-transport/src/http_rest.rs",
+            "src/runtime/venue_port_adapters.rs",
+            "src/runtime/venue_port_live_lighter.rs",
+        }
+    )
     for rel in sorted(rust_paths):
-        if not rel.startswith(prefixes) or _is_test_only_rust_path(rel):
+        if (rel not in exact_paths and not rel.startswith(prefixes)) or _is_test_only_rust_path(rel):
             continue
         rs_file = repo_root / rel
         if rs_file.is_symlink() or not rs_file.resolve().is_relative_to(resolved_root) or not rs_file.is_file():
             continue
-        for lineno, line in enumerate(rs_file.read_text(encoding="utf-8").splitlines(), start=1):
-            stripped = line.strip()
-            if stripped.startswith("#[cfg(test)]"):
-                break
-            if stripped.startswith("//"):
-                continue
-            if ".error_for_status(" in line:
-                errors.append(
-                    f"{rel}:{lineno}: raw `.error_for_status(` forbidden in Lighter/runner prod code; "
-                    "use `rest_guard::{check_response_waf_and_json, get_json_waf_aware}` (ARCH-03 / LBUG-029)"
-                )
+        cleaned = _strip_rust_comments_and_literals(rs_file.read_text(encoding="utf-8"))
+        prod_only = _blank_cfg_test_items(cleaned)
+        for match in _RAW_ERROR_FOR_STATUS_RE.finditer(prod_only):
+            lineno = 1 + prod_only.count("\n", 0, match.start())
+            errors.append(
+                f"{rel}:{lineno}: raw `.error_for_status(` forbidden in Lighter/runner/transport prod code; "
+                "use `aleph_transport::http_rest::check_bounded_response_waf_and_json` or "
+                "`rest_guard::{check_response_waf_and_json, get_json_waf_aware}` (ARCH-03 / LBUG-029)"
+            )
 
 
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -274,7 +303,7 @@ _SENSITIVE_DEBUG_IDENT_RE = re.compile(
     re.IGNORECASE,
 )
 _BENIGN_DEBUG_FIELD_NAMES = frozenset({"api_key_index"})
-_CFG_TEST_RE = re.compile(r"^#\[cfg\(\s*test\s*\)\]$", re.DOTALL)
+_CFG_TEST_RE = re.compile(r"^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$", re.DOTALL)
 _CFG_ATTR_TEST_RE = re.compile(r"^cfg_attr\s*\(\s*test\s*,", re.DOTALL)
 _ATTR_DERIVE_DEBUG_RE = re.compile(r"(?:^|::|\b)derive\s*\([^)]*\bDebug\b", re.DOTALL)
 _TYPE_DECL_RE = re.compile(

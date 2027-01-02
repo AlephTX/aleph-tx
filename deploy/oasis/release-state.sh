@@ -139,7 +139,11 @@ else:
       ;;
     *) return 1 ;;
   esac
-  if [[ -L "$rel_dir/bin" || ! -d "$rel_dir/bin" || -L "$rel_dir/lib" || ! -d "$rel_dir/lib" ]]; then
+  if [[ -L "$rel_dir/bin" || ! -d "$rel_dir/bin" || -L "$rel_dir/lib" ]]; then
+    printf 'Missing or symlinked release bin/lib directory in %s\n' "$rel_dir" >&2
+    return 1
+  fi
+  if [[ "$layout" != "lean_pair_basis" && ! -d "$rel_dir/lib" ]]; then
     printf 'Missing or symlinked release bin/lib directory in %s\n' "$rel_dir" >&2
     return 1
   fi
@@ -171,11 +175,27 @@ sys.exit(0 if stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o555) ==
       return 1
     fi
   done
-  if [[ -L "$rel_dir/lib/lighter-signer-linux-amd64.so" || ! -f "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
-    printf 'SHA256SUMS verification failed: missing or symlinked native signer in %s\n' "$rel_dir" >&2
-    return 1
+  if [[ "$layout" == "lean_pair_basis" ]]; then
+    if [[ -L "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
+      printf 'SHA256SUMS verification failed: symlinked native signer in %s\n' "$rel_dir" >&2
+      return 1
+    fi
+    if [[ -e "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
+      if [[ "$mode" != "archive" || ! -f "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
+        printf 'SHA256SUMS verification failed: unexpected native signer in lean_pair_basis release %s\n' "$rel_dir" >&2
+        return 1
+      fi
+      # Allow archived lean_pair_basis releases created prior to dropping the native signer
+      # only when their SHA256SUMS manifest and digest still match exactly.
+      expected_targets+=("lib/lighter-signer-linux-amd64.so")
+    fi
+  else
+    if [[ -L "$rel_dir/lib/lighter-signer-linux-amd64.so" || ! -f "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
+      printf 'SHA256SUMS verification failed: missing or symlinked native signer in %s\n' "$rel_dir" >&2
+      return 1
+    fi
+    expected_targets+=("lib/lighter-signer-linux-amd64.so")
   fi
-  expected_targets+=("lib/lighter-signer-linux-amd64.so")
   if [[ "$layout" == early && ! -e "$sums_path" && ! -L "$sums_path" ]]; then
     # Before b4cd4823 there was no binary manifest. Core bin/lib integrity above
     # still applies; when SHA256SUMS is present, verify every entry below.

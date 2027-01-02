@@ -272,6 +272,156 @@ mod std_tests {
     }
 
     #[test]
+    fn miri_shared_arc_reader_is_send_sync_for_concurrent_read_slot() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ShmReader>();
+
+        let mut buf = build_aligned_bbo_buf(2);
+        let mut msg = ShmBboMessage {
+            seqlock: 8,
+            msg_type: 1,
+            exchange_id: 7,
+            symbol_id: 1,
+            timestamp_ns: 1_700_000_000_000,
+            bid_price: 250.25,
+            bid_size: 4.0,
+            ask_price: 250.50,
+            ask_size: 5.0,
+            _reserved: [0; 16],
+        };
+        msg.set_feeder_receipt_ns(1_700_000_200_000);
+        write_aligned_bbo_slot(&mut buf, 1, 7, &msg);
+
+        let reader = std::sync::Arc::new(ShmReader::from_boxed_aligned(buf, 2).unwrap());
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let r = std::sync::Arc::clone(&reader);
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        let got = r.read_slot(1, 7).expect("shared read_slot");
+                        assert_eq!(got.timestamp_ns, 1_700_000_000_000);
+                        assert_eq!(got.bid_price, 250.25);
+                        assert_eq!(got.ask_price, 250.50);
+                        assert_eq!(got.feeder_receipt_ns(), 1_700_000_200_000);
+                        assert!(r.read_slot(1, 0).is_none());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(reader.exhausted_spins(), 0);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn concurrent_shared_arc_readers_never_yield_torn_bbo() {
+        const ITERATIONS: u64 = 20_000;
+        const SYM: u16 = 1;
+        const EXCH: u8 = 7;
+        const NUM_READERS: usize = 2;
+
+        let path = std::env::temp_dir().join(format!("aleph-bbo-arc-{}", uuid::Uuid::new_v4()));
+        let total_len = NUM_SYMBOLS * VERSION_SIZE + 2 * NUM_EXCHANGES * SLOT_SIZE;
+        let mut init_buf = vec![0u8; total_len];
+        let magic_offset = NUM_SYMBOLS * VERSION_SIZE + FEEDER_RECEIPT_NS_OFFSET;
+        init_buf[magic_offset..magic_offset + 16].copy_from_slice(&SHM_MAGIC_V12);
+        std::fs::write(&path, &init_buf).unwrap();
+
+        let reader = Arc::new(ShmReader::open(path.to_str().unwrap(), 2).unwrap());
+        let barrier = Arc::new(Barrier::new(NUM_READERS + 1));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let writer_path = path.clone();
+        let writer_barrier = Arc::clone(&barrier);
+        let writer_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&writer_path)
+                .unwrap();
+            // SAFETY: `file` was opened read/write with `total_len` bytes.
+            let mut mmap = unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap();
+            let base_ptr = mmap.as_mut_ptr();
+            let slot_offset = NUM_SYMBOLS * VERSION_SIZE
+                + (SYM as usize * NUM_EXCHANGES + EXCH as usize) * SLOT_SIZE;
+
+            writer_barrier.wait();
+            for step in 1..=ITERATIONS {
+                let bid_price = 2000.0 + (step % 500) as f64;
+                let ts_ns = step * 10;
+                let header = 1u32 | ((EXCH as u32) << 8) | ((SYM as u32) << 16);
+                // SAFETY: `slot_offset` is the 64B-aligned BBO slot inside `mmap`.
+                unsafe {
+                    let slot_ptr = base_ptr.add(slot_offset).cast::<ShmBboMessage>();
+                    let seq_ptr = slot_ptr.cast::<AtomicU32>();
+                    let prev = (*seq_ptr).fetch_add(1, Ordering::AcqRel);
+                    fence(Ordering::Release);
+                    (*slot_ptr.byte_add(4).cast::<AtomicU32>())
+                        .store(header.to_le(), Ordering::Release);
+                    (*slot_ptr.byte_add(8).cast::<AtomicU64>()).store(ts_ns, Ordering::Release);
+                    (*slot_ptr.byte_add(16).cast::<AtomicU64>())
+                        .store(bid_price.to_bits(), Ordering::Release);
+                    (*slot_ptr.byte_add(24).cast::<AtomicU64>())
+                        .store((bid_price * 2.0).to_bits(), Ordering::Release);
+                    (*slot_ptr.byte_add(32).cast::<AtomicU64>())
+                        .store((bid_price + 1.0).to_bits(), Ordering::Release);
+                    (*slot_ptr.byte_add(40).cast::<AtomicU64>())
+                        .store((bid_price * 3.0).to_bits(), Ordering::Release);
+                    (*slot_ptr
+                        .byte_add(FEEDER_RECEIPT_NS_OFFSET)
+                        .cast::<AtomicU64>())
+                    .store(ts_ns + 5_000_000, Ordering::Release);
+                    (*seq_ptr).store(prev.wrapping_add(2), Ordering::Release);
+                }
+            }
+            writer_done.store(true, Ordering::Release);
+            drop(mmap);
+        });
+
+        let validate = |msg: &ShmBboMessage| {
+            assert_eq!(
+                (msg.msg_type, msg.exchange_id, msg.symbol_id),
+                (1, EXCH, SYM)
+            );
+            assert_eq!(msg.ask_price, msg.bid_price + 1.0);
+            assert_eq!(msg.bid_size, msg.bid_price * 2.0);
+            assert_eq!(msg.ask_size, msg.bid_price * 3.0);
+            assert_eq!(msg.feeder_receipt_ns(), msg.timestamp_ns + 5_000_000);
+        };
+
+        let handles: Vec<_> = (0..NUM_READERS)
+            .map(|_| {
+                let r = Arc::clone(&reader);
+                let b = Arc::clone(&barrier);
+                let d = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut reads = 0u64;
+                    while !d.load(Ordering::Acquire) {
+                        if let Some(msg) = r.read_slot(SYM, EXCH) {
+                            validate(&msg);
+                            reads += 1;
+                        }
+                    }
+                    reads
+                })
+            })
+            .collect();
+
+        writer.join().unwrap();
+        for h in handles {
+            let _ = h.join().unwrap();
+        }
+        let final_msg = reader.read_slot(SYM, EXCH).expect("final frame");
+        validate(&final_msg);
+        assert_eq!(final_msg.timestamp_ns, ITERATIONS * 10);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn cooperative_seqlock_recovers_after_fast_spins_deterministically() {
         use std::cell::Cell;
 
@@ -344,7 +494,7 @@ mod std_tests {
         let mut writer_map = unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap();
         let slot_offset =
             NUM_SYMBOLS * VERSION_SIZE + (SYM as usize * NUM_EXCHANGES + EXCH as usize) * SLOT_SIZE;
-        let mut reader = ShmReader::open(path.to_str().unwrap(), 2).unwrap();
+        let reader = ShmReader::open(path.to_str().unwrap(), 2).unwrap();
 
         // Retry only if the host VM preempted the writer thread beyond half of the
         // cooperative wait budget; scoped threads guarantee `writer_map` outlives the writer.

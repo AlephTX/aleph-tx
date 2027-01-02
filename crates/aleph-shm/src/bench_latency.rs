@@ -108,7 +108,7 @@ fn bench_bbo_read_slot(total_reads: usize, batch: usize) -> LatencyStats {
     // SAFETY: `off` lies within `buf` with room for 64-byte `ShmBboMessage`.
     unsafe { std::ptr::write_unaligned(buf.as_mut_ptr().add(off).cast(), msg) };
     let file = TempShmFile::create("aleph-bench-bbo", &buf);
-    let mut reader = ShmReader::open(file.path_str(), 2).expect("open BBO SHM");
+    let reader = ShmReader::open(file.path_str(), 2).expect("open BBO SHM");
     for _ in 0..256 {
         let got = black_box(reader.read_slot(sym, exch)).expect("valid BBO slot");
         assert_eq!(got.timestamp_ns, msg.timestamp_ns);

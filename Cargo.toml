@@ -65,9 +65,9 @@ publish.workspace = true
 
 [features]
 default = ["venue-lighter", "venue-bulk", "legacy-routes"]
-venue-lighter = ["dep:aleph-lighter-ffi", "reqwest/multipart"]
+venue-lighter = ["dep:aleph-lighter-ffi", "dep:crossbeam", "reqwest/multipart"]
 venue-bulk = []
-legacy-routes = ["venue-lighter", "dep:num-bigint", "dep:num-traits"]
+legacy-routes = ["venue-lighter", "dep:num-bigint", "dep:num-traits", "tokio/process"]
 research-replay = ["legacy-routes", "tokio/test-util"]
 
 [dependencies]
@@ -86,7 +86,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 async-trait.workspace = true
 rmp-serde = "1"
 k256 = "0.14"
@@ -103,7 +103,7 @@ futures.workspace = true
 tokio-tungstenite.workspace = true
 toml = "1"
 core_affinity = "0.8"
-crossbeam = "0.8"
+crossbeam = { version = "0.8", optional = true }
 
 [dev-dependencies]
 aleph-transport = { workspace = true, features = ["test-support"] }

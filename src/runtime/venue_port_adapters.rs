@@ -18,26 +18,43 @@ use crate::exchanges::arcus::{ArcusInfo, Network as ArcusNetwork};
 use crate::exchanges::bulk::BulkInfo;
 use crate::exchanges::hyperliquid::{HyperliquidInfo, Network as HlNetwork};
 use crate::shm_book::{
-    DepthProvenance, GenericShmBookFeed, NormalizedBookSnapshot, ShmPairFeedConfig,
+    AtomicDepthProvenance, DepthProvenance, FastBookSnapshot, GenericShmBookFeed,
+    NormalizedBookSnapshot, ShmPairFeedConfig,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
-use crossbeam::channel;
 use rust_decimal::Decimal;
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type ShmReadResponse = (Option<NormalizedBookSnapshot>, Option<DepthProvenance>);
-type ShmReadRequest = (u8, channel::Sender<ShmReadResponse>);
 
-/// `Send + Sync` handle to a dedicated OS thread owning `!Send` [`GenericShmBookFeed`].
-/// Zero `unsafe`; thread exits cleanly when all handles drop.
+const SHM_TOTALS_EMIT_INTERVAL_SECS: u64 = 60;
+const MAX_PUBLIC_BOOK_BODY_BYTES: usize = 1_048_576;
+
+struct SharedShmFeedInner {
+    feed: GenericShmBookFeed,
+    reader_id: u64,
+    opened_at: Instant,
+    last_report_secs: AtomicU64,
+}
+
+impl Drop for SharedShmFeedInner {
+    fn drop(&mut self) {
+        self.feed.emit_read_totals(self.reader_id);
+    }
+}
+
+/// Lock-free `Send + Sync` shared handle to [`GenericShmBookFeed`].
+///
+/// Performs direct in-thread seqlock reads over `Arc` with zero thread spawns, zero per-read
+/// heap allocations, zero locks, and zero Tokio worker blocking.
 #[derive(Clone)]
 pub struct SharedShmFeedHandle {
-    req_tx: channel::Sender<ShmReadRequest>,
+    inner: Arc<SharedShmFeedInner>,
 }
 
 impl SharedShmFeedHandle {
@@ -46,59 +63,53 @@ impl SharedShmFeedHandle {
         if !cfg.enabled {
             return Ok(None);
         }
-        let cfg_cloned = cfg.clone();
-        let (init_tx, init_rx) = channel::bounded::<Result<()>>(1);
-        let (req_tx, req_rx) = channel::bounded::<ShmReadRequest>(16);
-        std::thread::Builder::new()
-            .name("aleph-shm-port".to_owned())
-            .spawn(move || {
-                let mut feed = match GenericShmBookFeed::open(&cfg_cloned) {
-                    Ok(Some(feed)) => {
-                        let _ = init_tx.send(Ok(()));
-                        feed
-                    }
-                    Ok(None) => {
-                        let _ = init_tx.send(Err(anyhow::anyhow!("SHM feed disabled")));
-                        return;
-                    }
-                    Err(err) => {
-                        let _ = init_tx.send(Err(err));
-                        return;
-                    }
-                };
-                // Emit cumulative per-key counters off the trading thread, only
-                // after returning the requested book. No extra IPC per read.
-                static NEXT_READER: AtomicU64 = AtomicU64::new(1);
-                let reader = NEXT_READER.fetch_add(1, Ordering::Relaxed);
-                let mut reported = std::time::Instant::now();
-                while let Ok((exchange_id, resp_tx)) = req_rx.recv() {
-                    let snap = feed.read_exchange(exchange_id);
-                    let prov = feed.last_depth_provenance(exchange_id);
-                    let _ = resp_tx.send((snap, prov));
-                    if reported.elapsed() >= Duration::from_secs(60) {
-                        feed.emit_read_totals(reader);
-                        reported = std::time::Instant::now();
-                    }
-                }
-                feed.emit_read_totals(reader);
-            })
-            .context("spawning SHM port reader thread")?;
-        init_rx
-            .recv()
-            .context("SHM port thread terminated during init")??;
-        Ok(Some(Self { req_tx }))
+        let Some(feed) = GenericShmBookFeed::open(cfg)? else {
+            return Ok(None);
+        };
+        static NEXT_READER: AtomicU64 = AtomicU64::new(1);
+        let reader_id = NEXT_READER.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(Self {
+            inner: Arc::new(SharedShmFeedInner {
+                feed,
+                reader_id,
+                opened_at: Instant::now(),
+                last_report_secs: AtomicU64::new(0),
+            }),
+        }))
     }
 
+    #[inline(always)]
+    fn maybe_emit_periodic_totals(&self) {
+        let elapsed = self.inner.opened_at.elapsed().as_secs();
+        let last = self.inner.last_report_secs.load(Ordering::Relaxed);
+        if elapsed.saturating_sub(last) >= SHM_TOTALS_EMIT_INTERVAL_SECS
+            && self
+                .inner
+                .last_report_secs
+                .compare_exchange(last, elapsed, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.inner.feed.emit_read_totals(self.inner.reader_id);
+        }
+    }
+
+    #[inline(always)]
     pub fn read_exchange(&self, exchange_id: u8) -> Option<NormalizedBookSnapshot> {
         self.read_exchange_with_provenance(exchange_id).0
     }
 
+    #[inline(always)]
+    pub fn read_exchange_fast(&self, exchange_id: u8) -> Option<FastBookSnapshot> {
+        let snap = self.inner.feed.read_exchange_fast(exchange_id);
+        self.maybe_emit_periodic_totals();
+        snap
+    }
+
+    #[inline(always)]
     pub fn read_exchange_with_provenance(&self, exchange_id: u8) -> ShmReadResponse {
-        let (resp_tx, resp_rx) = channel::bounded(1);
-        if self.req_tx.send((exchange_id, resp_tx)).is_err() {
-            return (None, None);
-        }
-        resp_rx.recv().unwrap_or((None, None))
+        let out = self.inner.feed.read_exchange_with_provenance(exchange_id);
+        self.maybe_emit_periodic_totals();
+        out
     }
 }
 
@@ -128,14 +139,27 @@ pub(crate) fn shm_book_is_fresh(
     now_ms.saturating_sub(book.source_ms) <= max_age_ms.saturating_add(max_skew_ms)
 }
 
-/// Read-only shared-memory book port wrapping [`SharedShmFeedHandle`] (`Send + Sync`, zero `unsafe`).
+/// Lock-free read-only shared-memory book port wrapping [`SharedShmFeedHandle`] (`Send + Sync`, zero `unsafe`).
 pub struct ShmBookPort {
     spec: VenueMarketSpec,
     exchange_id: u8,
     feed: SharedShmFeedHandle,
     max_shm_age_ms: u64,
     max_clock_skew_ms: u64,
-    last_provenance: Mutex<Option<DepthProvenance>>,
+    last_provenance: AtomicDepthProvenance,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SharedShmFeedHandle>();
+    assert_send_sync::<ShmBookPort>();
+};
+
+#[derive(Clone, Copy, Debug)]
+enum ShmReadReject {
+    EmptySlot,
+    MissingReceiptMs,
+    InvalidFields,
 }
 
 impl ShmBookPort {
@@ -152,7 +176,7 @@ impl ShmBookPort {
             feed,
             max_shm_age_ms: DEFAULT_SHM_MAX_AGE_MS,
             max_clock_skew_ms: DEFAULT_SHM_MAX_CLOCK_SKEW_MS,
-            last_provenance: Mutex::new(None),
+            last_provenance: AtomicDepthProvenance::default(),
         })
     }
 
@@ -168,19 +192,17 @@ impl ShmBookPort {
             feed,
             max_shm_age_ms: DEFAULT_SHM_MAX_AGE_MS,
             max_clock_skew_ms: DEFAULT_SHM_MAX_CLOCK_SKEW_MS,
-            last_provenance: Mutex::new(None),
+            last_provenance: AtomicDepthProvenance::default(),
         })
     }
 
     /// Last per-read SHM depth provenance recorded for this venue's exchange slot.
     pub fn last_depth_provenance(&self) -> Option<DepthProvenance> {
-        self.last_provenance.lock().ok().and_then(|g| *g)
+        self.last_provenance.load()
     }
 
     pub(crate) fn clear_last_depth_provenance(&self) {
-        if let Ok(mut guard) = self.last_provenance.lock() {
-            *guard = None;
-        }
+        self.last_provenance.store(None);
     }
 
     #[must_use]
@@ -193,6 +215,115 @@ impl ShmBookPort {
     #[cfg(test)]
     pub(crate) fn exchange_id(&self) -> u8 {
         self.exchange_id
+    }
+
+    /// Zero-allocation stack snapshot read with identical receipt/BBO validation and provenance tracking.
+    #[inline]
+    fn try_read_valid_snapshot(
+        &self,
+    ) -> std::result::Result<(NormalizedBookSnapshot, u64), ShmReadReject> {
+        let (snap_opt, prov) = self.feed.read_exchange_with_provenance(self.exchange_id);
+        let Some(snap) = snap_opt else {
+            self.clear_last_depth_provenance();
+            return Err(ShmReadReject::EmptySlot);
+        };
+        let Some(receipt_ms) = snap.feeder_receipt_ms else {
+            self.clear_last_depth_provenance();
+            return Err(ShmReadReject::MissingReceiptMs);
+        };
+        if !(snap.source_ms > 0
+            && receipt_ms > 0
+            && snap.bid_px > Decimal::ZERO
+            && snap.ask_px > snap.bid_px
+            && snap.bid_sz > Decimal::ZERO
+            && snap.ask_sz > Decimal::ZERO)
+        {
+            self.clear_last_depth_provenance();
+            return Err(ShmReadReject::InvalidFields);
+        }
+        self.last_provenance.store(prov);
+        Ok((snap, receipt_ms))
+    }
+
+    #[cold]
+    fn format_read_reject(&self, reject: ShmReadReject) -> anyhow::Error {
+        match reject {
+            ShmReadReject::EmptySlot => anyhow::anyhow!(
+                "SHM slot empty for {} (exchange_id={})",
+                self.spec.venue,
+                self.exchange_id
+            ),
+            ShmReadReject::MissingReceiptMs => {
+                anyhow::anyhow!("NormalizedBookSnapshot missing independent feeder_receipt_ms")
+            }
+            ShmReadReject::InvalidFields => {
+                anyhow::anyhow!("invalid NormalizedBookSnapshot fields")
+            }
+        }
+    }
+
+    #[inline]
+    fn write_snapshot_into(
+        snap: &NormalizedBookSnapshot,
+        receipt_ms: u64,
+        dst: &mut NormalizedLegBook,
+    ) {
+        dst.source_ms = snap.source_ms;
+        dst.receipt_ms = receipt_ms;
+        dst.bid_px = snap.bid_px;
+        dst.bid_sz = snap.bid_sz;
+        dst.ask_px = snap.ask_px;
+        dst.ask_sz = snap.ask_sz;
+        dst.bids.clear();
+        dst.bids.extend_from_slice(snap.bids.as_slice());
+        dst.asks.clear();
+        dst.asks.extend_from_slice(snap.asks.as_slice());
+    }
+
+    /// Zero-allocation stack snapshot read with identical receipt/BBO validation and provenance tracking.
+    #[inline]
+    pub fn try_read_snapshot(&self) -> Result<NormalizedBookSnapshot> {
+        match self.try_read_valid_snapshot() {
+            Ok((snap, _)) => Ok(snap),
+            Err(reject) => Err(self.format_read_reject(reject)),
+        }
+    }
+
+    /// Zero-allocation in-place read into a caller-reused [`NormalizedLegBook`] buffer.
+    ///
+    /// Performs zero heap allocations when `dst.bids` and `dst.asks` already hold capacity for
+    /// [`crate::shm_book::MAX_SHM_DEPTH_LEVELS`] (5) levels.
+    #[inline]
+    pub fn try_read_sync_into(&self, dst: &mut NormalizedLegBook) -> Result<()> {
+        let (snap, receipt_ms) = self
+            .try_read_valid_snapshot()
+            .map_err(|reject| self.format_read_reject(reject))?;
+        Self::write_snapshot_into(&snap, receipt_ms, dst);
+        Ok(())
+    }
+
+    /// Zero-allocation freshness-checked read into a caller-reused [`NormalizedLegBook`] buffer.
+    ///
+    /// Returns `false` (without allocating) if the SHM slot is empty, invalid, or fails freshness.
+    /// Note: on `false`, `dst` may still hold prior-tick or stale values and must not be consumed.
+    #[must_use]
+    #[inline]
+    pub fn try_read_fresh_into(
+        &self,
+        now_ms: u64,
+        max_age_override_ms: Option<u64>,
+        dst: &mut NormalizedLegBook,
+    ) -> bool {
+        let Ok((snap, receipt_ms)) = self.try_read_valid_snapshot() else {
+            return false;
+        };
+        Self::write_snapshot_into(&snap, receipt_ms, dst);
+        if self.is_fresh_book(dst, now_ms, max_age_override_ms) {
+            true
+        } else {
+            self.clear_last_depth_provenance();
+            false
+        }
     }
 
     pub fn try_read_sync(&self) -> Result<NormalizedLegBook> {
@@ -212,9 +343,7 @@ impl ShmBookPort {
                 return Err(err);
             }
         };
-        if let Ok(mut guard) = self.last_provenance.lock() {
-            *guard = prov;
-        }
+        self.last_provenance.store(prov);
         Ok(book)
     }
 
@@ -380,12 +509,13 @@ impl PublicRestBookPort {
         now_ms: u64,
     ) -> Result<NormalizedLegBook> {
         let url = format!("{base_url}/api/v1/orderBookOrders?market_id={market}&limit=5");
-        let body: serde_json::Value = client
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let resp = client.get(&url).send().await?;
+        let body: serde_json::Value =
+            aleph_transport::http_rest::check_bounded_response_waf_and_json(
+                resp,
+                &url,
+                MAX_PUBLIC_BOOK_BODY_BYTES,
+            )
             .await?;
         let parse_side = |key: &str| -> Result<Vec<(Decimal, Decimal)>> {
             let arr = body
@@ -433,12 +563,13 @@ impl PublicRestBookPort {
         now_ms: u64,
     ) -> Result<NormalizedLegBook> {
         let url = format!("https://fapi.binance.com/fapi/v1/depth?symbol={symbol}&limit=5");
-        let body: serde_json::Value = client
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let resp = client.get(&url).send().await?;
+        let body: serde_json::Value =
+            aleph_transport::http_rest::check_bounded_response_waf_and_json(
+                resp,
+                &url,
+                MAX_PUBLIC_BOOK_BODY_BYTES,
+            )
             .await?;
         let source_ms = body
             .get("E")
@@ -673,5 +804,191 @@ impl VenuePort for HybridBookPort {
         self.shm
             .as_ref()?
             .try_read_fresh(now_ms, Some(self.max_shm_age_ms))
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+    use crate::shm_depth_reader::DEPTH_MAGIC_V12;
+    use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12};
+
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn test_spec(venue: VenueKind, market: &str, shm_ex: u8) -> VenueMarketSpec {
+        VenueMarketSpec {
+            venue,
+            market: market.to_owned(),
+            asset_class: "equity".to_owned(),
+            tier: "default".to_owned(),
+            settlement_currency: None,
+            maker_fee_bps: 0.0,
+            taker_fee_bps: 1.0,
+            maker_delay_ms: 0,
+            taker_delay_ms: 0,
+            step_size: Decimal::new(1, 3),
+            min_order_size: Decimal::new(1, 3),
+            min_order_notional_usd: 10.0,
+            shm_exchange_id: Some(shm_ex),
+            shm_symbol_id: Some(0),
+        }
+    }
+
+    #[test]
+    fn shared_shm_feed_and_port_support_concurrent_lock_free_reads_and_in_place_parity() {
+        let dir = std::env::temp_dir();
+        let uid = uuid::Uuid::new_v4();
+        let bbo_path = dir.join(format!("adapter_lockfree_bbo_{uid}.shm"));
+        let depth_path = dir.join(format!("adapter_lockfree_depth_{uid}.shm"));
+        let _bbo_guard = TempFileGuard(bbo_path.clone());
+        let _depth_guard = TempFileGuard(depth_path.clone());
+
+        let hdr = NUM_SYMBOLS * 8;
+        let mut bbo_buf = vec![0_u8; hdr + NUM_SYMBOLS * NUM_EXCHANGES * 64];
+        bbo_buf[hdr + 48..hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
+        let mut depth_buf = vec![0_u8; hdr + NUM_SYMBOLS * NUM_EXCHANGES * 256];
+        depth_buf[hdr + 184..hdr + 200].copy_from_slice(&DEPTH_MAGIC_V12);
+
+        let ts_ms: u64 = 1_795_000_000_000;
+        for (exch, bid, ask) in [(7_u8, 100.0_f64, 100.2_f64), (10_u8, 100.3_f64, 100.5_f64)] {
+            let b_off = hdr + usize::from(exch) * 64;
+            bbo_buf[b_off..b_off + 4].copy_from_slice(&2_u32.to_le_bytes());
+            bbo_buf[b_off + 4] = 1;
+            bbo_buf[b_off + 5] = exch;
+            bbo_buf[b_off + 8..b_off + 16].copy_from_slice(&(ts_ms * 1_000_000).to_le_bytes());
+            bbo_buf[b_off + 16..b_off + 24].copy_from_slice(&bid.to_le_bytes());
+            bbo_buf[b_off + 24..b_off + 32].copy_from_slice(&5.0_f64.to_le_bytes());
+            bbo_buf[b_off + 32..b_off + 40].copy_from_slice(&ask.to_le_bytes());
+            bbo_buf[b_off + 40..b_off + 48].copy_from_slice(&4.0_f64.to_le_bytes());
+            bbo_buf[b_off + 48..b_off + 56]
+                .copy_from_slice(&((ts_ms + 5) * 1_000_000).to_ne_bytes());
+
+            let d_off = hdr + usize::from(exch) * 256;
+            depth_buf[d_off..d_off + 4].copy_from_slice(&2_u32.to_le_bytes());
+            depth_buf[d_off + 4] = exch;
+            depth_buf[d_off + 16..d_off + 24].copy_from_slice(&(ts_ms * 1_000_000).to_le_bytes());
+            for (i, (px, sz)) in [(bid, 5.0_f64), (bid - 0.1, 10.0_f64)]
+                .into_iter()
+                .enumerate()
+            {
+                let p = d_off + 24 + i * 16;
+                depth_buf[p..p + 8].copy_from_slice(&px.to_le_bytes());
+                depth_buf[p + 8..p + 16].copy_from_slice(&sz.to_le_bytes());
+            }
+            for (i, (px, sz)) in [(ask, 4.0_f64), (ask + 0.1, 8.0_f64)]
+                .into_iter()
+                .enumerate()
+            {
+                let p = d_off + 104 + i * 16;
+                depth_buf[p..p + 8].copy_from_slice(&px.to_le_bytes());
+                depth_buf[p + 8..p + 16].copy_from_slice(&sz.to_le_bytes());
+            }
+        }
+        std::fs::write(&bbo_path, &bbo_buf).unwrap();
+        std::fs::write(&depth_path, &depth_buf).unwrap();
+
+        let cfg = ShmPairFeedConfig {
+            enabled: true,
+            bbo_shm_path: bbo_path.display().to_string(),
+            depth_shm_path: depth_path.display().to_string(),
+            symbol_id: 0,
+            primary_exchange_id: 7,
+            hedge_exchange_id: 10,
+        };
+        let feed = SharedShmFeedHandle::open(&cfg).unwrap().unwrap();
+        let p_port = Arc::new(
+            ShmBookPort::from_shared_feed(
+                test_spec(VenueKind::Arcus, "NVDA-USD", 7),
+                7,
+                feed.clone(),
+            )
+            .unwrap(),
+        );
+        let h_port = Arc::new(
+            ShmBookPort::from_shared_feed(test_spec(VenueKind::TradeXyz, "xyz:NVDA", 10), 10, feed)
+                .unwrap(),
+        );
+
+        let expected_p = p_port.try_read_sync().unwrap();
+        let mut reused = NormalizedLegBook {
+            source_ms: 0,
+            receipt_ms: 0,
+            bid_px: Decimal::ZERO,
+            bid_sz: Decimal::ZERO,
+            ask_px: Decimal::ZERO,
+            ask_sz: Decimal::ZERO,
+            bids: Vec::with_capacity(crate::shm_book::MAX_SHM_DEPTH_LEVELS),
+            asks: Vec::with_capacity(crate::shm_book::MAX_SHM_DEPTH_LEVELS),
+        };
+        p_port.try_read_sync_into(&mut reused).unwrap();
+        assert_eq!(reused, expected_p);
+        assert_eq!(reused.bids.len(), 2);
+        assert_eq!(reused.asks.len(), 2);
+        assert!(p_port.try_read_fresh_into(ts_ms + 50, None, &mut reused));
+        assert!(!p_port.try_read_fresh_into(ts_ms + 60_000, None, &mut reused));
+        assert!(p_port.last_depth_provenance().is_none());
+
+        let t1 = {
+            let p = Arc::clone(&p_port);
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let snap = p.try_read_snapshot().unwrap();
+                    assert_eq!(snap.bids.len(), 2);
+                    assert_eq!(snap.source_ms, ts_ms);
+                }
+            })
+        };
+        let t2 = {
+            let h = Arc::clone(&h_port);
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let snap = h.try_read_snapshot().unwrap();
+                    assert_eq!(snap.asks.len(), 2);
+                    assert_eq!(snap.source_ms, ts_ms);
+                }
+            })
+        };
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    #[cfg(feature = "venue-lighter")]
+    #[tokio::test]
+    async fn fetch_lighter_rest_routes_through_waf_and_bounded_json_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let resp =
+                "HTTP/1.1 200 OK\r\nx-amzn-waf-action: challenge\r\nContent-Length: 2\r\n\r\n{}";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = PublicRestBookPort::fetch_lighter_rest(
+            &client,
+            &format!("http://{addr}"),
+            "110",
+            1_795_000_000_000,
+        )
+        .await
+        .expect_err("WAF challenge response must be rejected");
+        srv.await.unwrap();
+        let msg = format!("{err:#}");
+        assert!(
+            aleph_transport::http_rest::is_waf_or_405(None, &msg),
+            "expected WAF-classified error, got: {msg}"
+        );
     }
 }

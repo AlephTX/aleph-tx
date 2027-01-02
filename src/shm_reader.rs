@@ -19,6 +19,11 @@ pub const EXCH_EXTENDED: u8 = 11;
 #[repr(transparent)]
 pub struct ShmReader(aleph_shm::ShmReader);
 
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ShmReader>();
+};
+
 impl ShmReader {
     #[inline(always)]
     pub fn open(path: &str, num_symbols: usize) -> anyhow::Result<Self> {
@@ -55,7 +60,7 @@ impl ShmReader {
     }
 
     #[inline(always)]
-    pub fn read_slot(&mut self, symbol_id: u16, exchange_id: u8) -> Option<ShmBboMessage> {
+    pub fn read_slot(&self, symbol_id: u16, exchange_id: u8) -> Option<ShmBboMessage> {
         self.0.read_slot(symbol_id, exchange_id)
     }
 

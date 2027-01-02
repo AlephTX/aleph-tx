@@ -1,6 +1,6 @@
 //! Opt-in maker calibration telemetry for the recorded replay (`S10-1`).
 //!
-//! Emits the raw inputs needed by `scripts/calibrate_mm_markout_and_as.py`:
+//! Emits the raw inputs needed for offline maker markout and adverse-selection calibration:
 //! - resting-quote exposure time and maker fills by distance from mid (for
 //!   the `lambda(delta) = A * exp(-kappa * delta)` fit);
 //! - per-fill markout histograms in bps at each labelled horizon;

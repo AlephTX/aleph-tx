@@ -262,6 +262,61 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertNotIn("ok_tests.rs", joined)
             self.assertNotIn("fake.rs", joined)
 
+    def test_hygiene_mid_file_cfg_test_never_blinds_downstream_error_for_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root)
+            (root / "src" / "exchanges" / "lighter").mkdir(parents=True)
+            (root / "src" / "runtime").mkdir(parents=True)
+            (root / "crates" / "aleph-transport" / "src").mkdir(parents=True)
+
+            # Mid-file #[cfg(test)] helper + stacked #[cfg(test)]/#[cfg(feature = ...)] +
+            # struct field #[cfg(test)] (no trailing comma) must NOT hide prod calls below them.
+            (root / "src" / "exchanges" / "lighter" / "mid_test.rs").write_text(
+                "pub struct Client {\n"
+                "    #[cfg(test)]\n"
+                "    pub mock: Option<Vec<u8>>\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "fn test_only_helper(r: reqwest::Response) {\n"
+                "    let _ = r.error_for_status();\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                '#[cfg(feature = "venue-lighter")]\n'
+                "fn test_feature_helper(r: reqwest::Response) {\n"
+                "    let _ = r.error_for_status();\n"
+                "}\n"
+                "pub async fn prod_after_test_helpers(r: reqwest::Response) {\n"
+                '    let _comment_like = "r.error_for_status()";\n'
+                "    /* r.error_for_status() */\n"
+                "    let _ = r.error_for_status();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Newly covered paths: venue_port_live_lighter.rs and crates/aleph-transport/src/http_rest.rs
+            (root / "src" / "runtime" / "venue_port_live_lighter.rs").write_text(
+                "#[cfg(test)]\n"
+                "mod early_tests { fn t(r: reqwest::Response) { let _ = r.error_for_status(); } }\n"
+                "async fn fetch(r: reqwest::Response) { let _ = r.error_for_status(); }\n",
+                encoding="utf-8",
+            )
+            (root / "crates" / "aleph-transport" / "src" / "http_rest.rs").write_text(
+                "pub async fn send(r: reqwest::Response) {\n"
+                "    let _ = r\n"
+                "        .error_for_status();\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "mod tests { fn t(r: reqwest::Response) { let _ = r.error_for_status(); } }\n",
+                encoding="utf-8",
+            )
+
+            violations = run_hygiene_checks(root)
+            joined = "\n".join(violations)
+            self.assertEqual(len(violations), 3, msg=joined)
+            self.assertIn("src/exchanges/lighter/mid_test.rs:17", joined)
+            self.assertIn("src/runtime/venue_port_live_lighter.rs:3", joined)
+            self.assertIn("crates/aleph-transport/src/http_rest.rs:3", joined)
+
     def test_debug_secret_field_scanner_blocks_leaks_and_allows_manual_debug_and_benign_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

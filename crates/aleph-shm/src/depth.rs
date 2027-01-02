@@ -165,8 +165,8 @@ impl ShmDepthReader {
     /// Construct a `ShmDepthReader` backed by a caller-owned 64-byte-aligned slice.
     ///
     /// # Safety
-    /// The caller must guarantee that `buf` outlives the returned `ShmDepthReader` and is not
-    /// mutated non-atomically while this reader is alive.
+    /// The caller must guarantee that `buf` outlives the returned `ShmDepthReader` (including
+    /// across any threads it is sent or shared to) and is not mutated non-atomically while alive.
     pub unsafe fn from_aligned_slice(buf: &mut [Align64], num_symbols: usize) -> ShmResult<Self> {
         validate_depth_bounds(std::mem::size_of_val(buf), num_symbols)?;
         let magic_offset = HEADER_SIZE + std::mem::offset_of!(ShmDepthSnapshot, _reserved);

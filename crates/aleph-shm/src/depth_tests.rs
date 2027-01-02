@@ -319,6 +319,50 @@ mod std_tests {
     }
 
     #[test]
+    fn miri_shared_arc_depth_reader_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ShmDepthReader>();
+
+        let mut buf = build_aligned_depth_buf(2);
+        let snap = ShmDepthSnapshot {
+            seqlock: 4,
+            exchange_id: 7,
+            symbol_id: 1,
+            _padding1: 0,
+            timestamp_ns: 999_000,
+            bids: [PriceLevel {
+                price: 100.0,
+                size: 2.0,
+            }; DEPTH_LEVELS],
+            asks: [PriceLevel {
+                price: 100.5,
+                size: 3.0,
+            }; DEPTH_LEVELS],
+            _reserved: [0; 72],
+        };
+        write_aligned_depth_slot(&mut buf, 1, 7, &snap);
+
+        let reader = std::sync::Arc::new(ShmDepthReader::from_boxed_aligned(buf, 2).unwrap());
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let r = std::sync::Arc::clone(&reader);
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        let got = r.read_slot(1, 7).expect("shared depth read_slot");
+                        assert_eq!(got.timestamp_ns, 999_000);
+                        assert_eq!(got.bids[0].price, 100.0);
+                        assert_eq!(got.asks[0].price, 100.5);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(reader.exhausted_spins(), 0);
+    }
+
+    #[test]
     fn cooperative_depth_seqlock_recovers_after_fast_spins_deterministically() {
         use std::cell::Cell;
 

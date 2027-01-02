@@ -315,6 +315,30 @@ fn check_modes_fail_closed_on_uncompiled_live_venues() {
             assert!(err.to_string().contains("venue-lighter"), "{err}");
         }
 
+        cfg.primary.venue = VenueKind::Arcus;
+        cfg.hedge.venue = VenueKind::LighterRobinhood;
+        let rh_hedge_res = ensure_compiled_venues_for_pair(&cfg);
+        assert_eq!(rh_hedge_res.is_ok(), cfg!(feature = "venue-lighter"));
+        if let Err(err) = rh_hedge_res {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("lighter_robinhood") && msg.contains("venue-lighter"),
+                "{msg}"
+            );
+        }
+
+        cfg.primary.venue = VenueKind::LighterRobinhood;
+        cfg.hedge.venue = VenueKind::TradeXyz;
+        let rh_primary_res = ensure_compiled_venues_for_pair(&cfg);
+        assert_eq!(rh_primary_res.is_ok(), cfg!(feature = "venue-lighter"));
+        if let Err(err) = rh_primary_res {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("lighter_robinhood") && msg.contains("venue-lighter"),
+                "{msg}"
+            );
+        }
+
         cfg.primary.venue = VenueKind::Bulk;
         cfg.hedge.venue = VenueKind::TradeXyz;
         let bulk_res = ensure_compiled_venues_for_pair(&cfg);

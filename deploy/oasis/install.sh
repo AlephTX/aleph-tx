@@ -39,6 +39,7 @@ source "$script_dir/release-state.sh"
 
 generate_release_sha256sums() {
   local rel_dir=$1
+  local layout=${2:-$release_layout}
   local -a targets=()
   local entry base
   if [[ -L "$rel_dir/bin" || ! -d "$rel_dir/bin" ]]; then
@@ -60,14 +61,25 @@ generate_release_sha256sums() {
     done < <(printf '%s\n' "${targets[@]}" | LC_ALL=C sort)
     targets=("${sorted_targets[@]}")
   fi
-  if [[ -L "$rel_dir/lib" || -L "$rel_dir/lib/lighter-signer-linux-amd64.so" || ! -f "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
-    printf 'Missing or symlinked native signer in %s/lib\n' "$rel_dir" >&2
-    return 1
-  fi
-  targets+=("lib/lighter-signer-linux-amd64.so")
-  if [[ ${#targets[@]} -le 1 ]]; then
-    printf 'No release binaries found for SHA256SUMS in %s\n' "$rel_dir" >&2
-    return 1
+  if [[ "$layout" == "lean_pair_basis" ]]; then
+    if [[ -L "$rel_dir/lib" || -e "$rel_dir/lib/lighter-signer-linux-amd64.so" || -L "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
+      printf 'Unexpected native signer or symlinked lib directory in lean_pair_basis release %s\n' "$rel_dir" >&2
+      return 1
+    fi
+    if [[ ${#targets[@]} -eq 0 ]]; then
+      printf 'No release binaries found for SHA256SUMS in %s\n' "$rel_dir" >&2
+      return 1
+    fi
+  else
+    if [[ -L "$rel_dir/lib" || -L "$rel_dir/lib/lighter-signer-linux-amd64.so" || ! -f "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
+      printf 'Missing or symlinked native signer in %s/lib\n' "$rel_dir" >&2
+      return 1
+    fi
+    targets+=("lib/lighter-signer-linux-amd64.so")
+    if [[ ${#targets[@]} -le 1 ]]; then
+      printf 'No release binaries found for SHA256SUMS in %s\n' "$rel_dir" >&2
+      return 1
+    fi
   fi
   (cd "$rel_dir" && LC_ALL=C sha256_gen "${targets[@]}") | run_priv tee "$rel_dir/SHA256SUMS" >/dev/null
   run_priv chmod 0644 "$rel_dir/SHA256SUMS"
@@ -75,6 +87,7 @@ generate_release_sha256sums() {
 
 verify_release_ldd() {
   local rel_dir=$1
+  local layout=${2:-$release_layout}
   local default_check_ldd=0
   if [[ "$(uname -s)" == "Linux" ]]; then
     default_check_ldd=1
@@ -100,7 +113,12 @@ verify_release_ldd() {
     fi
     check_targets+=("$bin_path")
   done < <(LC_ALL=C find "$rel_dir/bin" -maxdepth 1 -mindepth 1 -print0)
-  if [[ -e "$rel_dir/lib/lighter-signer-linux-amd64.so" || -L "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
+  if [[ "$layout" == "lean_pair_basis" ]]; then
+    if [[ -L "$rel_dir/lib" || -e "$rel_dir/lib/lighter-signer-linux-amd64.so" || -L "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
+      printf 'ldd check failed: unexpected native signer or symlinked lib directory in lean_pair_basis release %s\n' "$rel_dir" >&2
+      return 1
+    fi
+  elif [[ -e "$rel_dir/lib/lighter-signer-linux-amd64.so" || -L "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
     check_targets+=("$rel_dir/lib/lighter-signer-linux-amd64.so")
   fi
   if [[ ${#check_targets[@]} -eq 0 ]]; then
@@ -114,7 +132,15 @@ verify_release_ldd() {
     fi
     ldd_out=""
     ldd_rc=0
-    ldd_out=$(LC_ALL=C LD_LIBRARY_PATH="$rel_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$bin_path" 2>&1) || ldd_rc=$?
+    if [[ "$layout" == "lean_pair_basis" ]]; then
+      ldd_out=$(LC_ALL=C ldd "$bin_path" 2>&1) || ldd_rc=$?
+      if grep -Fq "lighter-signer-linux-amd64.so" <<< "$ldd_out"; then
+        printf 'Lean pair_basis binary unexpectedly links lighter-signer-linux-amd64.so (%s):\n%s\n' "$bin_path" "$ldd_out" >&2
+        return 1
+      fi
+    else
+      ldd_out=$(LC_ALL=C LD_LIBRARY_PATH="$rel_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$bin_path" 2>&1) || ldd_rc=$?
+    fi
     if grep -Fq "not found" <<< "$ldd_out"; then
       printf 'Unresolved dynamic library dependency in %s:\n%s\n' "$bin_path" "$ldd_out" >&2
       return 1
@@ -152,8 +178,8 @@ activate_release() {
     }
     previous_has_manifest=$target_has_verified_unit_manifest
   fi
-  verify_release_sha256sums "$dest" || exit 1
-  verify_release_ldd "$dest" || exit 1
+  verify_release_sha256sums "$dest" "" "$release_layout" || exit 1
+  verify_release_ldd "$dest" "$release_layout" || exit 1
   validate_unit_archive "$dest" "$systemd_dir" || exit 1
   # Re-verify all trading units under lock_release_tree and validate every managed unit
   # (including ensuring required core units are unmasked) BEFORE any filesystem or pointer mutation.
@@ -273,8 +299,8 @@ if [[ -f "$root/.pending_install" ]]; then
   if [[ ! -e "$dest/.staging" && -L "$root/current" ]] &&
      [[ "$(readlink -f "$root/current")" == "$(readlink -f "$dest")" ]] &&
      has_verified_release_markers "$release"; then
-    verify_release_sha256sums "$dest" || exit 1
-    verify_release_ldd "$dest" || exit 1
+    verify_release_sha256sums "$dest" "" "$release_layout" || exit 1
+    verify_release_ldd "$dest" "$release_layout" || exit 1
     validate_unit_archive "$dest" "$systemd_dir" || exit 1
     verify_release_unit_plan "$dest" || exit 1
     check_active_release "$release" || exit 1
@@ -439,11 +465,11 @@ printf '{"id":"%s","source_sha256":"%s","base_commit":"%s","release_layout":"%s"
   run_priv tee "$stage/release.json" >/dev/null
 run_priv chmod 0755 "$stage"
 run_priv mv "$stage" "$dest"
-run_priv install -d -m 0755 "$dest/bin" "$dest/lib" "$dest/dashboard" "$dest/examples" "$dest/scripts" "$dest/systemd"
-
 if [[ "$release_layout" == "lean_pair_basis" ]]; then
+  run_priv install -d -m 0755 "$dest/bin" "$dest/dashboard" "$dest/examples" "$dest/scripts" "$dest/systemd"
   release_bins=(pair_basis)
 else
+  run_priv install -d -m 0755 "$dest/bin" "$dest/lib" "$dest/dashboard" "$dest/examples" "$dest/scripts" "$dest/systemd"
   release_bins=(arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm)
   if [[ -f target/release/track01_track02_shadow ]]; then
     release_bins+=(track01_track02_shadow)
@@ -454,8 +480,10 @@ for bin_name in "${release_bins[@]}"; do
   bin_paths+=("target/release/$bin_name")
 done
 run_priv install -m 0755 "${bin_paths[@]}" "$dest/bin/"
-run_priv install -m 0644 src/native/lighter-signer-linux-amd64.so "$dest/lib/"
-generate_release_sha256sums "$dest"
+if [[ "$release_layout" != "lean_pair_basis" ]]; then
+  run_priv install -m 0644 src/native/lighter-signer-linux-amd64.so "$dest/lib/"
+fi
+generate_release_sha256sums "$dest" "$release_layout"
 verify_release_sha256sums "$dest" "" "$release_layout"
 run_priv install -m 0644 examples/{crypto_funding_paper,equity_basis_paper}.json "$dest/examples/"
 run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,quote_consumption,archive_health,sync_monitor_env,preflight_node}.py "$dest/"
@@ -493,13 +521,17 @@ if [[ "${ALEPH_VERIFY_PORTABLE_RPATH:-1}" == "1" || "${ALEPH_PORTABLE_RELEASE:-0
         printf 'Non-portable DT_RPATH/DT_RUNPATH detected in %s\n' "$dest/bin/$bin_name" >&2
         exit 1
       fi
+      if [[ "$release_layout" == "lean_pair_basis" ]] && grep -Fq 'lighter-signer-linux-amd64.so' <<< "$rpath_dump"; then
+        printf 'Lean pair_basis binary unexpectedly links lighter-signer-linux-amd64.so: %s\n' "$dest/bin/$bin_name" >&2
+        exit 1
+      fi
     done
   else
     printf 'Warning: readelf not found; skipping portable RPATH verification.\n' >&2
   fi
 fi
 
-verify_release_ldd "$dest"
+verify_release_ldd "$dest" "$release_layout"
 
 # Check the staged entry points with imports limited to the release and standard library.
 for staged_sh in "$dest/release-lock-exec.sh" "$dest/release-state.sh" "$dest/rollback.sh"; do
@@ -521,7 +553,7 @@ fi
 
 # A dry smoke check verifies the deployed executable and native loader before switching releases.
 if [[ "$release_layout" == "lean_pair_basis" ]]; then
-  LD_LIBRARY_PATH="$dest/lib" "$dest/bin/pair_basis" --help >/dev/null
+  "$dest/bin/pair_basis" --help >/dev/null
 else
   LD_LIBRARY_PATH="$dest/lib" "$dest/bin/cross_venue" perp-replay "$dest/examples/crypto_funding_paper.json" >/dev/null
 fi

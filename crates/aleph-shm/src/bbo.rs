@@ -122,9 +122,18 @@ pub struct ShmReader {
     local_versions: [u64; NUM_SYMBOLS],
     max_symbols: usize,
     next_symbol: usize,
-    torn_retries: u64,
-    exhausted_spins: u64,
+    torn_retries: AtomicU64,
+    exhausted_spins: AtomicU64,
 }
+
+// SAFETY: `_backing` (`ShmBacking`) is `Send + Sync` and owns/borrows the validated SHM mapping;
+// `data` points within `_backing`, and every remaining field is `Send`.
+unsafe impl Send for ShmReader {}
+// SAFETY: Shared `&self` methods (`read_slot`, `shared_version`, `local_version`, `torn_retries`,
+// `exhausted_spins`) perform only atomic loads on `_backing`, immutable reads of `local_versions`
+// and `max_symbols`, and `Relaxed` atomic counter updates. Methods that mutate `local_versions` or
+// `next_symbol` (`try_poll`, `read_all_exchanges`) require `&mut self`.
+unsafe impl Sync for ShmReader {}
 
 fn validate_bbo_bounds(byte_len: usize, num_symbols: usize) -> ShmResult<()> {
     if !(1..=NUM_SYMBOLS).contains(&num_symbols) {
@@ -149,8 +158,8 @@ impl ShmReader {
             local_versions: [0u64; NUM_SYMBOLS],
             max_symbols: num_symbols,
             next_symbol: 0,
-            torn_retries: 0,
-            exhausted_spins: 0,
+            torn_retries: AtomicU64::new(0),
+            exhausted_spins: AtomicU64::new(0),
         }
     }
 
@@ -174,8 +183,8 @@ impl ShmReader {
     /// Construct a `ShmReader` backed by a caller-owned 64-byte-aligned slice.
     ///
     /// # Safety
-    /// The caller must guarantee that `buf` outlives the returned `ShmReader` and is not
-    /// mutated non-atomically while this reader is alive.
+    /// The caller must guarantee that `buf` outlives the returned `ShmReader` (including across
+    /// any threads it is sent or shared to) and is not mutated non-atomically while alive.
     pub unsafe fn from_aligned_slice(buf: &mut [Align64], num_symbols: usize) -> ShmResult<Self> {
         validate_bbo_bounds(std::mem::size_of_val(buf), num_symbols)?;
         let magic_offset = NUM_SYMBOLS * VERSION_SIZE + FEEDER_RECEIPT_NS_OFFSET;
@@ -236,7 +245,7 @@ impl ShmReader {
     }
 
     #[inline(always)]
-    fn read_slot_checked(&mut self, symbol_id: u16, exchange_id: u8) -> ShmBboMessage {
+    fn read_slot_checked(&self, symbol_id: u16, exchange_id: u8) -> ShmBboMessage {
         let base = NUM_SYMBOLS * VERSION_SIZE;
         let offset = base + (symbol_id as usize * NUM_EXCHANGES + exchange_id as usize) * SLOT_SIZE;
         // SAFETY: Callers validate `symbol_id < self.max_symbols` and `exchange_id < NUM_EXCHANGES`;
@@ -245,9 +254,11 @@ impl ShmReader {
         let raw_slot = RawBboSlot(slot_ptr);
         let (mut msg, retries, exhausted) =
             read_bbo_slot_seqlock(&raw_slot, SeqlockWait::new(DEFAULT_MAX_SPINS));
-        self.torn_retries = self.torn_retries.saturating_add(retries);
+        if retries > 0 {
+            self.torn_retries.fetch_add(retries, Ordering::Relaxed);
+        }
         if let Some(reason) = exhausted {
-            self.exhausted_spins = self.exhausted_spins.saturating_add(1);
+            self.exhausted_spins.fetch_add(1, Ordering::Relaxed);
             match reason {
                 BboSeqlockExhausted::StuckOdd { seq, spins } => tracing::error!(
                     "Seqlock stuck (writer dead?): symbol={} exch={} seq={} after {} spins",
@@ -283,7 +294,7 @@ impl ShmReader {
 
     /// Lock-free single-slot BBO read for `(symbol_id, exchange_id)` using the seqlock protocol.
     #[inline(always)]
-    pub fn read_slot(&mut self, symbol_id: u16, exchange_id: u8) -> Option<ShmBboMessage> {
+    pub fn read_slot(&self, symbol_id: u16, exchange_id: u8) -> Option<ShmBboMessage> {
         if symbol_id as usize >= self.max_symbols || exchange_id as usize >= NUM_EXCHANGES {
             return None;
         }
@@ -320,11 +331,11 @@ impl ShmReader {
     }
 
     pub fn torn_retries(&self) -> u64 {
-        self.torn_retries
+        self.torn_retries.load(Ordering::Relaxed)
     }
 
     pub fn exhausted_spins(&self) -> u64 {
-        self.exhausted_spins
+        self.exhausted_spins.load(Ordering::Relaxed)
     }
 }
 

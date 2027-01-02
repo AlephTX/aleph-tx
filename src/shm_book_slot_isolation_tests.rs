@@ -66,7 +66,7 @@ fn targeted_slot_reads_ignore_unrelated_stuck_exchange_seqlocks() {
         primary_exchange_id: 7,
         hedge_exchange_id: 10,
     };
-    let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
+    let feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
 
     let t0 = std::time::Instant::now();
     let (p, h) = feed
@@ -91,11 +91,18 @@ fn targeted_slot_reads_ignore_unrelated_stuck_exchange_seqlocks() {
     assert_eq!(e10.bid_px, 100.1);
     assert_eq!(feed.bbo.exhausted_spins(), 0);
     assert!(feed.read_exchange_fast(9).is_none());
-    assert_eq!(feed.reads[9].failed, 1);
+    assert_eq!(feed.reads[9].failed.load(Ordering::Relaxed), 1);
     for idx in [7, 10] {
-        let stats = feed.reads[idx];
-        assert_eq!((stats.l2, stats.detached, stats.bbo_frames_seen), (0, 3, 1));
-        assert_eq!((stats.l1(), stats.failed), (3, 0));
+        let stats = &feed.reads[idx];
+        assert_eq!(
+            (
+                stats.l2.load(Ordering::Relaxed),
+                stats.detached.load(Ordering::Relaxed),
+                stats.bbo_frames_seen.load(Ordering::Relaxed)
+            ),
+            (0, 3, 1)
+        );
+        assert_eq!((stats.l1(), stats.failed.load(Ordering::Relaxed)), (3, 0));
     }
     assert!(
         elapsed < std::time::Duration::from_millis(20),

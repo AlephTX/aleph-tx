@@ -1,6 +1,6 @@
 # AlephTX build, verification, and operations entry points. Run `make help`.
 
-.PHONY: help build build-rust build-feeder build-release-portable build-release-lean test test-rust test-go test-miri check fmt-check benchmark clean status
+.PHONY: help build build-rust build-feeder build-release-portable build-release-portable-rust build-release-lean build-release-lean-rust test test-rust test-go test-miri check fmt-check benchmark clean status
 .PHONY: trade check-example-profiles test-doc
 .PHONY: dashboard-install dashboard-build dashboard-check dashboard-dev test-python test-research check-repo-hygiene
 .PHONY: lighter-up lighter-down
@@ -166,7 +166,9 @@ build-feeder:
 	@cd feeder && go build -o perp-capture ./cmd/perp-capture
 	@echo "$(GREEN)✅ Feeder binary ready$(NC)"
 
-build-release-portable: build-feeder
+build-release-portable: build-feeder build-release-portable-rust
+
+build-release-portable-rust:
 	@echo "$(BLUE)🔨 Building portable AlephTX release binaries...$(NC)"
 	ALEPH_PORTABLE_RELEASE=1 \
 	ALEPH_BUILD_GIT_COMMIT="$${ALEPH_BUILD_GIT_COMMIT:-$$(git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)}" \
@@ -186,12 +188,14 @@ build-release-portable: build-feeder
 	fi
 	@echo "$(GREEN)✅ Portable release binaries ready$(NC)"
 
-build-release-lean: build-feeder
+build-release-lean: build-feeder build-release-lean-rust
+
+build-release-lean-rust:
 	@echo "$(BLUE)🔨 Building portable lean zero-Lighter pair_basis release binary...$(NC)"
 	ALEPH_PORTABLE_RELEASE=1 \
 	ALEPH_BUILD_GIT_COMMIT="$${ALEPH_BUILD_GIT_COMMIT:-$$(git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)}" \
-	CARGO_PROFILE_RELEASE_LTO=fat \
-	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+	CARGO_PROFILE_RELEASE_LTO="$${CARGO_PROFILE_RELEASE_LTO:-fat}" \
+	CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}" \
 	cargo build --locked --release --no-default-features --bin pair_basis
 	@if command -v readelf >/dev/null 2>&1; then \
 		dyn_info="$$(readelf -d "$(BIN_DIR)/pair_basis" 2>/dev/null || true)"; \

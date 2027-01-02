@@ -2283,7 +2283,9 @@ sys.exit(0)
             self.assertTrue((p["systemd_dir"] / "aleph-tx-live.service").is_file())
             self.assertTrue((p["systemd_dir"] / "aleph-tx-arcus-xyz.service").is_file())
 
-            # Remove non-pair_basis binaries and offline research scripts to prove lean build needs neither.
+            # Remove non-pair_basis binaries, offline research scripts, and the 12.44 MiB native
+            # Lighter signer from the source checkout to prove lean_pair_basis needs none of them.
+            (p["repo"] / "src" / "native" / "lighter-signer-linux-amd64.so").unlink()
             for legacy_bin in (
                 "arcus_xyz_basis",
                 "entropy_lighter_basis",
@@ -2294,6 +2296,16 @@ sys.exit(0)
                 "lighter_queue_mm",
             ):
                 (p["repo"] / "target" / "release" / legacy_bin).unlink()
+            smoke_ld_log = Path(tmp) / "smoke_ld.log"
+            _make_exe(
+                p["repo"] / "target" / "release" / "pair_basis",
+                f"""#!{sys.executable}
+import os, sys
+with open({str(smoke_ld_log)!r}, "a", encoding="utf-8") as handle:
+    handle.write(os.environ.get("LD_LIBRARY_PATH", "") + "\\n")
+sys.exit(0)
+""",
+            )
             offline_research_scripts = (
                 "live_attribution.py",
                 "run_oos_validation_gate.py",
@@ -2304,12 +2316,15 @@ sys.exit(0)
                 "lakehouse_grid.py",
             )
             full_dir = p["opt_root"] / "releases" / r_full
+            self.assertTrue((full_dir / "lib" / "lighter-signer-linux-amd64.so").is_file())
+            self.assertIn("lib/lighter-signer-linux-amd64.so", (full_dir / "SHA256SUMS").read_text(encoding="utf-8"))
             for script_name in offline_research_scripts:
                 self.assertTrue((full_dir / "scripts" / script_name).is_file(), script_name)
                 (p["repo"] / "scripts" / script_name).unlink()
 
             lean_env = dict(env)
             lean_env["ALEPH_RELEASE_LAYOUT"] = "lean_pair_basis"
+            lean_env.pop("LD_LIBRARY_PATH", None)
             r_lean = "20270102-6abc99890002"
             res_lean = self._install(p, lean_env, r_lean, sha="b")
             self.assertEqual(res_lean.returncode, 0, res_lean.stderr)
@@ -2321,15 +2336,24 @@ sys.exit(0)
                 sorted(f.name for f in (lean_dir / "bin").iterdir()),
                 ["feeder-app", "pair_basis", "perp-capture"],
             )
+            self.assertFalse((lean_dir / "lib").exists())
+            lean_sums = (lean_dir / "SHA256SUMS").read_text(encoding="utf-8")
+            self.assertNotIn("lighter-signer-linux-amd64.so", lean_sums)
+            self.assertIn("  bin/pair_basis", lean_sums)
+            smoke_ld_lines = smoke_ld_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(smoke_ld_lines)
+            self.assertTrue(all(str(lean_dir / "lib") not in ln for ln in smoke_ld_lines), smoke_ld_lines)
             for script_name in offline_research_scripts:
                 self.assertFalse((lean_dir / "scripts" / script_name).exists(), script_name)
             for kept_script in ("perp_rolling_runner.py", "flywheel_sync.py", "pair_basis_egress.py"):
                 self.assertTrue((lean_dir / "scripts" / kept_script).is_file(), kept_script)
             self.assertFalse((p["systemd_dir"] / "aleph-tx-live.service").exists())
             self.assertFalse((p["systemd_dir"] / "aleph-tx-arcus-xyz.service").exists())
-            self.assertTrue((p["systemd_dir"] / "aleph-tx-pair-basis.service").is_file())
+            pair_unit_path = p["systemd_dir"] / "aleph-tx-pair-basis.service"
+            self.assertTrue(pair_unit_path.is_file())
+            self.assertNotIn("LD_LIBRARY_PATH", pair_unit_path.read_text(encoding="utf-8"))
 
-            # Roll back from lean_pair_basis -> legacy current release (no release_layout field).
+            # Roll back from lean_pair_basis -> legacy current release (no release_layout field, with .so).
             rb_back = subprocess.run(
                 ["bash", str(lean_dir / "rollback.sh"), r_full],
                 env=lean_env,
@@ -2354,6 +2378,116 @@ sys.exit(0)
             self.assertEqual((p["opt_root"] / "current").resolve().name, r_lean)
             self.assertFalse((p["systemd_dir"] / "aleph-tx-live.service").exists())
             self.assertFalse((p["systemd_dir"] / "aleph-tx-arcus-xyz.service").exists())
+
+            # Dropping an unexpected native signer into a zero-signer lean release MUST fail closed.
+            (lean_dir / "lib").mkdir()
+            (lean_dir / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ROGUE")
+            tamper_check = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'source "$1"; verify_release_sha256sums "$2" archive',
+                    "--",
+                    str(lean_dir / "release-state.sh"),
+                    str(lean_dir),
+                ],
+                env=lean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(tamper_check.returncode, 0)
+            self.assertIn("SHA256SUMS verification failed", tamper_check.stderr)
+            shutil.rmtree(lean_dir / "lib")
+
+            # Legacy archived lean_pair_basis (created with lib/lighter-signer-linux-amd64.so in SHA256SUMS)
+            # still verifies cleanly in archive mode, and rejects non-archive staging.
+            legacy_lean = p["opt_root"] / "releases" / "20270102-6abc99890001"
+            shutil.copytree(lean_dir, legacy_lean)
+            (legacy_lean / "lib").mkdir()
+            (legacy_lean / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ELF")
+            sha_out = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'source "$1"; cd "$2" && LC_ALL=C sha256_gen '
+                    "bin/feeder-app bin/pair_basis bin/perp-capture lib/lighter-signer-linux-amd64.so",
+                    "--",
+                    str(lean_dir / "release-state.sh"),
+                    str(legacy_lean),
+                ],
+                env=lean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            (legacy_lean / "SHA256SUMS").write_text(sha_out.stdout, encoding="utf-8")
+            legacy_ok = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'source "$1"; verify_release_sha256sums "$2" archive',
+                    "--",
+                    str(lean_dir / "release-state.sh"),
+                    str(legacy_lean),
+                ],
+                env=lean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(legacy_ok.returncode, 0, legacy_ok.stderr)
+            legacy_stage_fail = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'source "$1"; verify_release_sha256sums "$2" "" lean_pair_basis',
+                    "--",
+                    str(lean_dir / "release-state.sh"),
+                    str(legacy_lean),
+                ],
+                env=lean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(legacy_stage_fail.returncode, 0)
+            self.assertIn("unexpected native signer", legacy_stage_fail.stderr)
+
+            # Lean ldd gate: must NOT inject $dest/lib into LD_LIBRARY_PATH and must fail closed
+            # if a binary still dynamically links lighter-signer-linux-amd64.so.
+            ldd_log = Path(tmp) / "lean_ldd.log"
+            _make_exe(
+                p["fake_bin"] / "ldd",
+                f"""#!{sys.executable}
+import os, pathlib, sys
+target = sys.argv[1]
+ld_path = os.environ.get("LD_LIBRARY_PATH", "")
+with open({str(ldd_log)!r}, "a", encoding="utf-8") as handle:
+    handle.write(f"{{target}}|{{ld_path}}\\n")
+if pathlib.Path({str(mode_file)!r}).read_text(encoding="utf-8").strip() == "lean_links_signer":
+    print("\\tlighter-signer-linux-amd64.so => /usr/lib/lighter-signer-linux-amd64.so (0x00001000)")
+    sys.exit(0)
+print("\\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00001000)")
+sys.exit(0)
+""",
+            )
+            lean_ldd_env = dict(lean_env)
+            lean_ldd_env["ALEPH_INSTALL_CHECK_LDD"] = "1"
+            r_lean_ldd = "20270102-6abc99890003"
+            ok_ldd = self._install(p, lean_ldd_env, r_lean_ldd, sha="c")
+            self.assertEqual(ok_ldd.returncode, 0, ok_ldd.stderr)
+            ldd_lines = ldd_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(ldd_lines)
+            self.assertTrue(
+                all(str(p["opt_root"] / "releases" / r_lean_ldd / "lib") not in ln for ln in ldd_lines),
+                ldd_lines,
+            )
+
+            mode_file.write_text("lean_links_signer", encoding="utf-8")
+            bad_lean_ldd = self._install(p, lean_ldd_env, "20270102-6abc99890004", sha="d")
+            self.assertNotEqual(bad_lean_ldd.returncode, 0)
+            self.assertIn("unexpectedly links lighter-signer-linux-amd64.so", bad_lean_ldd.stderr)
 
 
 if __name__ == "__main__":

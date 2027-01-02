@@ -39,8 +39,8 @@ pub fn resolve_session_regime(now_ms: u64, mode: SessionCalendarMode) -> Session
     }
 }
 
-/// Canonical UTC trading session classification consistent with
-/// `scripts/research_track03_multivenue_turnover.py`.
+/// Canonical UTC trading session classification (`us_rth`, `us_extended`,
+/// `overnight_asia`, `weekend`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UtcSession {

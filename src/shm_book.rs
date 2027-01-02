@@ -10,11 +10,13 @@ use crate::shm_depth_reader::ShmDepthReader;
 use crate::shm_reader::ShmBboMessage;
 use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS, ShmReader};
 use anyhow::{Result, ensure};
+pub(crate) use depth::AtomicDepthProvenance;
 use depth::{BookReadStats, resolve_fast_depth};
 pub use depth::{DepthOutcome, DepthProvenance};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum L2 depth levels decoded per side on the stack (matches [`ShmDepthSnapshot`]).
 pub const MAX_SHM_DEPTH_LEVELS: usize = 5;
@@ -320,17 +322,22 @@ pub enum DepthStatus {
     Unavailable(String),
 }
 
-/// Non-`Send` shared-memory BBO + optional L2 depth reader shared across venue adapters.
+/// Lock-free `Send + Sync` shared-memory BBO + optional L2 depth reader shared across venue adapters.
 pub struct GenericShmBookFeed {
     bbo: ShmReader,
     depth: Option<ShmDepthReader>,
     depth_status: DepthStatus,
-    depth_fallback_count: u64,
+    depth_fallback_count: AtomicU64,
     pub(super) reads: [BookReadStats; NUM_EXCHANGES],
     symbol_id: u16,
     primary_exchange_id: u8,
     hedge_exchange_id: u8,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<GenericShmBookFeed>();
+};
 
 impl GenericShmBookFeed {
     /// Open BBO shared memory (and optional L2 depth) when configured; returns `Ok(None)`
@@ -354,8 +361,8 @@ impl GenericShmBookFeed {
             bbo,
             depth,
             depth_status,
-            depth_fallback_count: 0,
-            reads: [BookReadStats::default(); NUM_EXCHANGES],
+            depth_fallback_count: AtomicU64::new(0),
+            reads: std::array::from_fn(|_| BookReadStats::default()),
             symbol_id,
             primary_exchange_id: cfg.primary_exchange_id,
             hedge_exchange_id: cfg.hedge_exchange_id,
@@ -369,7 +376,7 @@ impl GenericShmBookFeed {
 
     /// Count of reads where depth was attached yet degraded to L1 BBO.
     pub fn depth_fallback_count(&self) -> u64 {
-        self.depth_fallback_count
+        self.depth_fallback_count.load(Ordering::Relaxed)
     }
 
     /// Last observed L2 depth alignment provenance for `exchange_id`.
@@ -377,22 +384,22 @@ impl GenericShmBookFeed {
     pub fn last_depth_provenance(&self, exchange_id: u8) -> Option<DepthProvenance> {
         self.reads
             .get(usize::from(exchange_id))
-            .and_then(|s| s.last_provenance)
+            .and_then(|s| s.last_provenance.load())
     }
 
-    pub(crate) fn emit_read_totals(&mut self, reader: u64) {
-        for (exchange_id, stats) in self.reads.iter_mut().enumerate() {
+    pub(crate) fn emit_read_totals(&self, reader: u64) {
+        for (exchange_id, stats) in self.reads.iter().enumerate() {
             stats.emit_if_changed(self.symbol_id, exchange_id, reader);
         }
     }
 
     /// The reader reports missing, empty, and torn BBO slots as unavailable.
-    fn read_bbo(&mut self, exchange_id: u8) -> Option<ShmBboMessage> {
-        let stats = self.reads.get_mut(usize::from(exchange_id))?;
+    fn read_bbo(&self, exchange_id: u8) -> Option<ShmBboMessage> {
+        let stats = self.reads.get(usize::from(exchange_id))?;
         let msg = self.bbo.read_slot(self.symbol_id, exchange_id);
         if msg.is_none() {
-            stats.failed += 1;
-            stats.last_provenance = None;
+            stats.failed.fetch_add(1, Ordering::Relaxed);
+            stats.last_provenance.store(None);
         }
         msg
     }
@@ -400,61 +407,77 @@ impl GenericShmBookFeed {
     /// Capture both BBOs before decoding depth. Do not attribute a skipped
     /// decode to bad data in the slot whose peer failed.
     fn read_both<T>(
-        &mut self,
+        &self,
         convert: impl Fn(FastBookSnapshot, &mut DepthOutcome) -> Option<T>,
     ) -> Option<(T, T)> {
         let (p, h) = (self.primary_exchange_id, self.hedge_exchange_id);
         let primary = self.read_bbo(p)?;
         let Some(hedge) = self.read_bbo(h) else {
-            self.reads[usize::from(p)].peer_skipped += 1;
+            self.reads[usize::from(p)]
+                .peer_skipped
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        let Some(first) = self.decode(primary, p, &convert) else {
-            self.reads[usize::from(h)].peer_skipped += 1;
+        let Some(first) = self.decode(primary, p, &convert).0 else {
+            self.reads[usize::from(h)]
+                .peer_skipped
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        Some((first, self.decode(hedge, h, convert)?))
+        Some((first, self.decode(hedge, h, convert).0?))
     }
 
     /// Read both slots without holding the reader across an await.
-    pub fn read_pair(&mut self) -> Option<(NormalizedBookSnapshot, NormalizedBookSnapshot)> {
+    pub fn read_pair(&self) -> Option<(NormalizedBookSnapshot, NormalizedBookSnapshot)> {
         self.read_both(Self::normalize)
     }
 
-    pub fn read_exchange(&mut self, exchange_id: u8) -> Option<NormalizedBookSnapshot> {
-        let msg = self.read_bbo(exchange_id)?;
+    pub fn read_exchange(&self, exchange_id: u8) -> Option<NormalizedBookSnapshot> {
+        self.read_exchange_with_provenance(exchange_id).0
+    }
+
+    /// Lock-free single-exchange read returning both the normalized book and its exact
+    /// per-read L2 depth alignment provenance on the stack (zero allocation, race-free).
+    pub fn read_exchange_with_provenance(
+        &self,
+        exchange_id: u8,
+    ) -> (Option<NormalizedBookSnapshot>, Option<DepthProvenance>) {
+        let Some(msg) = self.read_bbo(exchange_id) else {
+            return (None, None);
+        };
         self.decode(msg, exchange_id, Self::normalize)
     }
 
-    pub fn read_pair_fast(&mut self) -> Option<(FastBookSnapshot, FastBookSnapshot)> {
+    pub fn read_pair_fast(&self) -> Option<(FastBookSnapshot, FastBookSnapshot)> {
         self.read_both(|fast, _| Some(fast))
     }
 
-    pub fn read_exchange_fast(&mut self, exchange_id: u8) -> Option<FastBookSnapshot> {
+    pub fn read_exchange_fast(&self, exchange_id: u8) -> Option<FastBookSnapshot> {
         let msg = self.read_bbo(exchange_id)?;
-        self.decode(msg, exchange_id, |fast, _| Some(fast))
+        self.decode(msg, exchange_id, |fast, _| Some(fast)).0
     }
 
     #[inline(always)]
     fn decode<T>(
-        &mut self,
+        &self,
         msg: ShmBboMessage,
         exchange_id: u8,
         convert: impl FnOnce(FastBookSnapshot, &mut DepthOutcome) -> Option<T>,
-    ) -> Option<T> {
+    ) -> (Option<T>, Option<DepthProvenance>) {
         let mut outcome = DepthOutcome::Valid;
         let mut depth_ts_ns = None;
         let book = self
             .decode_msg_fast(msg, exchange_id, &mut outcome, &mut depth_ts_ns)
             .and_then(|fast| convert(fast, &mut outcome));
-        let stats = &mut self.reads[usize::from(exchange_id)];
+        let stats = &self.reads[usize::from(exchange_id)];
         if book.is_some() {
-            stats.observe(&msg, outcome, depth_ts_ns);
+            let prov = stats.observe(&msg, outcome, depth_ts_ns);
+            (book, Some(prov))
         } else {
-            stats.failed += 1;
-            stats.last_provenance = None;
+            stats.failed.fetch_add(1, Ordering::Relaxed);
+            stats.last_provenance.store(None);
+            (None, None)
         }
-        book
     }
 
     fn normalize(
@@ -538,7 +561,7 @@ impl GenericShmBookFeed {
 
     #[inline(always)]
     fn decode_msg_fast(
-        &mut self,
+        &self,
         msg: ShmBboMessage,
         exchange_id: u8,
         outcome: &mut DepthOutcome,
@@ -572,7 +595,7 @@ impl GenericShmBookFeed {
             self.symbol_id,
             exchange_id,
             &msg,
-            &mut self.depth_fallback_count,
+            &self.depth_fallback_count,
             outcome,
             out_depth_ts_ns,
         );
@@ -707,7 +730,7 @@ mod tests {
         fs::write(&depth_path, &depth_buf).unwrap();
 
         let cfg = test_pair_cfg(&bbo_path, &depth_path);
-        let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
+        let feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
         let (p, h) = feed.read_pair().expect("pair read should succeed");
         assert_eq!(p.source_ms, now_ms);
         assert!(p.feeder_receipt_ms.is_none());
@@ -718,7 +741,7 @@ mod tests {
         // Crossed slot (bid >= ask) must return None fail-closed.
         write_test_bbo_slot(&mut bbo_buf, version_hdr, 7, now_ms + 1, 100.5, 100.1, 0);
         fs::write(&bbo_path, &bbo_buf).unwrap();
-        let mut feed2 = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
+        let feed2 = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
         assert!(feed2.read_pair().is_none());
     }
 
@@ -757,7 +780,7 @@ mod tests {
         fs::write(&depth_path, &depth_buf).unwrap();
 
         let cfg = test_pair_cfg(&bbo_path, &depth_path);
-        let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
+        let feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
         let (_, h) = feed.read_pair().expect("pair should fall back to valid L1");
         assert_eq!(h.bids.len(), 1);
         assert_eq!(h.asks.len(), 1);
@@ -811,9 +834,24 @@ mod tests {
         assert_eq!(current.bids[0].size, 5.0);
         assert_eq!(feed.depth_fallback_count(), before_fb + 2);
         let h = &feed.reads[10];
-        assert_eq!((h.l2, h.l1(), h.failed, h.bbo_frames_seen), (1, 4, 0, 1));
-        assert_eq!((h.ladder, h.skew, h.touch_size), (2, 1, 1));
-        assert_eq!(feed.reads[7].unreadable, 2);
+        assert_eq!(
+            (
+                h.l2.load(Ordering::Relaxed),
+                h.l1(),
+                h.failed.load(Ordering::Relaxed),
+                h.bbo_frames_seen.load(Ordering::Relaxed)
+            ),
+            (1, 4, 0, 1)
+        );
+        assert_eq!(
+            (
+                h.ladder.load(Ordering::Relaxed),
+                h.skew.load(Ordering::Relaxed),
+                h.touch_size.load(Ordering::Relaxed)
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(feed.reads[7].unreadable.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -842,7 +880,7 @@ mod tests {
         fs::write(&depth_path, &depth_buf).unwrap();
 
         let cfg = test_pair_cfg(&bbo_path, &depth_path);
-        let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
+        let feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
 
         // Degradation is observable with a reason rather than a silent None.
         match feed.depth_status() {
@@ -900,7 +938,7 @@ mod tests {
             primary_exchange_id: 7,
             hedge_exchange_id: 10,
         };
-        let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
+        let feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
         let (p_fast, h_fast) = feed.read_pair_fast().expect("fast read should succeed");
         let (p_dec, h_dec) = feed.read_pair().expect("decimal read should succeed");
         assert_eq!(p_fast.source_ms, p_dec.source_ms);
@@ -961,7 +999,7 @@ mod tests {
             primary_exchange_id: 7,
             hedge_exchange_id: 10,
         };
-        let mut feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
+        let feed = GenericShmBookFeed::open(&cfg).unwrap().unwrap();
         let (p_fast, h_fast) = feed.read_pair_fast().expect("fast read succeeds");
         assert_eq!(p_fast.source_ms, src_ms);
         assert_eq!(p_fast.feeder_receipt_ms, Some(rx_ms_primary));
@@ -1019,7 +1057,7 @@ mod tests {
             primary_exchange_id: 1,
             hedge_exchange_id: 10,
         };
-        let mut feed_btc = GenericShmBookFeed::open(&cfg_btc).unwrap().unwrap();
+        let feed_btc = GenericShmBookFeed::open(&cfg_btc).unwrap().unwrap();
         assert_eq!(feed_btc.depth_status(), &DepthStatus::Attached);
         let hl_snap = feed_btc
             .read_exchange(1)
@@ -1039,7 +1077,7 @@ mod tests {
             symbol_id: 1003,
             ..cfg_btc
         };
-        let mut feed_nvda = GenericShmBookFeed::open(&cfg_nvda).unwrap().unwrap();
+        let feed_nvda = GenericShmBookFeed::open(&cfg_nvda).unwrap().unwrap();
         let xyz_fast = feed_nvda
             .read_exchange_fast(10)
             .expect("Rust must decode Go-written TradeXYZ slot");

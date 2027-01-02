@@ -13,9 +13,18 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+SCRIPT_REPO_DIR="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
 VAULT_USER="${ALEPH_VAULT_USER:-aleph-vault}"
 VAULT_DIR="${ALEPH_VAULT_DIR:-/mnt/e/AlephTX-Lakehouse/tokyo_holdout_vault}"
-REPO_DIR="${ALEPH_REPO_DIR:-/opt/aleph-tx}"
+EXPLICIT_REPO_DIR="${ALEPH_REPO_DIR:-}"
+while [[ "${EXPLICIT_REPO_DIR}" == */ && "${EXPLICIT_REPO_DIR}" != "/" ]]; do
+  EXPLICIT_REPO_DIR="${EXPLICIT_REPO_DIR%/}"
+done
+REPO_DIR="${EXPLICIT_REPO_DIR:-/opt/aleph-tx}"
+if [[ -n "${EXPLICIT_REPO_DIR}" && ( -L "${EXPLICIT_REPO_DIR}" || ! -d "${EXPLICIT_REPO_DIR}" ) ]]; then
+  echo "Invalid ALEPH_REPO_DIR (must be an existing non-symlink directory): ${EXPLICIT_REPO_DIR}" >&2
+  exit 1
+fi
 PREREG_DIR="/etc/aleph-tx/prereg"
 STATE_DIR="/var/lib/aleph-vault"
 RUNS_DIR="${STATE_DIR}/runs"
@@ -37,16 +46,21 @@ chmod 0700 "${STATE_DIR}" "${RUNS_DIR}"
 
 install -d -o root -g root -m 0755 /etc/aleph-tx "${PREREG_DIR}" /usr/local/libexec /usr/local/bin
 GATEWAY_SRC=""
-for candidate in \
-  "${REPO_DIR}/scripts/aleph_sealed_eval_gateway.py" \
-  "${REPO_DIR}/current/scripts/aleph_sealed_eval_gateway.py"; do
-  if [[ -f "${candidate}" ]]; then
+candidates=(
+  "${REPO_DIR}/scripts/aleph_sealed_eval_gateway.py"
+  "${REPO_DIR}/current/scripts/aleph_sealed_eval_gateway.py"
+)
+if [[ -z "${EXPLICIT_REPO_DIR}" && "${SCRIPT_REPO_DIR}" != "${REPO_DIR}" ]]; then
+  candidates+=("${SCRIPT_REPO_DIR}/scripts/aleph_sealed_eval_gateway.py")
+fi
+for candidate in "${candidates[@]}"; do
+  if [[ ! -L "${candidate}" && ! -L "${candidate%/*}" && -f "${candidate}" ]]; then
     GATEWAY_SRC="${candidate}"
     break
   fi
 done
 if [[ -z "${GATEWAY_SRC}" ]]; then
-  echo "Missing aleph_sealed_eval_gateway.py under ${REPO_DIR}/scripts or ${REPO_DIR}/current/scripts" >&2
+  echo "Missing aleph_sealed_eval_gateway.py under ${REPO_DIR}/scripts or ${REPO_DIR}/current/scripts (note: lean_pair_basis releases omit offline research scripts; set ALEPH_REPO_DIR to a source checkout or full current release)." >&2
   exit 1
 fi
 install -o root -g root -m 0755 "${GATEWAY_SRC}" "${GATEWAY_LIBEXEC}"

@@ -464,11 +464,13 @@ fn should_start_e4_producer(cmd: Option<&std::ffi::OsStr>) -> bool {
 
 fn ensure_compiled_live_venue(pair_id: &str, leg: &str, venue: VenueKind) -> Result<()> {
     match venue {
-        VenueKind::Lighter if !cfg!(feature = "venue-lighter") => bail!(
-            "pair '{pair_id}' {leg} venue is lighter, which is not compiled into this binary (rebuild with --features venue-lighter)"
-        ),
+        VenueKind::Lighter | VenueKind::LighterRobinhood if !cfg!(feature = "venue-lighter") => {
+            bail!(
+                "pair '{pair_id}' {leg} venue is {venue}, which is not compiled into this binary (rebuild with --features venue-lighter)"
+            )
+        }
         VenueKind::Bulk if !cfg!(feature = "venue-bulk") => bail!(
-            "pair '{pair_id}' {leg} venue is bulk, which is not compiled into this binary (rebuild with --features venue-bulk)"
+            "pair '{pair_id}' {leg} venue is {venue}, which is not compiled into this binary (rebuild with --features venue-bulk)"
         ),
         _ => Ok(()),
     }
