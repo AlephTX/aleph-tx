@@ -2283,7 +2283,7 @@ sys.exit(0)
             self.assertTrue((p["systemd_dir"] / "aleph-tx-live.service").is_file())
             self.assertTrue((p["systemd_dir"] / "aleph-tx-arcus-xyz.service").is_file())
 
-            # Remove non-pair_basis binaries from target/release to prove lean build needs only pair_basis.
+            # Remove non-pair_basis binaries and offline research scripts to prove lean build needs neither.
             for legacy_bin in (
                 "arcus_xyz_basis",
                 "entropy_lighter_basis",
@@ -2294,6 +2294,19 @@ sys.exit(0)
                 "lighter_queue_mm",
             ):
                 (p["repo"] / "target" / "release" / legacy_bin).unlink()
+            offline_research_scripts = (
+                "live_attribution.py",
+                "run_oos_validation_gate.py",
+                "ant_rth_replay.py",
+                "rth_ant_prereg_tool.py",
+                "aleph_sealed_eval_gateway.py",
+                "dead_hypothesis_gate.py",
+                "lakehouse_grid.py",
+            )
+            full_dir = p["opt_root"] / "releases" / r_full
+            for script_name in offline_research_scripts:
+                self.assertTrue((full_dir / "scripts" / script_name).is_file(), script_name)
+                (p["repo"] / "scripts" / script_name).unlink()
 
             lean_env = dict(env)
             lean_env["ALEPH_RELEASE_LAYOUT"] = "lean_pair_basis"
@@ -2308,6 +2321,10 @@ sys.exit(0)
                 sorted(f.name for f in (lean_dir / "bin").iterdir()),
                 ["feeder-app", "pair_basis", "perp-capture"],
             )
+            for script_name in offline_research_scripts:
+                self.assertFalse((lean_dir / "scripts" / script_name).exists(), script_name)
+            for kept_script in ("perp_rolling_runner.py", "flywheel_sync.py", "pair_basis_egress.py"):
+                self.assertTrue((lean_dir / "scripts" / kept_script).is_file(), kept_script)
             self.assertFalse((p["systemd_dir"] / "aleph-tx-live.service").exists())
             self.assertFalse((p["systemd_dir"] / "aleph-tx-arcus-xyz.service").exists())
             self.assertTrue((p["systemd_dir"] / "aleph-tx-pair-basis.service").is_file())

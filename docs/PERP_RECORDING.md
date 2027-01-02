@@ -169,15 +169,12 @@ separate from explicit zero and legacy missing fields. Nonzero does not mean
 Premium: the published Standard special-order fee is 1 bp, compatible with
 wire value 100. Core and RH schedules are separate; the supplied dated policy
 labels exact **schedule matches**, with unmapped integers left unmapped.
+*(The one-off public fee signature wrapper `audit_lighter_public_fees.py` was
+retired in Git history; `examples/lighter_fee_signature_review.json` remains
+retained as the dated reference policy.)*
 
-```sh
-python3 scripts/audit_lighter_public_fees.py /research/sealed-archive \
-  lighter_robinhood 0 examples/lighter_fee_signature_review.json \
-  /research/new-fee-audit.json
-```
-
-Optional `--books /research/eth-books.ndjson.zst --book-config
-/research/eth-books.json --symbol ETH` adds 1 s / 5 s markouts. The tape must
+In that retired audit, optional `--books /research/eth-books.ndjson.zst
+--book-config /research/eth-books.json --symbol ETH` added 1 s / 5 s markouts. The tape must
 be compiled from the **same archive** using `compile_archive(...,
 precise_times=True)`, with independent local-book semantics. The config hash,
 venue, symbol and native ID must match. Entry uses a strictly earlier available
@@ -191,13 +188,15 @@ its eventual fills. Reports leave strategy eligibility fraction and confirmed
 eligible turnover null, and never export account/order identities. Conflicts,
 unacknowledged records, disconnections and missing markouts remain visible.
 
-`capture_lighter_fee_window.py` accepts a separately frozen campaign plan and
-starts only its own public collector. The continuous observation window is ten
-hours, with warm-up/drain separate, a minimum 16 GiB disk reserve and maximum
-512 MiB output budget. Budget failures preserve the partial and stop only that
-driver's process group. It verifies protected experiment hashes before starting
-and sealing. Natural completion still requires continuity and fee audits;
-collecting ten hours is not strategy validation.
+The retired historical driver `capture_lighter_fee_window.py` (archived in Git
+history; active rolling capture uses `scripts/perp_rolling_runner.py`) accepted
+a separately frozen campaign plan and started only its own public collector.
+The continuous observation window is ten hours, with warm-up/drain separate, a
+minimum 16 GiB disk reserve and maximum 512 MiB output budget. Budget failures
+preserved the partial and stopped only that driver's process group. It verified
+protected experiment hashes before starting and sealing. Natural completion
+still requires continuity and fee audits; collecting ten hours is not strategy
+validation.
 
 Verify settlement currency, funding, fees, account tier, action delay and
 incentive eligibility separately. Historical Core data cannot stand in for
@@ -405,12 +404,13 @@ turnover recognize the fill at `now_ms`. Tapes that omit `venue_clock` use
 
 ## Archived equity reference and sessions
 
-For paper research, `scripts/prepare_equity_replay.py` attaches an archived
-Nasdaq intraday chart and a reviewed session to a capture configuration.
-It checks the equity and date, converts the chart's New York wall times to
-UTC, and filters the regular session. Supply the open and close for the
-specific day, including any early close, and review the Nasdaq holiday,
-halt, dividend and split records for the proposed coverage window.
+For paper research, the retired helper `prepare_equity_replay.py` (archived in
+Git history) previously attached an archived Nasdaq intraday chart and a
+reviewed session to a capture configuration. It checked the equity and date,
+converted the chart's New York wall times to UTC, and filtered the regular
+session. Supply the open and close for the specific day, including any early
+close, and review the Nasdaq holiday, halt, dividend and split records for the
+proposed coverage window.
 [Nasdaq market hours](https://www.nasdaqtrader.com/content/technicalsupport/nasdaq_sys_hours.pdf),
 [trading calendar](https://nasdaqtrader.com/Trader.aspx?id=Calendar),
 [halt RSS](https://www.nasdaqtrader.com/Trader.aspx?id=TradeHaltRSS),
@@ -432,8 +432,6 @@ Use `null` for a halt without an observed resumption. The compiler applies
 each halt or resumption at its effective time in a historical run.
 
 ```sh
-python3 scripts/prepare_equity_replay.py examples/nvda_capture.json \
-  recordings/nasdaq-nvda-chart.json recordings/nvda-session.json recordings/nvda-reviewed.json
 target/release/cross_venue perp-compile recordings/nvda-reviewed.json \
   recordings/nvda-raw.ndjson recordings/nvda-reviewed.ndjson
 target/release/cross_venue perp-replay recordings/nvda-reviewed.ndjson

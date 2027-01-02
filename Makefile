@@ -170,8 +170,8 @@ build-release-portable: build-feeder
 	@echo "$(BLUE)🔨 Building portable AlephTX release binaries...$(NC)"
 	ALEPH_PORTABLE_RELEASE=1 \
 	ALEPH_BUILD_GIT_COMMIT="$${ALEPH_BUILD_GIT_COMMIT:-$$(git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)}" \
-	CARGO_PROFILE_RELEASE_LTO=fat \
-	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+	CARGO_PROFILE_RELEASE_LTO="$${CARGO_PROFILE_RELEASE_LTO:-fat}" \
+	CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}" \
 	cargo build --locked --release
 	@if command -v readelf >/dev/null 2>&1; then \
 		for bin in arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm track01_track02_shadow; do \

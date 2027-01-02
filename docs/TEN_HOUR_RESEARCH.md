@@ -100,25 +100,11 @@ engine/evidence requirements. It does not start a replay or submit orders.
 
 ### Core local participation probe
 
-Build the offline engine with `cargo build --locked --release --features
-research-replay --bin maker_replay`, then run:
+The offline engine remains buildable with `cargo build --locked --release
+--features research-replay --bin maker_replay`. *(The historical Python wrapper
+`replay_local_participation.py` was retired in Git history.)*
 
-```sh
-python3 scripts/replay_local_participation.py \
-  /path/to/maker_replay /path/to/ten-hour-scenarios /path/to/new-comparison
-
-# Separate fixed sensitivity: retain an entry permit for at most one second.
-python3 scripts/replay_local_participation.py \
-  /path/to/maker_replay /path/to/ten-hour-scenarios /path/to/new-hold-comparison \
-  --entry-hold-ms 1000
-
-# Six arms: original control, Core-only control, Core-only reversal gate.
-python3 scripts/replay_local_participation.py \
-  /path/to/maker_replay /path/to/ten-hour-scenarios /path/to/new-core-comparison \
-  --core-only
-```
-
-The runner freezes four independent ledgers before executing any arm:
+The historical protocol froze four independent ledgers before executing any arm:
 $500/$1,000 ETH controls and the same budgets with a local reversal entry
 gate. The inspected input window is explicitly historical selection, not
 a holdout. No fitted model or parameter search is claimed. Controls must
@@ -173,10 +159,9 @@ satisfy the research contract.
 
 ### Turnover cost versus observed volume
 
-```sh
-python3 scripts/replay_turnover_cost_curve.py \
-  /path/to/cross_venue /path/to/prepared-rh-core /path/to/new-curve
-```
+*(The historical Python grid runner `replay_turnover_cost_curve.py` was retired
+in Git history; the underlying `cross_venue` engine remains behind `--features
+research-replay`.)*
 
 The prepared manifest binds BTC/ETH tapes and native pair metadata by hash,
 with explicit gaps, receipt ordering, window and source lineage. The runner
@@ -193,10 +178,11 @@ the original independent turnover, fee and loss limits. Do not pool volume
 across arms or discard feed-gap failures. The 750 ms trade preflight runs
 once per input; passing timing does not certify feed continuity.
 
-`scripts/replay_turnover_cost_curve.py` extends that grid: `--tight-002-caps`
-replaces the six caps with `0/0.02/0.1/0.5/1/2/4/8` bps, `--basis-risk-ablation`
-adds the frozen basis-risk reserve mechanism as its own arms, and `--workers`
-selects one or two concurrent engines.
+Historically, `replay_turnover_cost_curve.py` (retired in Git history) extended
+that grid: `--tight-002-caps` replaced the six caps with
+`0/0.02/0.1/0.5/1/2/4/8` bps, `--basis-risk-ablation` added the frozen
+basis-risk reserve mechanism as its own arms, and `--workers` selected one or
+two concurrent engines.
 
 `diagnose_cycles` adds optional offline attribution without changing orders:
 
@@ -225,13 +211,9 @@ how different fees or latency could change order decisions.
 
 ### Cancellation, account-tier and reward sensitivities
 
-```sh
-python3 scripts/replay_cancel_guard.py \
-  /path/to/cross_venue /path/to/rh-turnover-cost-curve-job /path/to/new-guard-study
-python3 scripts/replay_quant_execution_sensitivity.py \
-  /path/to/maker_replay /path/to/core-only-comparison \
-  /path/to/quant-ETH.ndjson /path/to/new-execution-study
-```
+*(The historical sensitivity wrappers `replay_cancel_guard.py` and
+`replay_quant_execution_sensitivity.py` were retired in Git history; the
+underlying `cross_venue` and `maker_replay` paper flags remain intact.)*
 
 The optional paper-only `conservative_cancel_guard` preserves the old
 strict-before-cancel model by default. With it enabled, a print can match a
@@ -331,17 +313,11 @@ zero positions and no execution failure. An EOF liquidation estimate
 cannot substitute for this check. Funding evidence remains mandatory for
 any leg held across settlement.
 
-Reproduce the independent historical programs with reviewed public paths:
-
-```sh
-cargo build --locked --release --features research-replay \
-  --bin cross_venue --bin maker_replay
-python3 scripts/replay_ten_hour_scenarios.py /path/to/campaign \
-  target/release/maker_replay target/release/cross_venue \
-  config.example.toml /path/to/public-market-terms.json /path/to/new-study
-PYTHONPATH=scripts python3 scripts/archive/replay_ten_hour_arbitrage.py target/release/cross_venue \
-  /path/to/BTC-freshest.ndjson.zst /path/to/new-arbitrage-study
-```
+The historical 2026-11-14 orchestrators (`replay_ten_hour_scenarios.py` and
+`replay_ten_hour_arbitrage.py`) were retired in Git history and superseded by
+`scripts/quant_research_runner.py` and `scripts/aleph_sealed_eval_gateway.py`
+(with `cross_venue` and `maker_replay` built via
+`cargo build --locked --release --features research-replay`).
 
 The turnover capital cases set order, loss, fee and volume budgets; they
 are not an account-level margin stress test. No return on collateral or
@@ -349,9 +325,9 @@ annual return is inferred from those labels.
 
 ### Independent scheduling and input admission
 
-`replay_ten_hour_scenarios.py --program quant` and `--program turnover`
-select independent programs; `--symbols ETH` restricts the asset. Defaults
-retain both programs and both assets. A turnover-only job does not load the
+Historically, `replay_ten_hour_scenarios.py` (retired in Git history) scheduled
+`--program quant` and `--program turnover` independently (`--symbols ETH`
+restricted the asset). Defaults retained both programs and both assets. A turnover-only job does not load the
 quant engine or strategy configuration, although their positional arguments
 remain for CLI compatibility. It still uses the hash-bound baseline capture
 profile for the Core market mapping. A failed turnover input cannot force a
@@ -366,10 +342,8 @@ excluded; a print at the start remains subject to the bound. It preserves
 disconnects and delayed prints. Hedge-leg delay statistics remain visible,
 but only Maker-leg timing failures reject this particular gate.
 
-```sh
-python3 scripts/replay_trade_preflight.py /path/to/maker-config.json \
-  /path/to/normalized-input.ndjson /path/to/new-timing-audit.json
-```
+*(The standalone `replay_trade_preflight.py` wrapper was retired in Git history;
+active preflight uses `target/release/cross_venue maker-first-preflight`.)*
 
 Standalone exit code 2 means timing admission failed. The matrix runner
 records every rejected arm, its config hash, the shared audit hash and
@@ -404,10 +378,8 @@ The runner reports each ledger's net dollars per hour after modeled
 overhead, quote withdrawals, late cancels, turnover and one-second Maker
 markout. Compare complete ledgers on the same market interval.
 
-```sh
-python3 scripts/replay_quant_participation.py target/release/maker_replay \
-  /path/to/ten-hour-scenario-output /path/to/new-eth-quant-study --capital 500
-```
+*(The historical paired runner `replay_quant_participation.py` was retired in
+Git history.)*
 
 The paired report includes `fresh_reference_fraction`: fresh filter decisions
 divided by all filter decisions. Missing coverage or a zero decision count
@@ -426,11 +398,9 @@ uses 0/2.5 bps reference taker fees, a 550 ms one-way stress scenario and
 the same terminal drain as the native Hyperliquid baseline. A fee override
 is recorded as a sensitivity case. Public fees are account assumptions.
 
-```sh
-PYTHONPATH=scripts python3 scripts/archive/replay_ten_hour_arbitrage.py target/release/cross_venue \
-  /path/to/ETH-lighter-extended.ndjson.zst /path/to/new-eth-basis-study \
-  --route lighter-extended --public-archive /path/to/venue-archive --start-ms UTC_MS
-```
+*(The historical wrapper `replay_ten_hour_arbitrage.py` was retired in Git
+history; the underlying `cross_venue` engine remains behind `--features
+research-replay`.)*
 
 Extended × Lighter turnover uses the same archived market data with the
 `--turnover-venue extended --turnover-fees-bps 0 2.5` controls. Each opening

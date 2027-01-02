@@ -222,26 +222,72 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
 
         repo_root = Path(__file__).resolve().parents[1]
         install_sh = (repo_root / "deploy" / "oasis" / "install.sh").read_text(encoding="utf-8")
-        match = re.search(r"scripts/\{([^}]+)\}\.py", install_sh)
-        assert match is not None
-        installed = [name.strip() for name in match.group(1).split(",")]
-        with exec_safe_tempdir() as tmpdir:
-            isolated = Path(tmpdir) / "isolated_scripts"
-            isolated.mkdir()
-            for name in installed:
-                shutil.copy2(repo_root / "scripts" / f"{name}.py", isolated / f"{name}.py")
-            for entry, args in (
-                ("perp_rolling_runner.py", ["--help"]),
-                ("flywheel_sync.py", ["ship-public", "--help"]),
-            ):
-                with self.subTest(entry=entry):
-                    proc = subprocess.run(
-                        [sys.executable, "-E", "-S", "-B", str(isolated / entry), *args],
+        groups = re.findall(r"scripts/\{([^}]+)\}\.py", install_sh)
+        self.assertEqual(len(groups), 2)
+        lean_installed = [name.strip() for name in groups[0].split(",") if name.strip()]
+        full_installed = lean_installed + [name.strip() for name in groups[1].split(",") if name.strip()]
+        cases = [
+            (
+                "lean_pair_basis",
+                lean_installed,
+                (
+                    ("perp_rolling_runner.py", ["--help"]),
+                    ("flywheel_sync.py", ["ship-public", "--help"]),
+                    ("pair_basis_egress.py", ["--help"]),
+                ),
+            ),
+            (
+                "current",
+                full_installed,
+                (
+                    ("perp_rolling_runner.py", ["--help"]),
+                    ("flywheel_sync.py", ["ship-public", "--help"]),
+                    ("aleph_sealed_eval_gateway.py", ["--help"]),
+                    ("dead_hypothesis_gate.py", ["--help"]),
+                    ("live_attribution.py", ["--help"]),
+                    ("pair_basis_egress.py", ["--help"]),
+                ),
+            ),
+        ]
+        oasis_py_match = re.search(r"deploy/oasis/\{([^}]+)\}\.py", install_sh)
+        assert oasis_py_match is not None
+        oasis_root_py = [name.strip() for name in oasis_py_match.group(1).split(",") if name.strip()]
+        for layout, installed, entries in cases:
+            with exec_safe_tempdir() as tmpdir:
+                release_root = Path(tmpdir)
+                for name in oasis_root_py:
+                    shutil.copy2(repo_root / "deploy" / "oasis" / f"{name}.py", release_root / f"{name}.py")
+                isolated = release_root / "scripts"
+                isolated.mkdir()
+                for name in installed:
+                    shutil.copy2(repo_root / "scripts" / f"{name}.py", isolated / f"{name}.py")
+                with self.subTest(layout=layout, check="isolated_imports"):
+                    import_proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-E",
+                            "-S",
+                            "-B",
+                            "-c",
+                            "import importlib, sys; sys.path.insert(0, sys.argv[1]); "
+                            "[importlib.import_module(m) for m in sys.argv[2:]]",
+                            str(isolated),
+                            *installed,
+                        ],
                         capture_output=True,
                         text=True,
                         check=False,
                     )
-                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    self.assertEqual(import_proc.returncode, 0, msg=f"{layout}: {import_proc.stderr}")
+                for entry, args in entries:
+                    with self.subTest(layout=layout, entry=entry):
+                        proc = subprocess.run(
+                            [sys.executable, "-E", "-S", "-B", str(isolated / entry), *args],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
     def test_oasis_capture_units_guard_against_needrestart_and_short_stop_timeouts(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]

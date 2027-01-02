@@ -81,9 +81,9 @@ JSONL for Tracks 01–03. A requested ledger or persistent daily loss state
 keeps the full parse and clock validation before dispatch. Strategy state
 and reports still use memory.
 
-[Track 03](../src/strategy/track_shadow.rs) and the
-[Python simulations](../scripts/track03_sim_kernel.py) seed queue position
-once. For arrivals strictly between book updates at the same price, use
+[Track 03](../src/strategy/track_shadow.rs) and the retired Track 03 Python
+simulations (`track03_sim_kernel.py`, archived in Git history) seed queue
+position once. For arrivals strictly between book updates at the same price, use
 the earlier visible size when eligible under that simulator's freshness
 rules. A later absolute size can include a trade whose print is still
 in transit. Only matching prints advance the same-price FIFO. Strict
@@ -423,17 +423,14 @@ terminal-only screen.
 [Deribit daily settlement](https://support.deribit.com/hc/en-us/articles/29734325712413-Settlement) ·
 [OKX expiry futures](https://www.okx.com/en-us/help/expiry-futures)
 
-The public Deribit Box probe checks the signed legs of each open four-leg
-combination for common USDC settlement, fixing, expiry and multiplier.
-A long Box has a fixed gross expiry value equal to quantity times strike
-width. The probe calculates a depth-weighted debit and uses the native
-fill-or-kill limit to bound cash outflow. A positive net cash-flow bound
-also requires bounded delivery, financing and trading costs. Account
-margin remains unknown from public endpoints.
-
-```sh
-python3 scripts/probe_deribit_box.py
-```
+The historical public Deribit Box probe (`probe_deribit_box.py`, retired in Git
+history after finding zero native Box candidates) checked the signed legs of
+each open four-leg combination for common USDC settlement, fixing, expiry and
+multiplier. A long Box has a fixed gross expiry value equal to quantity times
+strike width. The probe calculated a depth-weighted debit and used the native
+fill-or-kill limit to bound cash outflow. A positive net cash-flow bound also
+requires bounded delivery, financing and trading costs. Account margin remains
+unknown from public endpoints.
 
 At 11:18:02 UTC on 2026-11-13, the probe checked 36 active USDC combinations,
 including four with four legs and complete leg metadata, against 3,162

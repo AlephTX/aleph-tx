@@ -83,7 +83,7 @@ and exclusions. RWA candidates also need corporate-action and session checks.
 | `nasdaq.sessions` | Calendar, regular/early close, halt and resumption evidence | Reviewed session inputs required; retain effective and availability times. A weekday alone does not certify a normal session. |
 | `nasdaq.corporate_actions` | Dividend, split and other payoff adjustments | Required over the proposed equity window. Missing evidence does not mean no action occurred. |
 | `pyth.equity_reference_attempt` | Earlier candidate independent equity source | Initial recordings documented unavailable independent equity/action coverage. Preserve the failure record; it is not a usable reference series. |
-| `deribit.public_product_probe` | Public USDC contracts, native combos/books and fees for fixed-cash-flow research | `scripts/probe_deribit_box.py` provides a limited probe. A snapshot does not establish continuous execution, account margin or a positive executable Box. |
+| `deribit.public_product_probe` | Public USDC contracts, native combos/books and fees for fixed-cash-flow research | `probe_deribit_box.py` (retired in Git history) provided a one-time public probe (zero native Box candidates on 2026-11-13). A snapshot does not establish continuous execution, account margin or a positive executable Box. |
 | `pendle.boros.candidate` | Fixed-versus-floating funding contracts and spread-market documentation | Considered November 14; documentation only, no API series or executable-price validation. Match underlying venue/index, settlement cadence, maturity, collateral, margin, liquidation and complete entry/exit costs before any replay. A fixed rate does not eliminate basis, execution or liquidation risk. |
 
 Reference availability and calendar semantics are specified in
@@ -1461,10 +1461,10 @@ and Hyperliquid `metaAndAssetCtxs` for dex `xyz` plus its official fee formula.
 These are point-in-time public rule sources, not executable depth, private fees,
 settled funding or a continuous ten-hour execution tape. Request and receipt
 clocks are separate; initial receipts with a mislabeled start time are retained
-and excluded from freshness admission. The new public-only capture/audit tool
-is `scripts/audit_ant_campaign.py`; it records URLs, request selectors, hashes,
-failures and coverage limits outside Git, never grants live readiness, and
-values unconfirmed points at zero. The append-only campaign record and receipts
+and excluded from freshness admission. The historical public-only capture/audit
+tool was `audit_ant_campaign.py` (retired in Git history); it recorded URLs,
+request selectors, hashes, failures and coverage limits outside Git, never
+granted live readiness, and valued unconfirmed points at zero. The append-only campaign record and receipts
 are under `.agent-state/research/ant_p0_20261120/`.
 
 ## 2026-11-20 东京 ANT 历史覆盖与 aleph 双场所原生观测

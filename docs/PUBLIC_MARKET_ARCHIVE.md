@@ -62,45 +62,27 @@ and connection events. `prepare-stream` materializes a single SHA-256-verified
 `verified_stream.ndjson.zst` (bound to `manifest.json` via `verified_stream.json`)
 so multi-pair `--precise-times` compilations stream directly through native Rust
 `cross_venue perp-compile --precise-times` without re-decoding shards per pair.
-Validate both station-wide continuity and strategy-scoped feed dependencies with
-`scripts/audit_tokyo_selection_readiness.py` before admitting a continuous
-ten-hour research window.
+Validate station-wide continuity and strategy-scoped feed dependencies using
+`scripts/archive_public_capture.py`, `scripts/perp_rolling_runner.py`, and
+`cross_venue perp-compile` (plus `scripts/pair_basis_continuous_check.py` for
+pair-basis captures) before admitting a continuous ten-hour research window.
+*(The legacy `audit_tokyo_selection_readiness.py` helper was retired in Git
+history.)*
 
-The readiness audit records subscription confirmation and usable data recovery
+The readiness checks record subscription confirmation and usable data recovery
 separately. For Core and Robinhood, the recovery clock waits for a book message
 with a positive integer nonce. For Arcus, it waits for a book message with a
 positive venue timestamp. The replay compiler applies its own per-market book
 reconstruction and continuity checks.
 
-`scripts/replay_ten_hour_scenarios.py` is the quant and turnover runner and
-accepts `--public-archive` and `--compiled-dir`; `--public-archive` requires
-`--compiled-dir`, and Robinhood turnover additionally requires a public archive.
-Use `--program quant` or `--program turnover` to schedule each objective
-independently, and `--symbols ETH` to select one asset. The turnover matrix
-shares a hash-bound trade-timing admission audit before starting its independent
-ledgers. See [timing admission and its limits](TEN_HOUR_RESEARCH.md#independent-scheduling-and-input-admission).
-Keep each `BTC-capture.json` or `ETH-capture.json` with its compiled tape.
-The runner verifies the profile hash before using its market IDs and terms.
-For turnover on native Hyperliquid, use `--turnover-venue hyperliquid` with
-explicit `--turnover-fees-bps MAKER TAKER`. Both strategies then reference the
-same `BTC-freshest` or `ETH-freshest` tape while retaining independent ledgers.
-`scripts/archive/replay_ten_hour_arbitrage.py --public-archive` verifies that
-tape's source manifest. Use the same `--start-ms` in both ten-hour runners to compare the
-same decision window. `replay_funding_campaign.py --public-archive` includes the recorded
-funding history using its original availability times. Existing campaign inputs
-remain supported.
-
-For Robinhood turnover, use `--turnover-venue lighter_robinhood` and explicit
-`--turnover-fees-bps MAKER TAKER`. Keep the paired `BTC-lighter-lighter_robinhood.config.json`
-or `ETH-lighter-lighter_robinhood.config.json` alongside its corresponding
-`.ndjson.zst` tape. Its hash must match the compiler provenance, and its
-Core native market ID must match the baseline profile. Robinhood public
-prints use the target profile's own native market ID, never the Core ID.
-The current runner assumes 300 ms target cancel/Taker delay plus transport;
-domain-specific fees, latency, collateral and reward eligibility remain
-qualification requirements. This offline addition does not change an
-already frozen replay job. See the
-[current research checkpoint](archive/RESEARCH_PROGRESS_2026_11_14.md).
+The historical 2026-11-14 ten-hour campaign runners
+(`replay_ten_hour_scenarios.py`, `replay_ten_hour_arbitrage.py`, and
+`replay_funding_campaign.py`) were retired in Git history (see the
+[historical research checkpoint](archive/RESEARCH_PROGRESS_2026_11_14.md) and
+[timing admission and its limits](TEN_HOUR_RESEARCH.md#independent-scheduling-and-input-admission)).
+Active archive/lakehouse workflows use `scripts/archive_public_capture.py`,
+`scripts/quant_lakehouse.py`, and `scripts/compact_replay_inputs.py`, while the
+Rust replay engines remain behind `--features research-replay`.
 
 ## Compact rebuilt inputs
 

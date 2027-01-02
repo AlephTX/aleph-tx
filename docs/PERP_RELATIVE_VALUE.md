@@ -353,16 +353,10 @@ residual are reported independently. The maker study uses windows between
 settlements. A separate carry run consumes verified payment events for
 any position held across the settlement boundary.
 
-Run the study with a directory of paired `.ndjson.zst` captures, the
-archived public market terms and UTC hour boundaries in milliseconds.
-
-```sh
-python3 scripts/replay_maker_first_campaign.py target/release/cross_venue \
-  "$campaign" "$compiled" "$market_terms" "$study/maker-first" \
-  --begin-ms "$begin" --holdout-ms "$holdout" --end-ms "$end"
-PYTHONPATH=scripts python3 scripts/archive/replay_witnessed_carry.py target/release/cross_venue \
-  "$campaign" "$compiled" "$study/carry" --start-ms "$begin" --end-ms "$end"
-```
+The historical campaign drivers (`replay_maker_first_campaign.py` and
+`replay_witnessed_carry.py`) were retired in Git history; active offline
+orchestration uses `target/release/cross_venue` (`--features research-replay`)
+and `scripts/quant_research_runner.py`.
 
 The funding run projects each leg from three prior published hourly rates
 as available at the decision time. It accounts for signed cash using
@@ -626,29 +620,11 @@ $4.00 and ETH's lost $4.95. No simulated rewards offset those costs.
 
 ### Reproduce
 
-Run on the campaign host with Python 3.11 or newer, `gzip` and `zstd`.
-The campaign directory contains `campaign.json`, public archives in
-`history/` and the sealed inputs under `results/final/`. Use the full
-recorded code identity, including the research overlay hash when applicable.
-
-```sh
-cargo build --locked --release --features research-replay --bin cross_venue --bin maker_replay
-campaign="$HOME/aleph-tx-research/2026-11-12-20h-full"
-terms="$campaign/results/production-study-2effb88e8816/public-market-terms.json"
-study=$(mktemp -d "$campaign/results/replay-XXXXXXXX")
-revision=$(git rev-parse HEAD)
-python3 scripts/replay_maker_campaign.py "$campaign" target/release/maker_replay \
-  config.example.toml "$study/maker" --revision "$revision"
-python3 scripts/replay_pair_campaign.py "$campaign" "$terms" target/release/cross_venue \
-  "$study/pair" --revision "$revision"
-python3 scripts/replay_pair_campaign.py "$campaign" "$terms" target/release/cross_venue \
-  "$study/equity" --revision "$revision" --equity-template examples/nvda_capture.json
-python3 scripts/replay_funding_campaign.py "$campaign" "$terms" "$study/funding.json"
-python3 scripts/replay_funding_campaign.py "$campaign" "$terms" "$study/carry" \
-  --engine target/release/cross_venue --equity-results "$study/equity" --revision "$revision"
-```
-
-The archived aggregate report checksums are SHA-256.
+The 2026-11-12 Python campaign wrappers (`replay_maker_campaign.py`,
+`replay_pair_campaign.py`, `replay_funding_campaign.py`) were retired in Git
+history. The underlying Rust replay engines remain buildable via
+`cargo build --locked --release --features research-replay --bin cross_venue --bin maker_replay`,
+and the archived aggregate report checksums remain anchored below (SHA-256).
 
 | Report | SHA-256 |
 | --- | --- |
@@ -937,20 +913,9 @@ needs qualified market terms and public prints for a maker comparison.
 
 The study directory on Oasis contains the compiled tapes, frozen per-run
 configs, reports and binary identities. Its comparison tape is under the
-earlier `passive-offset-56c7dc666408/compiled` directory. Run the study with
-Python 3.11 or newer and `zstd`.
-
-```sh
-cargo build --locked --release --features research-replay --bin cross_venue --bin maker_replay
-quality="$HOME/aleph-tx-research/2026-11-12-quality-15gb"
-parent="$HOME/aleph-tx-research/2026-11-12-20h-full/results/production-study-2effb88e8816"
-study="$parent/adaptive-strategy-07480bdf7830"
-result=$(mktemp -d "$parent/replay-XXXXXXXX")
-python3 scripts/replay_strategy_campaign.py "$quality" "$study/market-terms.json" \
-  "$parent/passive-offset-56c7dc666408/compiled" "$study/compiled" \
-  target/release/cross_venue target/release/maker_replay config.example.toml "$result/strategy" \
-  --begin-ms 1794531600000 --holdout-ms 1794542400000 --end-ms 1794549000000
-```
+earlier `passive-offset-56c7dc666408/compiled` directory. The historical
+Python driver `replay_strategy_campaign.py` was retired in Git history; the
+underlying Rust binaries remain buildable with `--features research-replay`.
 
 The archived aggregate report checksums are SHA-256.
 
@@ -1053,22 +1018,10 @@ no priced entry edge, and the daily return floor did not bind.
 
 ### Reproduce
 
-Build `cross_venue` and `maker_replay` with `--features research-replay`.
-On Oasis, use the prior study's sealed inputs and the current binary.
-
-```sh
-quality="$HOME/aleph-tx-research/2026-11-12-quality-15gb"
-parent="$HOME/aleph-tx-research/2026-11-12-20h-full/results/production-study-2effb88e8816"
-result=$(mktemp -d "$parent/replay-XXXXXXXX")
-PYTHONPATH=scripts python3 scripts/archive/replay_execution_policies.py "$parent/adaptive-strategy-07480bdf7830/study" \
-  "$quality" config.example.toml target/release/cross_venue target/release/maker_replay "$result/policies"
-PYTHONPATH=scripts python3 scripts/archive/replay_witnessed_carry.py target/release/cross_venue "$quality" \
-  "$parent/maker-first-62e4ba4eadda/compiled" "$result/carry" \
-  --start-ms 1794510000000 --end-ms 1794531600000 \
-  --credit-half-life-ms 3600000 --min-net-return-bps-per-day 0.5
-```
-
-The Oasis aggregate reports are identified by SHA-256.
+The underlying `cross_venue` and `maker_replay` engines remain buildable with
+`--features research-replay`. Both historical Python wrappers
+(`replay_execution_policies.py` and `replay_witnessed_carry.py`) were retired
+in Git history; the Oasis aggregate reports remain identified by SHA-256 below.
 
 | Report | SHA-256 |
 | --- | --- |
@@ -1215,13 +1168,9 @@ maker quote could still fill. The pilot verifies the data and
 execution path. The 48-hour campaign and fresh-session economic
 validation are in progress.
 
-```sh
-cargo build --locked --release --features research-replay --bin maker_replay --bin cross_venue
-PYTHONPATH=scripts python3 scripts/archive/replay_maker_attribution.py target/release/maker_replay \
-  "$maker_inputs" "$output/eth-attribution" "$eth_profile_1" "$eth_profile_2"
-python3 scripts/replay_extended_lighter.py target/release/cross_venue \
-  "$sealed_shard" "$metadata_directory" "$output/extended-btc" --symbol BTC
-```
+*(The historical Python wrappers `replay_maker_attribution.py` and
+`replay_extended_lighter.py` were retired in Git history; the `maker_replay`
+and `cross_venue` engines remain behind `--features research-replay`.)*
 
 | Oasis aggregate report | SHA-256 |
 | --- | --- |
@@ -1498,7 +1447,7 @@ version separately. Histograms summarize post-fill price changes at
 their reported horizons. Record label counts and sparse or unpriced
 bins alongside a fit.
 [Telemetry implementation](../src/strategy/inventory_neutral_mm/replay/recorded/calibration.rs) ·
-[Calibration extractor](../scripts/extract_mm_calibration_inputs.py)
+Calibration extractor (`extract_mm_calibration_inputs.py`, retired in Git history)
 
 ### Opening hedge markouts in maker-first paper replay
 
@@ -1527,7 +1476,7 @@ The ablation generator's version 2 manifest hashes every byte of each
 saved configuration, including the trailing newline. Version 1 hashed
 the canonical JSON before writing the newline. Preserve the original
 manifest next to an independent file-byte digest when auditing an older
-registration. [Configuration generator](../scripts/build_preregistered_ablation_arms.py)
+registration. Configuration generator (`build_preregistered_ablation_arms.py`, retired in Git history).
 
 ### Recorded maker pricing constraints
 
@@ -1565,9 +1514,10 @@ cash. This diagnostic cannot establish profitability or authorize live changes.
 
 Tokyo W08–W16 sources remain `selection_dev`. Only configurations with valid
 pre-start freeze evidence qualify as **preregistered forward windows**. That
-does not certify untouched holdout custody. The legacy-named
-`scripts/archive/freeze_sprint9_w08_holdout_manifest.py` now emits `sprint9_forward_manifest.v2`
-with hash-bound `evidence_class`, `source_role`, and `untouched_holdout: false`.
+does not certify untouched holdout custody. The retired
+`freeze_sprint9_w08_holdout_manifest.py` (archived in Git history) emitted
+`sprint9_forward_manifest.v2` with hash-bound `evidence_class`, `source_role`,
+and `untouched_holdout: false`.
 Its time and probability gates remain enforced. Do not regenerate or rewrite
 existing v1 manifests, relabel source archives, backdate freezes, or apply new
 parameters to windows whose results have already been inspected.
@@ -1622,23 +1572,16 @@ must not change any existing report field. See the
 
 ### Frozen short-horizon forecast audit
 
-`scripts/archive/causal_book_forecast.py` is an offline public-book audit. It does not
-change maker quotes, orders, capital, or any strategy profile. It tests one fixed
-two-feature ridge model against zero drift, the training mean, and unscaled touch
-microprice. Features are touch microprice displacement and the preceding one-second
-midpoint return. Training-only centering/scaling and coefficients are written to
-an immutable model artifact before validation scoring and later-window reads.
+The retired `causal_book_forecast.py` (archived in Git history; see
+[short-horizon forecast audit](archive/SHORT_HORIZON_FORECAST_AUDIT_2026_11_20.md))
+was an offline public-book audit. It did not change maker quotes, orders,
+capital, or any strategy profile. It tested one fixed two-feature ridge model
+against zero drift, the training mean, and unscaled touch microprice. Features
+were touch microprice displacement and the preceding one-second midpoint return.
+Training-only centering/scaling and coefficients were written to an immutable
+model artifact before validation scoring and later-window reads.
 
-Use a copied, hash-frozen design and the original public configuration directory:
-
-```bash
-python3 scripts/archive/causal_book_forecast.py \
-  --design /path/to/research/design.json \
-  --config-root /path/to/original/configs \
-  --output /path/to/new/forecast-results
-```
-
-The matching `design.freeze.json` must sit beside the design. This first protocol
+The matching `design.freeze.json` sat beside the copied, hash-frozen design. This first protocol
 uses the registered 19 ten-hour histories: two May BTC/ETH windows have six-hour
 training and four-hour validation partitions; other May windows are regression,
 and the 15 later histories remain selection data. The short partitions validate
@@ -1698,19 +1641,11 @@ limitations are in [the paired cash exit audit](archive/PAIRED_CASH_EXIT_AUDIT_2
 
 ### Sealed public trade delivery lineage
 
-Use the existing `replay_trade_preflight.py` before a new offline policy matrix.
-To explain its timing failures against a signed Lighter public archive, run:
-
-```bash
-PYTHONPATH=scripts python3 scripts/archive/audit_replay_trade_delivery.py \
-  /absolute/frozen-config.json /absolute/frozen-tape.jsonl \
-  /absolute/sealed-public-archive lighter_robinhood 1 1 \
-  /absolute/new-clock-link.json
-```
-
-The arguments after the archive are venue domain, native market ID and replay
-leg index. Resolve market IDs for that domain; the example uses RH native ID 1
-and leg 1. Every selected trade must match the frozen projection in all fields.
+The historical `replay_trade_preflight.py` and `audit_replay_trade_delivery.py`
+wrappers were retired in Git history (see
+[trade delivery clock lineage](archive/TRADE_DELIVERY_CLOCK_LINEAGE_2026_11_20.md);
+active preflight uses `target/release/cross_venue maker-first-preflight`).
+Every selected trade in those audits had to match the frozen projection in all fields.
 The read-only report keeps preflight and original clock-bound failures, alongside
 execution, local receipt, processing and millisecond-rounding components. Missing
 execution metadata stays unknown. Snapshots, duplicates and conflicting metadata

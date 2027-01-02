@@ -228,10 +228,9 @@ started/completed cohorts and realized cash PnL by originating posture in
 ```sh
 cargo build --locked --release --features research-replay \
   --bin cross_venue --bin maker_replay
-PYTHONPATH=scripts python3 scripts/archive/replay_turnover_postures.py \
-  target/release/cross_venue /path/to/sealed-capture.ndjson.zst \
-  /path/to/metadata-000 /path/to/new-study --symbol BTC
 ```
+
+*(The historical Python grid wrapper `replay_turnover_postures.py` was retired in Git history; the underlying Rust `cross_venue` and `maker_replay` engines remain behind `--features research-replay`.)*
 
 The fixed initial grid uses three postures, $50/$100 target order sizes and
 0/4 bps projected-cost allowances. Each arm receives its own turnover,
