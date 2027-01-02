@@ -340,7 +340,7 @@ async fn shadow_tick_enforces_venue_leverage_margin_util_cooldown_and_retry_back
 
     // 3. Venue 429 cooldown on Bulk => Slot 0 blocked with venue_cooldown.
     telemetry.record_venue_account(VenueKind::Bulk.as_str(), &acct(500.0, 500.0, T0));
-    telemetry.record_venue_error(VenueKind::Bulk.as_str(), true, T0);
+    telemetry.record_venue_error(VenueKind::Bulk.as_str(), true, true, T0);
     let out3 = step_portfolio_shadow_tick(
         &mut coords,
         &pass,

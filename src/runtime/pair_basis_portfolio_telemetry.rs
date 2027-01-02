@@ -220,6 +220,8 @@ pub(super) struct PortfolioTelemetry {
     venue_intra_margin_consumed: BTreeMap<&'static str, f64>,
     slot_intra_margin_consumed: BTreeMap<(String, &'static str), f64>,
     venue_cooldowns: BTreeMap<&'static str, (u32, u64)>,
+    venue_shutdown_fence_until: [u64; super::slot_caps::VENUE_SLOT_CAP_LEN],
+    use_shared_rest_load: bool,
     session_start_equity: f64,
     daily_loss: Option<DailyLossSnapshot>,
     portfolio_halted: bool,
@@ -229,7 +231,11 @@ pub(super) struct PortfolioTelemetry {
 impl PortfolioTelemetry {
     #[cfg(test)]
     pub(super) fn from_env(_portfolio: &str, _start_ms: u64) -> Self {
-        Self::with_sink(None)
+        let mut tel = Self::with_sink(None);
+        // Isolate unit-test telemetry instances from the process-global `rest_load` static
+        // so parallel tests using synthetic timestamps never cross-contaminate each other.
+        tel.use_shared_rest_load = false;
+        tel
     }
 
     pub(super) fn prepare_from_slots<P: VenuePort, H: VenuePort>(
@@ -315,6 +321,8 @@ impl PortfolioTelemetry {
             venue_intra_margin_consumed: BTreeMap::new(),
             slot_intra_margin_consumed: BTreeMap::new(),
             venue_cooldowns: BTreeMap::new(),
+            venue_shutdown_fence_until: [0; super::slot_caps::VENUE_SLOT_CAP_LEN],
+            use_shared_rest_load: true,
             session_start_equity: 0.0,
             daily_loss: None,
             portfolio_halted: false,
@@ -340,7 +348,8 @@ impl PortfolioTelemetry {
         now_ms: u64,
     ) -> u64 {
         let lower = err_str.to_ascii_lowercase();
-        let outage = looks_like_transient_outage(&lower);
+        let rate_limited = looks_like_rate_limit(err_str);
+        let outage = rate_limited || looks_like_transient_outage(&lower);
         let p_hit = lower.contains(p_venue) || lower.contains("primary");
         let h_hit = lower.contains(h_venue) || lower.contains("hedge");
         let targets: &[&'static str] = match (p_hit, h_hit) {
@@ -350,7 +359,7 @@ impl PortfolioTelemetry {
         };
         targets
             .iter()
-            .map(|&v| self.record_venue_error(v, outage, now_ms))
+            .map(|&v| self.record_venue_error(v, outage, rate_limited, now_ms))
             .max()
             .unwrap_or_default()
     }
@@ -359,18 +368,46 @@ impl PortfolioTelemetry {
         &mut self,
         venue: &'static str,
         outage: bool,
+        rate_limited: bool,
         now_ms: u64,
     ) -> u64 {
         let entry = self.venue_cooldowns.entry(venue).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(1);
-        let bo = if outage {
+        let bo = if outage || rate_limited {
             outage_backoff_ms(entry.0)
         } else {
             transient_error_backoff_ms(entry.0, false)
         };
         entry.1 = entry.1.max(now_ms.saturating_add(bo));
-        crate::order_budget::rest_load::record_venue_cooldown_by_name(venue, entry.1);
+        // Only genuine HTTP 429 / WAF rate-limit errors arm the shared IP-pool cooldown and
+        // shutdown fence. Non-429 5xx/timeouts and local lineage/validation errors stay in
+        // local retry backoff so they never skip cancel/flatten on unrelated sibling slots.
+        if rate_limited {
+            if let Some(idx) = super::slot_caps::venue_index_from_str(venue) {
+                self.venue_shutdown_fence_until[idx] =
+                    self.venue_shutdown_fence_until[idx].max(entry.1);
+            }
+            if self.use_shared_rest_load {
+                crate::order_budget::rest_load::record_venue_cooldown_by_name(venue, entry.1);
+            }
+        }
         bo
+    }
+
+    /// True iff `venue` currently has an active 429/rate-limit fence (local or shared IP ring)
+    /// that must be honored by [`super::reconcile::shutdown_and_verify_portfolio_observed`].
+    pub(super) fn venue_shutdown_fenced(
+        &self,
+        venue: crate::runtime::venue_port::VenueKind,
+        now_ms: u64,
+    ) -> bool {
+        let local = now_ms < self.venue_shutdown_fence_until[super::slot_caps::venue_index(venue)];
+        local
+            || (self.use_shared_rest_load
+                && now_ms
+                    < crate::order_budget::rest_load::shared_venue_cooldown_until_ms(
+                        venue.as_str(),
+                    ))
     }
 
     pub(super) fn record_venue_healthy(&mut self, venue: &'static str, now_ms: u64) {
@@ -386,7 +423,9 @@ impl PortfolioTelemetry {
             .venue_cooldowns
             .get(venue)
             .is_some_and(|&(_, until)| now_ms < until);
-        local || now_ms < crate::order_budget::rest_load::shared_venue_cooldown_until_ms(venue)
+        local
+            || (self.use_shared_rest_load
+                && now_ms < crate::order_budget::rest_load::shared_venue_cooldown_until_ms(venue))
     }
 
     /// A pending slot may retry only after both venues cool down. The earliest

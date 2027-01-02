@@ -26,7 +26,9 @@ pub(crate) use fx::{resolve_fx_with_bounds, scale_book_prices_sided};
 pub(crate) mod ids;
 #[path = "pair_basis_leg2_guard.rs"]
 mod leg2_guard;
+#[cfg(test)]
 pub(crate) use leg2_guard::preview_kalman_entry_allowed;
+pub(crate) use leg2_guard::preview_kalman_entry_allowed_for_books;
 pub use leg2_guard::{
     Leg2LiquidityGuardConfig, Leg2LiquidityGuardOverride, PassiveExitFeeScaledIocConfig,
 };
@@ -45,6 +47,9 @@ mod fx_exit_tests;
 #[cfg(test)]
 #[path = "pair_basis_m49_tests.rs"]
 mod m49_tests;
+#[cfg(test)]
+#[path = "pair_basis_m50_tests.rs"]
+mod m50_tests;
 #[cfg(test)]
 #[path = "pair_basis_prelaunch_tests.rs"]
 mod prelaunch_tests;
@@ -218,6 +223,14 @@ pub struct PairBasisConfig {
     /// emergency `slippage_bps` (`None` preserves legacy full-`slippage_bps` wire bounding).
     #[serde(default)]
     pub leg2_entry_slip_reserve_bps: Option<f64>,
+    /// Optional post-Leg-1 net round-trip floor (bps, `[-50, 50]`) used ONLY when repricing
+    /// sequential Leg-2 after Leg-1 has already filled (`None` inherits pre-Leg-1 entry floor).
+    #[serde(default)]
+    pub post_leg1_min_roundtrip_net_bps: Option<f64>,
+    /// Optional multiplier (`[1.0, 20.0]`) on `max(primary, hedge).min_order_notional_usd` below
+    /// which passive `PostOnly` exits are bypassed for IOC to prevent sub-minimum partial stubs.
+    #[serde(default)]
+    pub passive_exit_min_notional_mult: Option<f64>,
     /// Optional resting wait window (ms) for Exit-Only `PostOnly` Leg-1 orders (`0` disables).
     #[serde(default)]
     pub passive_exit_wait_ms: u64,
@@ -392,6 +405,18 @@ impl PairBasisConfig {
                 "leg2_entry_slip_reserve_bps must be finite and in [0, max_effective_slippage_bps]"
             );
         }
+        if let Some(post_floor_bps) = self.post_leg1_min_roundtrip_net_bps {
+            ensure!(
+                post_floor_bps.is_finite() && (-50.0..=50.0).contains(&post_floor_bps),
+                "post_leg1_min_roundtrip_net_bps must be finite and in [-50, 50]"
+            );
+        }
+        if let Some(mult) = self.passive_exit_min_notional_mult {
+            ensure!(
+                mult.is_finite() && (1.0..=20.0).contains(&mult),
+                "passive_exit_min_notional_mult must be finite and in [1.0, 20.0]"
+            );
+        }
         ensure!(
             self.passive_exit_wait_ms <= 60_000,
             "passive_exit_wait_ms must be <= 60_000 ms"
@@ -421,15 +446,19 @@ impl PairBasisConfig {
         if let Some(fee_cfg) = self.passive_exit_rth_fee_scaled_ioc {
             fee_cfg.validate()?;
         }
+        let min_reachable_exit_bp = match self.session_bands {
+            Some(b) if b.enabled => b.us_rth.exit_bp.min(b.non_rth.exit_bp),
+            _ => self.exit_bp,
+        };
         match (self.exit_taper_start_ms, self.exit_taper_floor_bp) {
             (Some(start_ms), Some(floor_bp)) => {
                 ensure!(
-                    start_ms < self.max_hold_ms,
-                    "exit_taper_start_ms must be < max_hold_ms"
+                    start_ms < self.effective_max_hold_ms(),
+                    "exit_taper_start_ms must be < effective_max_hold_ms"
                 );
                 ensure!(
-                    floor_bp.is_finite() && (-100.0..=self.exit_bp).contains(&floor_bp),
-                    "exit_taper_floor_bp must be finite and in [-100, exit_bp]"
+                    floor_bp.is_finite() && (-100.0..=min_reachable_exit_bp).contains(&floor_bp),
+                    "exit_taper_floor_bp must be finite and in [-100, min_reachable_exit_bp]"
                 );
             }
             (None, None) => {}
@@ -439,8 +468,9 @@ impl PairBasisConfig {
         }
         if let Some(min_timeout_bp) = self.timeout_exit_min_edge_bp {
             ensure!(
-                min_timeout_bp.is_finite() && (-100.0..=self.exit_bp).contains(&min_timeout_bp),
-                "timeout_exit_min_edge_bp must be finite and in [-100, exit_bp]"
+                min_timeout_bp.is_finite()
+                    && (-100.0..=min_reachable_exit_bp).contains(&min_timeout_bp),
+                "timeout_exit_min_edge_bp must be finite and in [-100, min_reachable_exit_bp]"
             );
         }
         if let Some(imr) = self.base_imr_fraction {

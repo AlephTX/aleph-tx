@@ -384,6 +384,7 @@ fn fixture_port(
         shm: None,
         max_shm_age_ms: 0,
         meta: super::super::meta::VenueMetaHandle::empty(&coin, "hyperliquid:test"),
+        last_submit_ack_rtt_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
     }
 }
 

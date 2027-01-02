@@ -16,13 +16,15 @@ struct EntryFactors {
 }
 
 impl EntryFactors {
-    fn from_params(
+    fn from_floor(
         cfg: &PairBasisConfig,
         direction_primary_buy: bool,
         primary_price_scale: Decimal,
+        floor_bps: f64,
+        clamp_non_negative_gross: bool,
     ) -> Option<Self> {
         let fx = primary_price_scale;
-        let floor = Decimal::from_f64(cfg.leg1_edge_bounded_min_net_bps?)?;
+        let floor = Decimal::from_f64(floor_bps)?;
         let primary = Decimal::from_f64(cfg.primary.taker_fee_bps)?;
         let hedge = Decimal::from_f64(cfg.hedge.taker_fee_bps)?;
         if fx <= Decimal::ZERO || primary.is_sign_negative() || hedge.is_sign_negative() {
@@ -34,14 +36,48 @@ impl EntryFactors {
             (hedge, primary, Decimal::ONE, fx)
         };
         let sell = BPS.checked_sub(sell_fee.checked_mul(Decimal::TWO)?)?;
-        // Preserve the old non-negative gross hurdle even if the configured floor is negative.
-        let buy = BPS
+        let mut buy = BPS
             .checked_add(buy_fee.checked_mul(Decimal::TWO)?)?
-            .checked_add(floor)?
-            .max(sell);
+            .checked_add(floor)?;
+        if clamp_non_negative_gross {
+            // Preserve the old non-negative gross hurdle even if the configured floor is negative.
+            buy = buy.max(sell);
+        }
         let buy = buy.checked_mul(buy_fx)?;
         let sell = sell.checked_mul(sell_fx)?;
         (buy > Decimal::ZERO && sell > Decimal::ZERO).then_some(Self { buy, sell })
+    }
+
+    fn from_params(
+        cfg: &PairBasisConfig,
+        direction_primary_buy: bool,
+        primary_price_scale: Decimal,
+    ) -> Option<Self> {
+        Self::from_floor(
+            cfg,
+            direction_primary_buy,
+            primary_price_scale,
+            cfg.leg1_edge_bounded_min_net_bps?,
+            true,
+        )
+    }
+
+    fn from_post_leg1(
+        cfg: &PairBasisConfig,
+        direction_primary_buy: bool,
+        primary_price_scale: Decimal,
+    ) -> Option<Self> {
+        if let Some(floor_bps) = cfg.post_leg1_min_roundtrip_net_bps {
+            Self::from_floor(
+                cfg,
+                direction_primary_buy,
+                primary_price_scale,
+                floor_bps,
+                false,
+            )
+        } else {
+            Self::from_params(cfg, direction_primary_buy, primary_price_scale)
+        }
     }
 
     fn new(cfg: &PairBasisConfig, ctx: PairLimitContext<'_>) -> Option<Self> {
@@ -313,20 +349,11 @@ impl PairBasisConfig {
         q
     }
 
-    /// Worst Leg-2 native price still satisfying `leg1_edge_bounded_min_net_bps` given a realized
-    /// Leg-1 native fill price (`leg1_fill_px`). Returns `None` if unbounded, invalid, or overflow.
-    pub(super) fn entry_leg2_adverse_bound(
-        &self,
-        first_leg: LegRole,
+    fn leg2_adverse_bound_with_factors(
+        factors: EntryFactors,
         first_buy: bool,
-        primary_price_scale: Decimal,
         leg1_fill_px: Decimal,
     ) -> Option<Decimal> {
-        if leg1_fill_px <= Decimal::ZERO {
-            return None;
-        }
-        let direction_primary_buy = (first_leg == LegRole::Primary) == first_buy;
-        let factors = EntryFactors::from_params(self, direction_primary_buy, primary_price_scale)?;
         let second_buy = !first_buy;
         // Require `sell_px * factors.sell >= buy_px * factors.buy`:
         // - If `second_buy` (`first_buy == false`): `second_px <= leg1_fill_px * sell / buy`
@@ -352,9 +379,27 @@ impl PairBasisConfig {
         (bound > Decimal::ZERO && factors.covers(first_buy, leg1_fill_px, bound)?).then_some(bound)
     }
 
-    /// Verify that a quantized Leg-2 wire price still satisfies `leg1_edge_bounded_min_net_bps`
-    /// against `leg1_fill_px`.
-    pub(super) fn entry_limits_cover_floor(
+    /// Worst Leg-2 native price still satisfying `post_leg1_min_roundtrip_net_bps` (when set,
+    /// allowing negative rescue floors to prevent costly orphan unwinds) or inheriting
+    /// `leg1_edge_bounded_min_net_bps` otherwise.
+    pub(super) fn post_leg1_adverse_bound(
+        &self,
+        first_leg: LegRole,
+        first_buy: bool,
+        primary_price_scale: Decimal,
+        leg1_fill_px: Decimal,
+    ) -> Option<Decimal> {
+        if leg1_fill_px <= Decimal::ZERO {
+            return None;
+        }
+        let direction_primary_buy = (first_leg == LegRole::Primary) == first_buy;
+        let factors =
+            EntryFactors::from_post_leg1(self, direction_primary_buy, primary_price_scale)?;
+        Self::leg2_adverse_bound_with_factors(factors, first_buy, leg1_fill_px)
+    }
+
+    /// Verify that a quantized Leg-2 wire price still satisfies the active post-Leg-1 floor.
+    pub(super) fn post_leg1_limits_cover_floor(
         &self,
         first_leg: LegRole,
         first_buy: bool,
@@ -366,7 +411,94 @@ impl PairBasisConfig {
             return None;
         }
         let direction_primary_buy = (first_leg == LegRole::Primary) == first_buy;
-        let factors = EntryFactors::from_params(self, direction_primary_buy, primary_price_scale)?;
+        let factors =
+            EntryFactors::from_post_leg1(self, direction_primary_buy, primary_price_scale)?;
         factors.covers(first_buy, leg1_fill_px, second_wire_px)
+    }
+
+    /// Pure post-Leg-1 price selection for Attempt #1 of entry Leg-2 fast repricing.
+    /// Quantizes `adverse_cap` / `edge_cap` via `quantize` BEFORE testing `touch_inside` so a
+    /// `live_touch` sitting inside `(floor_tick(cap), cap]` clamps cleanly onto the floor-preserving
+    /// tick instead of falling back to a wider stale `second_px`.
+    /// Returns `(cand_px, check_caps, allow_non_marketable_cap_clamp, fill_for_floor)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_post_leg1_leg2_price(
+        &self,
+        first_leg: LegRole,
+        first_buy: bool,
+        second_buy: bool,
+        second_px: Decimal,
+        second_book: &NormalizedLegBook,
+        live_touch: Decimal,
+        fresh_slip_px: Decimal,
+        leg1_fill_px: Option<Decimal>,
+        eff_scale: Decimal,
+        fx_trusted: bool,
+        quantize: impl Fn(Decimal) -> Option<Decimal>,
+    ) -> Option<(Decimal, bool, bool, Option<Decimal>)> {
+        let favorable = tighter(second_buy, fresh_slip_px, second_px) == fresh_slip_px;
+        let has_post_floor = self.post_leg1_min_roundtrip_net_bps.is_some();
+        if favorable {
+            if has_post_floor
+                && fx_trusted
+                && let Some(fill1) = leg1_fill_px.filter(|p| *p > Decimal::ZERO)
+                && let Some(raw_edge_cap) =
+                    self.post_leg1_adverse_bound(first_leg, first_buy, eff_scale, fill1)
+            {
+                let edge_cap = quantize(raw_edge_cap)?;
+                if tighter(second_buy, edge_cap, raw_edge_cap) != edge_cap {
+                    return None;
+                }
+                let tightened = tighter(second_buy, fresh_slip_px, edge_cap);
+                let touch_ok = tighter(second_buy, live_touch, edge_cap) == live_touch;
+                return Some((tightened, true, !touch_ok, Some(fill1)));
+            }
+            return Some((fresh_slip_px, false, false, None));
+        }
+        if !fx_trusted {
+            return None;
+        }
+        let unwind_cap = super::protective_unwind_price(
+            second_book,
+            second_buy,
+            self.orphan_unwind_slippage_bps,
+        )
+        .ok()?;
+        let has_floor = has_post_floor || self.leg1_edge_bounded_min_net_bps.is_some();
+        let (raw_adverse_cap, fill_for_floor) = if has_floor {
+            let fill1 = leg1_fill_px.filter(|p| *p > Decimal::ZERO)?;
+            let edge_cap = self.post_leg1_adverse_bound(first_leg, first_buy, eff_scale, fill1)?;
+            (tighter(second_buy, unwind_cap, edge_cap), Some(fill1))
+        } else {
+            (unwind_cap, None)
+        };
+        let adverse_cap = quantize(raw_adverse_cap)?;
+        if tighter(second_buy, adverse_cap, raw_adverse_cap) != adverse_cap {
+            return None;
+        }
+        let touch_inside = tighter(second_buy, live_touch, adverse_cap) == live_touch;
+        if !touch_inside {
+            return has_post_floor.then_some((adverse_cap, true, true, fill_for_floor));
+        }
+        let clamped = tighter(second_buy, fresh_slip_px, adverse_cap);
+        Some((clamped, true, false, fill_for_floor))
+    }
+
+    /// Worst Leg-2 native price still satisfying `leg1_edge_bounded_min_net_bps` given a realized
+    /// Leg-1 native fill price (`leg1_fill_px`). Returns `None` if unbounded, invalid, or overflow.
+    #[cfg(test)]
+    pub(super) fn entry_leg2_adverse_bound(
+        &self,
+        first_leg: LegRole,
+        first_buy: bool,
+        primary_price_scale: Decimal,
+        leg1_fill_px: Decimal,
+    ) -> Option<Decimal> {
+        if leg1_fill_px <= Decimal::ZERO {
+            return None;
+        }
+        let direction_primary_buy = (first_leg == LegRole::Primary) == first_buy;
+        let factors = EntryFactors::from_params(self, direction_primary_buy, primary_price_scale)?;
+        Self::leg2_adverse_bound_with_factors(factors, first_buy, leg1_fill_px)
     }
 }

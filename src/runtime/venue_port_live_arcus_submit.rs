@@ -111,10 +111,13 @@ impl ArcusLivePort {
         let submit_started = std::time::Instant::now();
         let place_res = trading.submit_limit(prepared).await;
         if place_res.is_ok() {
-            let ack_ms = submit_started
-                .elapsed()
-                .as_millis()
-                .min(u64::MAX as u128 - 1) as u64;
+            let elapsed = submit_started.elapsed();
+            let raw_ms = elapsed.as_millis().min(u64::MAX as u128 - 1) as u64;
+            let ack_ms = if elapsed.as_nanos() > 0 {
+                raw_ms.max(1)
+            } else {
+                0
+            };
             self.last_submit_ack_rtt_ms
                 .store(ack_ms, std::sync::atomic::Ordering::Release);
         }
@@ -190,3 +193,7 @@ impl ArcusLivePort {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "venue_port_live_arcus_m50_tests.rs"]
+mod m50_tests;

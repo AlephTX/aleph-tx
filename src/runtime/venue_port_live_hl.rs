@@ -237,6 +237,7 @@ pub struct HyperliquidLivePort {
     shm: Option<ShmBookPort>,
     max_shm_age_ms: u64,
     meta: super::meta::VenueMetaHandle,
+    last_submit_ack_rtt_ms: std::sync::atomic::AtomicU64,
 }
 
 impl HyperliquidLivePort {
@@ -408,6 +409,7 @@ impl HyperliquidLivePort {
             shm,
             max_shm_age_ms,
             meta,
+            last_submit_ack_rtt_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
         })
     }
 
@@ -575,6 +577,9 @@ impl VenuePort for HyperliquidLivePort {
             ..req.clone()
         };
         before_send(&actual, Some(self.market.asset_id))?;
+        self.last_submit_ack_rtt_ms
+            .store(u64::MAX, std::sync::atomic::Ordering::Release);
+        let submit_started = Instant::now();
         let dispatch_res = submit_hl_orders_ws_or_rest(
             self.ws_exec.as_ref(),
             trading,
@@ -583,6 +588,17 @@ impl VenuePort for HyperliquidLivePort {
             Some(&SystemClock),
         )
         .await;
+        if dispatch_res.is_ok() {
+            let elapsed = submit_started.elapsed();
+            let raw_ms = elapsed.as_millis().min(u64::MAX as u128 - 1) as u64;
+            let ack_ms = if elapsed.as_nanos() > 0 {
+                raw_ms.max(1)
+            } else {
+                0
+            };
+            self.last_submit_ack_rtt_ms
+                .store(ack_ms, std::sync::atomic::Ordering::Release);
+        }
         invalidate_hl_account_cache(&self.account_address, &self.dex).await;
         match dispatch_res {
             Ok((statuses, _transport)) => Ok(classify_hl_exec_status_for_tif(
@@ -750,6 +766,13 @@ impl VenuePort for HyperliquidLivePort {
         now_ms: u64,
     ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
         self.meta.try_read_oracle(now_ms)
+    }
+
+    fn last_submit_ack_rtt_ms(&self) -> Option<u64> {
+        let ms = self
+            .last_submit_ack_rtt_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        (ms != u64::MAX).then_some(ms)
     }
 }
 

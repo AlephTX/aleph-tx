@@ -210,12 +210,27 @@ impl TrackedOrderFills {
         );
         self.non_ioc_execution |=
             !fill.role.eq_ignore_ascii_case("taker") || fill.liquidation.is_some();
-        self.inconsistent_close |= fill.position_effect.as_deref().is_some_and(|effect| {
-            !effect.eq_ignore_ascii_case(match side {
+        if let Some(effect) = fill.position_effect.as_deref() {
+            // Fail-closed positive whitelist: reject opposite-side, empty, and unknown qualifiers
+            // even when reduce_only is false.
+            let side_valid = match side {
+                ArcusSide::Buy => {
+                    effect.eq_ignore_ascii_case("OPEN_LONG")
+                        || effect.eq_ignore_ascii_case("CLOSE_SHORT")
+                }
+                ArcusSide::Sell => {
+                    effect.eq_ignore_ascii_case("OPEN_SHORT")
+                        || effect.eq_ignore_ascii_case("CLOSE_LONG")
+                }
+            };
+            if !side_valid {
+                return false;
+            }
+            self.inconsistent_close |= !effect.eq_ignore_ascii_case(match side {
                 ArcusSide::Buy => "CLOSE_SHORT",
                 ArcusSide::Sell => "CLOSE_LONG",
-            })
-        });
+            });
+        }
         let prior = self.worst_price.unwrap_or(fill.price);
         self.worst_price = Some(match side {
             ArcusSide::Buy => prior.max(fill.price),
@@ -336,10 +351,25 @@ impl ArcusPassiveWsLedger {
                 || !compatible(fills.market_id, Some(market))
                 || !compatible(fills.client_id.as_deref(), Some(cid))
         }) {
+            tracing::warn!(
+                market_id = market,
+                order_id = %oid,
+                client_id = %cid,
+                cause = "ws_bind_submission_mismatch",
+                "arcus_lineage_conflict_recorded"
+            );
             self.conflicts.record(market, oid, Some(cid));
         }
         match &s.oid {
             Some(previous) if previous != oid => {
+                tracing::warn!(
+                    market_id = market,
+                    order_id = %oid,
+                    prior_order_id = %previous,
+                    client_id = %cid,
+                    cause = "ws_bind_submission_oid_changed",
+                    "arcus_lineage_conflict_recorded"
+                );
                 self.conflicts.record(market, previous, Some(cid));
                 self.conflicts.record(market, oid, Some(cid));
             }
@@ -411,6 +441,14 @@ impl ArcusPassiveWsLedger {
             .get(oid)
             .is_none_or(|f| f.matches(row.market_id, row.side, Some(cid), Some(row.original_size)));
         if !valid {
+            tracing::warn!(
+                market_id = row.market_id,
+                order_id = %oid,
+                client_id = %cid,
+                status = %row.status,
+                cause = "ws_observe_rest_mismatch",
+                "arcus_lineage_conflict_recorded"
+            );
             self.conflicts.record(row.market_id, oid, Some(cid));
         }
         valid
@@ -468,6 +506,15 @@ impl ArcusPassiveWsLedger {
                 .as_ref()
                 .is_some_and(|s| !compatible(s.terminal, Some(observed)))
         {
+            tracing::warn!(
+                market_id = market,
+                order_id = %oid,
+                client_id = ?cid,
+                order_ok,
+                fills_ok,
+                cause = "ws_confirm_result_mismatch",
+                "arcus_lineage_conflict_recorded"
+            );
             self.conflicts.record(market, oid, cid);
             return false;
         }

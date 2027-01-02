@@ -359,60 +359,26 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .cfg
             .effective_slippage_bps_for_regime(self.cfg.session_regime_at(post_leg1_ms));
         let fresh_slip_px = protective_unwind_price(&cand, second_buy, slip_bps).ok()?;
-        let favorable = if second_buy {
-            fresh_slip_px <= second_px
-        } else {
-            fresh_slip_px >= second_px
-        };
-        let (cand_px, widened, edge_fill_px) = if favorable {
-            (fresh_slip_px, false, None)
-        } else {
-            if !fx_trusted {
-                return None;
-            }
-            let unwind_cap = protective_unwind_price(
-                second_book,
-                second_buy,
-                self.cfg.orphan_unwind_slippage_bps,
-            )
-            .ok()?;
-            let (adverse_cap, fill_for_floor) = if self.cfg.leg1_edge_bounded_min_net_bps.is_some()
-            {
-                let fill1 = leg1_fill_px.filter(|p| *p > Decimal::ZERO)?;
-                let edge_cap = self
-                    .cfg
-                    .entry_leg2_adverse_bound(first_leg, first_buy, eff_scale, fill1)?;
-                let tighter_cap = if second_buy {
-                    unwind_cap.min(edge_cap)
-                } else {
-                    unwind_cap.max(edge_cap)
-                };
-                (tighter_cap, Some(fill1))
-            } else {
-                (unwind_cap, None)
-            };
-            let touch_inside_cap = if second_buy {
-                live_touch <= adverse_cap
-            } else {
-                live_touch >= adverse_cap
-            };
-            if !touch_inside_cap {
-                return None;
-            }
-            let clamped = if second_buy {
-                fresh_slip_px.min(adverse_cap)
-            } else {
-                fresh_slip_px.max(adverse_cap)
-            };
-            (clamped, true, fill_for_floor)
-        };
+        let (cand_px, widened, cap_clamped, edge_fill_px) = self.cfg.resolve_post_leg1_leg2_price(
+            first_leg,
+            first_buy,
+            second_buy,
+            second_px,
+            second_book,
+            live_touch,
+            fresh_slip_px,
+            leg1_fill_px,
+            eff_scale,
+            fx_trusted,
+            |px| self.quantize_leg_limit_price(second_leg, px, second_buy),
+        )?;
         let wire_px = self.quantize_leg_limit_price(second_leg, cand_px, second_buy)?;
         let wire_marketable = if second_buy {
             wire_px >= cand.ask_px
         } else {
             wire_px <= cand.bid_px
         };
-        if !wire_marketable {
+        if !cap_clamped && !wire_marketable {
             return None;
         }
         if widened {
@@ -433,7 +399,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             if let Some(fill1) = edge_fill_px
                 && self
                     .cfg
-                    .entry_limits_cover_floor(first_leg, first_buy, eff_scale, fill1, wire_px)
+                    .post_leg1_limits_cover_floor(first_leg, first_buy, eff_scale, fill1, wire_px)
                     != Some(true)
             {
                 return None;

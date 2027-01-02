@@ -440,8 +440,14 @@ pub async fn run_portfolio_preflight(
             rust_decimal::prelude::ToPrimitive::to_f64(&p_book.mid_px_upper()).unwrap_or(0.0);
         let h_mid =
             rust_decimal::prelude::ToPrimitive::to_f64(&h_book.mid_px_upper()).unwrap_or(0.0);
-        let clip_quant_err =
-            check_slot_clip_quantization(pcfg.clip_usd, p_mid, h_mid, p_port.spec(), h_port.spec());
+        let clip_quant_err = check_slot_clip_quantization_with_slippage(
+            pcfg.clip_usd,
+            p_mid,
+            h_mid,
+            pcfg.max_effective_slippage_bps(),
+            p_port.spec(),
+            h_port.spec(),
+        );
         let ready = p_port.has_signer()
             && h_port.has_signer()
             && p_acct.open_orders_count == 0
@@ -492,10 +498,26 @@ pub async fn run_portfolio_preflight(
 
 /// Verify `clip_usd` quantizes onto the shared step grid above BOTH legs' venue minimums
 /// evaluated at each leg's own live mid price (fails closed on invalid inputs or Decimal overflow).
+#[cfg(test)]
 pub(crate) fn check_slot_clip_quantization(
     clip_usd: f64,
     p_mid_usd: f64,
     h_mid_usd: f64,
+    primary: &crate::runtime::venue_port::VenueMarketSpec,
+    hedge: &crate::runtime::venue_port::VenueMarketSpec,
+) -> Option<String> {
+    check_slot_clip_quantization_with_slippage(clip_usd, p_mid_usd, h_mid_usd, 0.0, primary, hedge)
+}
+
+/// Slippage-aware preflight check matching `BasisCoreEngine`'s worst-case entry sizing:
+/// caps quantity using `max(p_mid, h_mid) * (1 + max_slippage_bps / 10_000)` and verifies
+/// each leg's worst-case sell limit `q * mid * (1 - max_slippage_bps / 10_000)` still clears
+/// `min_order_notional_usd`.
+pub(crate) fn check_slot_clip_quantization_with_slippage(
+    clip_usd: f64,
+    p_mid_usd: f64,
+    h_mid_usd: f64,
+    max_slippage_bps: f64,
     primary: &crate::runtime::venue_port::VenueMarketSpec,
     hedge: &crate::runtime::venue_port::VenueMarketSpec,
 ) -> Option<String> {
@@ -505,11 +527,14 @@ pub(crate) fn check_slot_clip_quantization(
         || p_mid_usd <= 0.0
         || !h_mid_usd.is_finite()
         || h_mid_usd <= 0.0
+        || !max_slippage_bps.is_finite()
+        || !(0.0..10_000.0).contains(&max_slippage_bps)
     {
         return Some("invalid_clip_or_mid_price".to_owned());
     }
-    let ref_mid = p_mid_usd.max(h_mid_usd);
-    let Some(raw_qty) = Decimal::from_f64_retain(clip_usd / ref_mid) else {
+    let slip = max_slippage_bps / 10_000.0;
+    let ref_mid_upper = p_mid_usd.max(h_mid_usd) * (1.0 + slip);
+    let Some(raw_qty) = Decimal::from_f64_retain(clip_usd / ref_mid_upper) else {
         return Some("clip_qty_decimal_overflow".to_owned());
     };
     let Ok(q) = crate::strategy::basis_core::quantize_shared_step_qty(
@@ -520,15 +545,15 @@ pub(crate) fn check_slot_clip_quantization(
         return Some("shared_step_quantization_failed".to_owned());
     };
     let q_f64 = rust_decimal::prelude::ToPrimitive::to_f64(&q).unwrap_or(0.0);
-    let p_ntl = q_f64 * p_mid_usd;
-    let h_ntl = q_f64 * h_mid_usd;
+    let p_ntl = q_f64 * p_mid_usd * (1.0 - slip);
+    let h_ntl = q_f64 * h_mid_usd * (1.0 - slip);
     if q < primary.min_order_size
         || q < hedge.min_order_size
         || p_ntl + 1e-6 < primary.min_order_notional_usd
         || h_ntl + 1e-6 < hedge.min_order_notional_usd
     {
         return Some(format!(
-            "clip_usd={clip_usd:.2} quantizes to qty={q} (p=${p_ntl:.2}/min=${:.2}, h=${h_ntl:.2}/min=${:.2})",
+            "clip_usd={clip_usd:.2} (slip={max_slippage_bps:.1}bp) quantizes to qty={q} (p=${p_ntl:.2}/min=${:.2}, h=${h_ntl:.2}/min=${:.2})",
             primary.min_order_notional_usd, hedge.min_order_notional_usd
         ));
     }

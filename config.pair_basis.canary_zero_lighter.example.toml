@@ -1,16 +1,19 @@
-# Lean Zero-Lighter 34-Slot Canary Portfolio (Hyperliquid xyz:/io: x Arcus) — Milestone 49
+# Lean Zero-Lighter 34-Slot Canary Portfolio (Hyperliquid xyz:/io: x Arcus) — Milestone 50
 #
 # Designed for a lean trading-only Tokyo node (<= $90/mo GCP budget) with:
 #   - Physical exclusion of Lighter (0 Lighter legs, 0 Lighter credentials required)
 #   - Conservative two-leg gross portfolio cap ($100 gross = $50 one-side) paired with
-#     `clip_usd = 25.0` & `max_open_pairs = 2` (2.5x above HL $10 min notional; prevents <$10
-#     partial passive-exit stubs and step-quantization dead slots)
+#     per-pair `clip_usd = 25.0`, `max_notional_usd = max_total_notional_usd = 32.0`
+#     (`32 - 25 = $7 < $10` HL min notional makes same-pair doubling mathematically impossible),
+#     and `max_order_usd = 40.0` (mark-rally, post-Leg-1 widening & unwind-slippage headroom
+#     so single-slice exits never split or strand inventory) & `max_open_pairs = 2`
 #   - Hard concurrent open-slot ceilings (`max_open_pairs = 2`, `arcus = 2`) so worst-case
 #     Arcus shutdown finishes well inside E4 rate-limit budgets & TimeoutStopSec >= 90s
-#   - M49 decoupled `leg2_entry_slip_reserve_bps = 2.0` (eliminates +4.8..+6.5 bp entry starvation
-#     while keeping 8.0 bp emergency Leg-2 wire protection), per-leg one-way arrival-gated
-#     `passive_exit_rth_fee_scaled_ioc`, `session_bands`, `leg2_liquidity_guard`,
-#     `margin_efficiency`, `funding_carry_ranking`, and `cap_rotation`
+#   - M50 hardening: `post_leg1_min_roundtrip_net_bps = -2.0` (eliminates unnecessary -25 bp
+#     orphan unwinds on tiny Leg-2 adverse ticks), `passive_exit_min_notional_mult = 3.0`
+#     (disables risky sub-$30 resting PostOnly partial exits on $25 canary clips),
+#     `base_imr_fraction = 0.52` + `default_off_hours_imr_multiplier = 1.0` (reflects actual
+#     2x isolated HL margin), and `max_observed_arrival_ms = 450` (fits empirical Tokyo->US RTT)
 #
 # Example defaults to `dry_run = true`; flip to `dry_run = false` ONLY on the host config
 # after `--portfolio-check`, `--portfolio-preflight`, and `--portfolio-shadow` pass cleanly.
@@ -26,7 +29,7 @@ non_blocking_passive_supervision = true
 
 [flat_ranking_mode]
 mode = "margin_efficiency"
-default_off_hours_imr_multiplier = 1.5
+default_off_hours_imr_multiplier = 1.0
 
 [funding_carry_ranking]
 enabled = true
@@ -46,9 +49,9 @@ persist_ms = 250
 post_trade_refresh_lock = true
 
 clip_usd = 25.0
-max_notional_usd = 50.0
-max_order_usd = 50.0
-max_total_notional_usd = 50.0
+max_notional_usd = 32.0
+max_order_usd = 40.0
+max_total_notional_usd = 32.0
 
 max_hold_ms = 43_200_000
 max_book_age_ms = 5_000
@@ -66,6 +69,9 @@ shm_bbo_path = "/run/aleph-tx-market/aleph-matrix"
 shm_depth_path = "/run/aleph-tx-market/aleph-depth"
 leg1_edge_bounded_min_net_bps = 1.0
 leg2_entry_slip_reserve_bps = 2.0
+post_leg1_min_roundtrip_net_bps = -2.0
+passive_exit_min_notional_mult = 3.0
+base_imr_fraction = 0.52
 passive_exit_wait_ms = 3_500
 passive_exit_improve_inside_spread = true
 passive_exit_cancel_edge_floor_bps = 0.5
@@ -78,7 +84,7 @@ spread_cost_entry_coeff = 0.25
 [base.passive_exit_rth_fee_scaled_ioc]
 min_edge_bp = 1.0
 fee_gap_mult = 1.67
-max_observed_arrival_ms = 250
+max_observed_arrival_ms = 450
 
 [base.session_bands]
 enabled = true

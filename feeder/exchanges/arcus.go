@@ -42,6 +42,7 @@ type Arcus struct {
 	bboWrites         atomic.Uint64
 	depthWrites       atomic.Uint64
 	reconnects        atomic.Uint64
+	badFrames         atomic.Uint64
 	lastFrameNs       atomic.Int64
 
 	// Optional hook invoked by the frame consumer before handleMessage (tests only).
@@ -52,6 +53,12 @@ type Arcus struct {
 	ringMaxBytes int64
 	// Optional max frame queue age override (tests only; <= 0 uses arcusFrameMaxQueueAge).
 	maxQueueAge time.Duration
+	// Optional per-symbol unsynced breaker window override (tests only; <= 0 uses arcusMaxSymUnsynced).
+	maxSymUnsynced time.Duration
+	// Optional per-symbol resync cooldown override (tests only; <= 0 uses arcusSymResyncCooldown).
+	symResyncCooldown time.Duration
+	// Optional in-flight resync grace period overriding arcusResyncInFlightGrace (tests only).
+	resyncGrace time.Duration
 }
 
 func (a *Arcus) frameRingCapacity() int {
@@ -98,6 +105,30 @@ func (a *Arcus) DeltaReanchors() uint64 { return a.deltaReanchors.Load() }
 // DeltaDriftResyncs returns the number of times cross-checks against l2Orderbook or bbo detected drift and resynced.
 func (a *Arcus) DeltaDriftResyncs() uint64 { return a.deltaDriftResyncs.Load() }
 
+// BadFrames returns the cumulative count of isolated malformed or crossed symbol frames.
+func (a *Arcus) BadFrames() uint64 { return a.badFrames.Load() }
+
+func (a *Arcus) maxSymUnsyncedDuration() time.Duration {
+	if a.maxSymUnsynced > 0 {
+		return a.maxSymUnsynced
+	}
+	return arcusMaxSymUnsynced
+}
+
+func (a *Arcus) symResyncCooldownDuration() time.Duration {
+	if a.symResyncCooldown > 0 {
+		return a.symResyncCooldown
+	}
+	return arcusSymResyncCooldown
+}
+
+func (a *Arcus) resyncGraceDuration() time.Duration {
+	if a.resyncGrace > 0 {
+		return a.resyncGrace
+	}
+	return arcusResyncInFlightGrace
+}
+
 // MetricsSnapshot exports current per-venue health and Arcus delta counters.
 func (a *Arcus) MetricsSnapshot() metrics.VenueSnapshot {
 	return metrics.VenueSnapshot{
@@ -106,6 +137,7 @@ func (a *Arcus) MetricsSnapshot() metrics.VenueSnapshot {
 		Dropped:          a.framesDropped.Load(),
 		RingOverflows:    a.ringOverflows.Load(),
 		Reconnects:       a.reconnects.Load(),
+		BadFrames:        a.badFrames.Load(),
 		BboWrites:        a.bboWrites.Load(),
 		DepthWrites:      a.depthWrites.Load(),
 		ArcusDeltaPub:    a.deltaPublished.Load(),
@@ -589,6 +621,9 @@ type arcusSymbolState struct {
 	lastBBOAskPx                 float64
 	lastBBOAskSz                 float64
 	deltaBook                    *arcusDeltaBook
+	consecBadFrames              uint32
+	unsyncedSince                time.Time
+	lastResyncAt                 time.Time
 }
 
 const minArcusUnixMicro int64 = 1_000_000_000_000_000
@@ -732,7 +767,60 @@ const (
 	arcusFrameRingMaxBytes = 32 << 20
 	arcusFrameMaxQueueAge  = 2 * time.Second
 	maxArcusPooledFrameCap = 64 << 10
+
+	// Per-symbol fault isolation thresholds: isolate transient single-symbol crossed
+	// or malformed frames without tearing down sibling symbols on the shared WS,
+	// escalating to a full reconnect only when a symbol repeatedly faults or stays unsynced.
+	arcusMaxSymBadFrames     = 5
+	arcusMaxSymUnsynced      = 5 * time.Second
+	arcusSymResyncCooldown   = 2 * time.Second
+	arcusResyncInFlightGrace = 750 * time.Millisecond
 )
+
+type arcusSymbolFaultError struct {
+	symID       uint16
+	coin        string
+	needsResync bool
+	err         error
+}
+
+func (e *arcusSymbolFaultError) Error() string { return e.err.Error() }
+func (e *arcusSymbolFaultError) Unwrap() error { return e.err }
+
+func newArcusSymbolFault(symID uint16, coin string, needsResync bool, format string, args ...any) error {
+	return &arcusSymbolFaultError{
+		symID:       symID,
+		coin:        coin,
+		needsResync: needsResync,
+		err:         fmt.Errorf(format, args...),
+	}
+}
+
+func (a *Arcus) resyncSymbol(ctx context.Context, c *websocket.Conn, coin string) error {
+	unsubs := make([]arcusSubscribeRequest, 0, 3)
+	if !a.cfg.ArcusDisableL2Depth {
+		unsubs = append(unsubs, arcusSubscribeRequest{Type: "unsubscribe", Channel: "l2Orderbook", ID: coin})
+		if a.cfg.ArcusDeltaDepth {
+			unsubs = append(unsubs, arcusSubscribeRequest{Type: "unsubscribe", Channel: "l2OrderbookUpdates", ID: coin})
+		}
+	}
+	unsubs = append(unsubs, arcusSubscribeRequest{Type: "unsubscribe", Channel: "bbo", ID: coin})
+	for _, req := range unsubs {
+		if err := wsutil.WriteJSON(ctx, c, req); err != nil {
+			return fmt.Errorf("unsubscribe %s %s: %w", req.Channel, req.ID, err)
+		}
+	}
+	subs, err := arcusSubscribeRequestsWithDelta([]string{coin}, a.cfg.ArcusThrottleMs, a.cfg.ArcusDisableL2Depth, a.cfg.ArcusDeltaDepth)
+	if err != nil {
+		return err
+	}
+	for _, req := range subs {
+		if err := wsutil.WriteJSON(ctx, c, req); err != nil {
+			return fmt.Errorf("resubscribe %s %s: %w", req.Channel, req.ID, err)
+		}
+	}
+	return nil
+}
 
 var (
 	errArcusFrameRingOverflow     = errors.New("arcus frame ring overflow")
@@ -796,6 +884,9 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 			st.deltaBook.reset()
 		}
 		st.lastBBOGSeq = 0
+		st.consecBadFrames = 0
+		st.unsyncedSince = time.Time{}
+		st.lastResyncAt = time.Time{}
 		states[symID] = st
 	}
 
@@ -920,10 +1011,24 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 	// Consumer goroutine: owns `states` exclusively and decodes/publishes frames.
 	go func() {
 		defer wg.Done()
+		checkInterval := min(time.Second, max(50*time.Millisecond, a.maxSymUnsyncedDuration()/4))
+		unsyncedTicker := time.NewTicker(checkInterval)
+		defer unsyncedTicker.Stop()
 		for {
 			select {
 			case <-connCtx.Done():
 				return
+			case <-unsyncedTicker.C:
+				maxAge := a.maxSymUnsyncedDuration()
+				for symID, st := range states {
+					if !st.unsyncedSince.IsZero() && time.Since(st.unsyncedSince) > maxAge {
+						log.Printf("arcus: symbol id=%d stayed unsynced for %v (> %v); reconnecting",
+							symID, time.Since(st.unsyncedSince), maxAge)
+						setErr(fmt.Errorf("arcus symbol %d unsynced timeout", symID))
+						connCancel()
+						return
+					}
+				}
 			case frame, ok := <-frameCh:
 				if !ok {
 					return
@@ -949,6 +1054,39 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 				err := a.handleMessage(frame.buf.Bytes(), frame.receivedAt, states)
 				putArcusFrameBuf(frame.buf)
 				if err != nil {
+					var symFault *arcusSymbolFaultError
+					if errors.As(err, &symFault) {
+						a.badFrames.Add(1)
+						st := states[symFault.symID]
+						st.consecBadFrames++
+						if st.unsyncedSince.IsZero() {
+							st.unsyncedSince = frame.receivedAt
+						}
+						maxAge := a.maxSymUnsyncedDuration()
+						inFlightResync := !st.lastResyncAt.IsZero() && time.Since(st.lastResyncAt) < a.resyncGraceDuration()
+						if (!inFlightResync && st.consecBadFrames >= arcusMaxSymBadFrames) || time.Since(st.unsyncedSince) > maxAge {
+							states[symFault.symID] = st
+							log.Printf("arcus: symbol %s fault breaker tripped (bad=%d/%d, unsynced=%v): %v; reconnecting",
+								symFault.coin, st.consecBadFrames, arcusMaxSymBadFrames, time.Since(st.unsyncedSince), symFault.err)
+							setErr(symFault.err)
+							connCancel()
+							return
+						}
+						if symFault.needsResync && (st.lastResyncAt.IsZero() || time.Since(st.lastResyncAt) >= a.symResyncCooldownDuration()) {
+							st.lastResyncAt = time.Now()
+							states[symFault.symID] = st
+							if resyncErr := a.resyncSymbol(connCtx, c, symFault.coin); resyncErr != nil {
+								setErr(fmt.Errorf("resync %s: %w", symFault.coin, resyncErr))
+								connCancel()
+								return
+							}
+						} else {
+							states[symFault.symID] = st
+						}
+						log.Printf("arcus: isolated symbol fault %s (bad=%d/%d, resync=%v): %v",
+							symFault.coin, st.consecBadFrames, arcusMaxSymBadFrames, symFault.needsResync, symFault.err)
+						continue
+					}
 					setErr(err)
 					connCancel()
 					return
@@ -1017,7 +1155,7 @@ func (a *Arcus) handleMessage(raw []byte, now time.Time, states map[uint16]arcus
 		return nil
 	}
 	if tsUs > now.Add(time.Second).UnixMicro() {
-		return fmt.Errorf("market %s: future book timestamp %d", string(env.ID), tsUs)
+		return newArcusSymbolFault(symID, string(env.ID), false, "market %s: future book timestamp %d", string(env.ID), tsUs)
 	}
 	var receiptNs uint64
 	if ns := now.UnixNano(); ns > 0 {
@@ -1052,40 +1190,31 @@ func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState
 		if !bboFresh {
 			return nil
 		}
-		if st.deltaBook != nil {
-			st.deltaBook.inSync = false
-		}
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
 		states[symID] = *st
-		return fmt.Errorf("market %s: malformed bbo bid", string(env.ID))
+		return newArcusSymbolFault(symID, string(env.ID), false, "market %s: malformed bbo bid", string(env.ID))
 	}
 	if !ask.valid {
 		if !bboFresh {
 			return nil
 		}
-		if st.deltaBook != nil {
-			st.deltaBook.inSync = false
-		}
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
 		states[symID] = *st
-		return fmt.Errorf("market %s: malformed bbo ask", string(env.ID))
+		return newArcusSymbolFault(symID, string(env.ID), false, "market %s: malformed bbo ask", string(env.ID))
 	}
 	if bid.price >= ask.price {
 		if !bboFresh {
 			return nil
 		}
-		if st.deltaBook != nil {
-			st.deltaBook.inSync = false
-		}
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
 		states[symID] = *st
-		return fmt.Errorf("market %s: crossed or empty top-of-book", string(env.ID))
+		return newArcusSymbolFault(symID, string(env.ID), false, "market %s: crossed or empty top-of-book", string(env.ID))
 	}
 	a.verifyDeltaAgainstBBO(st, seq, bid.price, bid.size, ask.price, ask.size)
 	if seq > 0 && seq >= st.lastBBOGSeq {
@@ -1099,11 +1228,22 @@ func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState
 		states[symID] = *st
 		return nil
 	}
+	// If a transient crossed BBO invalidated SHM depth while deltaBook remained healthy,
+	// republish depth BEFORE BBO so quiet books do not stay stuck without L2 depth.
+	if !st.depthLive && st.deltaBook != nil && st.deltaBook.inSync && a.depthWriter != nil {
+		dBids, dAsks := st.deltaBook.top5()
+		a.depthWriter.WriteDepth(symID, ExchangeArcus, uint64(st.deltaBook.lastTsUs)*1_000, dBids, dAsks)
+		a.depthWrites.Add(1)
+		st.markDepth(st.deltaBook.lastGSeq, st.deltaBook.lastTsUs, true)
+		st.depthMarketSeq = st.deltaBook.lastSeq
+	}
 	if a.matrix != nil {
 		a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, uint64(tsUs)*1_000, receiptNs, bid.price, bid.size, ask.price, ask.size)
 		a.bboWrites.Add(1)
 	}
 	st.markBBO(seq, tsUs, true)
+	st.consecBadFrames = 0
+	st.unsyncedSince = time.Time{}
 	states[symID] = *st
 	return nil
 }
@@ -1150,7 +1290,7 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
 		states[symID] = *st
-		return fmt.Errorf("market %s: malformed bid ladder", string(env.ID))
+		return newArcusSymbolFault(symID, string(env.ID), true, "market %s: malformed bid ladder", string(env.ID))
 	}
 	if !env.Contents.Asks.valid {
 		if !bboFresh && !depthFresh {
@@ -1163,7 +1303,7 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
 		states[symID] = *st
-		return fmt.Errorf("market %s: malformed ask ladder", string(env.ID))
+		return newArcusSymbolFault(symID, string(env.ID), true, "market %s: malformed ask ladder", string(env.ID))
 	}
 
 	bids := env.Contents.Bids.levels
@@ -1181,7 +1321,7 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
 		states[symID] = *st
-		return fmt.Errorf("market %s: crossed or empty top-of-book", string(env.ID))
+		return newArcusSymbolFault(symID, string(env.ID), true, "market %s: crossed or empty top-of-book", string(env.ID))
 	}
 
 	drifted, replayed := a.syncDeltaFromL2Snapshot(st, env.Contents.Bids.fullLevels, env.Contents.Asks.fullLevels, bids, asks, env.Contents.LastSequenceID, seq, tsUs)
@@ -1216,6 +1356,10 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 		}
 		st.markBBO(seq, tsUs, true)
 		st.bboMarketSeq = market
+	}
+	if st.bboLive || st.depthLive {
+		st.consecBadFrames = 0
+		st.unsyncedSince = time.Time{}
 	}
 	states[symID] = *st
 	return nil

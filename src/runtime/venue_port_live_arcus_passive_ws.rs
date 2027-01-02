@@ -311,6 +311,16 @@ impl ArcusPassiveWsLedger {
                 .get(oid)
                 .is_some_and(|fills| !fills.agrees_with(&ord, terminal));
         if invalid {
+            tracing::warn!(
+                market_id = ord.market_id,
+                order_id = %oid,
+                client_id = ?ord.client_id,
+                status = %ord.status,
+                cancel_reason = ?ord.cancel_reason,
+                rejection_reason = ?ord.rejection_reason,
+                cause = "ws_ingest_order_invalid",
+                "arcus_lineage_conflict_recorded"
+            );
             self.conflicts
                 .record(ord.market_id, oid, ord.client_id.as_deref());
             if let Some(prev) = previous {
@@ -380,6 +390,14 @@ impl ArcusPassiveWsLedger {
             || submission.is_some_and(|s| !entry.agrees_with_submission(s))
             || tracked.is_some_and(|t| !entry.agrees_with(&t.order, t.terminal_locked))
         {
+            tracing::warn!(
+                market_id = fill.market_id,
+                order_id = %oid,
+                client_id = ?cid,
+                trade_id = %fill.trade_id,
+                cause = "ws_ingest_fill_mismatch",
+                "arcus_lineage_conflict_recorded"
+            );
             entry.tainted = true;
             self.conflicts
                 .record(fill.market_id, oid, fill.client_id.as_deref());
@@ -696,20 +714,20 @@ fn rejection_consistent(ord: &ArcusWsOrder, previous: Option<&TrackedOrder>) -> 
         )
 }
 
-// A rejection can arrive before a sparse order is bound to its submitted
+// A rejection or cancel can arrive before a sparse order is bound to its submitted
 // wire. Check the stream's own fields now and the wire again at binding.
 fn rejection_matches_intent(
     reason: Option<&str>,
     tif: Option<&ArcusTimeInForce>,
     reduce_only: Option<bool>,
 ) -> bool {
-    match reason {
-        None => true,
-        Some("IOC_CANCELED") => tif.is_none_or(|v| *v == ArcusTimeInForce::Ioc),
-        Some("POST_ONLY_WOULD_CROSS") => tif.is_none_or(|v| *v == ArcusTimeInForce::Alo),
-        Some("REDUCE_ONLY_WOULD_INCREASE") => reduce_only != Some(false),
-        Some(_) => false,
-    }
+    crate::exchanges::arcus::arcus_terminal_reason_matches_intent(
+        "REJECTED",
+        reason,
+        tif.map(|v| *v == ArcusTimeInForce::Ioc),
+        tif.map(|v| *v == ArcusTimeInForce::Alo),
+        reduce_only,
+    )
 }
 
 fn matches_wire(ord: &ArcusWsOrder, req: &VenueOrderReq, qty: Decimal, price: Decimal) -> bool {
@@ -723,7 +741,16 @@ fn matches_wire(ord: &ArcusWsOrder, req: &VenueOrderReq, qty: Decimal, price: De
     } else {
         ArcusSide::Sell
     };
+    let is_ioc = Some(req.tif == OrderTimeInForce::Ioc);
+    let is_post_only = Some(req.tif == OrderTimeInForce::PostOnly);
     ArcusSide::from(ord.side) == side
+        && crate::exchanges::arcus::arcus_terminal_reason_matches_intent(
+            &ord.status,
+            ord.cancel_reason.as_deref(),
+            is_ioc,
+            is_post_only,
+            Some(req.reduce_only),
+        )
         && rejection_matches_intent(
             ord.rejection_reason.as_deref(),
             Some(&expected),

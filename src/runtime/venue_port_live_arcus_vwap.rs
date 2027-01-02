@@ -216,6 +216,13 @@ impl super::ArcusLivePort {
                 if cid.is_some()
                     && let Ok(mut blocked) = self.conflicts.lock()
                 {
+                    tracing::warn!(
+                        market_id = self.market.market_id,
+                        order_id = %order_id,
+                        client_id = ?cid,
+                        cause = "rest_fill_vwap_conflict",
+                        "arcus_lineage_conflict_recorded"
+                    );
                     blocked.record(order_id, cid);
                 }
                 None

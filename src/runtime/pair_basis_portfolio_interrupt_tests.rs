@@ -225,7 +225,7 @@ async fn shutdown_interrupt_never_releases_skip_or_conflicting_reads() -> Result
         match fault {
             "later_skip" => c.mark_reconcile_unverified(),
             "cooldown" => {
-                tele.record_venue_error("arcus", true, T0 + 1);
+                tele.record_venue_error("arcus", true, true, T0 + 1);
             }
             "non_authoritative" => p.sim.set_authoritative_account(false),
             "cancelled" => p.sim.set_open_orders(1),

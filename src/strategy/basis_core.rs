@@ -1106,8 +1106,8 @@ pub struct BasisCoreCounters {
     pub cap_rotation_exits_emitted: u64,
 }
 
-type KalmanLegObs = (u64, Decimal, Decimal);
-type KalmanBookObs = (KalmanLegObs, KalmanLegObs, SessionRegime);
+pub(crate) type KalmanLegObs = (u64, Decimal, Decimal);
+pub(crate) type KalmanBookObs = (KalmanLegObs, KalmanLegObs, SessionRegime);
 
 /// Venue-agnostic paired-venue basis engine.
 #[derive(Debug)]
@@ -1274,6 +1274,10 @@ impl BasisCoreEngine {
 
     pub fn kalman_filter(&self) -> Option<&KalmanBasisFilter> {
         self.kalman.as_ref()
+    }
+
+    pub(crate) fn last_kalman_obs(&self) -> Option<KalmanBookObs> {
+        self.last_kalman_obs
     }
     /// Reconcile authoritative positions from both venues after dispatch or on startup.
     pub fn reconcile_positions(

@@ -16,9 +16,15 @@ pub(crate) fn quantize_price_for_tick(px: Decimal, tick: Decimal, is_buy: bool) 
     (units * tick).normalize()
 }
 
-/// Detect HTTP 429 / exchange rate-limit responses in error chains without venue-specific imports.
+/// Detect HTTP 429 / exchange rate-limit / WAF throttle responses in error chains.
 pub(crate) fn looks_like_rate_limit(msg: &str) -> bool {
-    crate::order_budget::looks_like_rate_limit_error(msg) || msg.contains("(429")
+    if crate::order_budget::looks_like_rate_limit_error(msg) || msg.contains("(429") {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("too many")
+        || lower.contains("http 405")
+        || lower.contains("status client error (405")
 }
 
 /// True when `lower` (already ASCII-lowercased) contains an explicit HTTP status label in `500..600`

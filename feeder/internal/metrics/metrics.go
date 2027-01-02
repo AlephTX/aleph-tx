@@ -25,6 +25,7 @@ type VenueSnapshot struct {
 	Dropped          uint64
 	RingOverflows    uint64
 	Reconnects       uint64
+	BadFrames        uint64
 	BboWrites        uint64
 	DepthWrites      uint64
 	DepthTouchSyncs  uint64
@@ -179,6 +180,7 @@ func formatMetrics(
 		writeSeries("alephtx_feeder_venue_dropped_total", "Dropped frames or ticks per venue adapter.", func(v VenueSnapshot) uint64 { return v.Dropped })
 		writeSeries("alephtx_feeder_venue_ring_overflows_total", "Ring buffer overflow count per venue adapter.", func(v VenueSnapshot) uint64 { return v.RingOverflows })
 		writeSeries("alephtx_feeder_venue_reconnects_total", "WebSocket reconnect count per venue adapter.", func(v VenueSnapshot) uint64 { return v.Reconnects })
+		writeSeries("alephtx_feeder_venue_bad_frames_total", "Isolated malformed or crossed frames per venue adapter.", func(v VenueSnapshot) uint64 { return v.BadFrames })
 		writeSeries("alephtx_feeder_venue_bbo_writes_total", "SHM BBO matrix writes per venue adapter.", func(v VenueSnapshot) uint64 { return v.BboWrites })
 		writeSeries("alephtx_feeder_venue_depth_writes_total", "SHM L2 depth writes per venue adapter.", func(v VenueSnapshot) uint64 { return v.DepthWrites })
 		writeSeries("alephtx_feeder_venue_depth_touch_syncs_total", "L1-to-L2 touch sync updates per venue adapter.", func(v VenueSnapshot) uint64 { return v.DepthTouchSyncs })

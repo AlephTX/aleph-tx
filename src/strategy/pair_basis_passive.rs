@@ -221,7 +221,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     &cfg.market_meta,
                     first_leg,
                     pos_sign,
-                    cfg.effective_exit_bp(hold_ms),
+                    cfg.effective_exit_bp_for_regime(hold_ms, cfg.session_regime_at(obs_ms)),
                     live_scale,
                     qty,
                     obs_ms,

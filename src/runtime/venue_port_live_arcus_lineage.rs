@@ -87,6 +87,15 @@ impl ArcusLivePort {
 
     pub(super) fn observe_order(&self, order: &Order, cid: &str) -> bool {
         if !order_reason_consistent(&order.status, order.cancel_reason.as_deref()) {
+            tracing::warn!(
+                market_id = order.market_id,
+                order_id = %order.order_id,
+                client_id = %cid,
+                status = %order.status,
+                cancel_reason = ?order.cancel_reason,
+                cause = "rest_order_reason_inconsistent",
+                "arcus_lineage_conflict_recorded"
+            );
             if let Ok(mut blocked) = self.conflicts.lock() {
                 blocked.record(&order.order_id, Some(cid));
                 if let Some(other) = order.client_id.as_deref().filter(|other| *other != cid) {

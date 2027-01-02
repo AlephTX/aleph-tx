@@ -231,6 +231,7 @@ impl HyperliquidLivePort {
                 &format!("{dex}:TEST"),
                 "hyperliquid:test",
             ),
+            last_submit_ack_rtt_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 }

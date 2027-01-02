@@ -3,7 +3,6 @@ package exchanges
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"math"
 	"sort"
 	"sync"
@@ -419,7 +418,7 @@ func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcu
 		return nil
 	}
 	if tsUs > now.Add(time.Second).UnixMicro() {
-		return fmt.Errorf("market %s: future delta book timestamp %d", string(env.ID), tsUs)
+		return newArcusSymbolFault(symID, string(env.ID), false, "market %s: future delta book timestamp %d", string(env.ID), tsUs)
 	}
 
 	st := states[symID]
@@ -439,14 +438,14 @@ func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcu
 			st.markBBO(gseq, tsUs, false)
 			st.markDepth(gseq, tsUs, false)
 			states[symID] = st
-			return fmt.Errorf("market %s: malformed delta bid ladder", string(env.ID))
+			return newArcusSymbolFault(symID, string(env.ID), true, "market %s: malformed delta bid ladder", string(env.ID))
 		}
 		if !env.Contents.Asks.valid && !env.Contents.Asks.overflowed {
 			a.invalidateBook(symID)
 			st.markBBO(gseq, tsUs, false)
 			st.markDepth(gseq, tsUs, false)
 			states[symID] = st
-			return fmt.Errorf("market %s: malformed delta ask ladder", string(env.ID))
+			return newArcusSymbolFault(symID, string(env.ID), true, "market %s: malformed delta ask ladder", string(env.ID))
 		}
 		return nil
 	}
@@ -470,7 +469,7 @@ func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcu
 			st.markBBO(gseq, tsUs, false)
 			st.markDepth(gseq, tsUs, false)
 			states[symID] = st
-			return fmt.Errorf("market %s: invalid delta snapshot", string(env.ID))
+			return newArcusSymbolFault(symID, string(env.ID), true, "market %s: invalid delta snapshot", string(env.ID))
 		}
 		if len(book.pending) > 0 && !a.replayArcusDeltas(&st) {
 			a.withdrawDelta(symID, &st)
@@ -516,7 +515,7 @@ func (a *Arcus) handleDeltaRaw(raw []byte, now time.Time, states map[uint16]arcu
 		st.markBBO(gseq, tsUs, false)
 		st.markDepth(gseq, tsUs, false)
 		states[symID] = st
-		return fmt.Errorf("market %s: crossed delta top-of-book", string(env.ID))
+		return newArcusSymbolFault(symID, string(env.ID), true, "market %s: crossed delta top-of-book", string(env.ID))
 	}
 	// Bidirectional BBO cross-check when bbo arrived before l2OrderbookUpdates for the same gseq.
 	if st.lastBBOGSeq == gseq && gseq > 0 {
@@ -567,6 +566,8 @@ func (a *Arcus) publishDeltaBook(
 		st.bboMarketSeq = st.deltaBook.lastSeq
 	}
 	a.deltaPublished.Add(1)
+	st.consecBadFrames = 0
+	st.unsyncedSince = time.Time{}
 	states[symID] = *st
 	return nil
 }

@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import TypeGuard
 from urllib.error import HTTPError
@@ -43,6 +44,97 @@ CAPTURE_DISK_WARN_FREE_GIB = 41.0
 DISK_CRIT_FREE_GIB = 3.0
 MIN_DISK_WARN_FREE_GIB = 4.0
 ACCOUNT_DEGRADED_ALERT_THRESHOLD = 3
+CRITICAL_REALERT_DEFAULT_SEC = 900.0
+LIQ_DIST_WARN_FRACTION = 0.15
+LIQ_DIST_CRIT_FRACTION = 0.08
+FEEDER_DELTA_WINDOW_MS = 300_000
+FEEDER_RECONNECT_WARN_DELTA = 3
+FEEDER_RECONNECT_CRIT_DELTA = 10
+FEEDER_BAD_FRAMES_WARN_DELTA = 10
+FEEDER_BAD_FRAMES_CRIT_DELTA = 50
+
+
+def parse_critical_realert_sec(raw: object, default: float = CRITICAL_REALERT_DEFAULT_SEC) -> float:
+    """Parse ALEPH_MONITOR_CRITICAL_REALERT_SEC safely (`0` disables periodic reminders)."""
+    if raw is None or isinstance(raw, bool):
+        return float(default)
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return float(default)
+    if not isinstance(raw, (int, float, str)):
+        return float(default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(value) or value < 0.0:
+        return float(default)
+    return value
+
+
+class FeederDeltaTracker:
+    """Stateful sliding-window delta tracker over cumulative feeder Prometheus counters."""
+
+    def __init__(self, window_ms: int = FEEDER_DELTA_WINDOW_MS):
+        self.window_ms = max(1_000, int(window_ms))
+        self._lock = threading.Lock()
+        self._last: dict[str, tuple[int, int]] = {}
+        self._events: dict[str, deque[tuple[int, int, int]]] = {}
+
+    @staticmethod
+    def _non_neg_int(raw: object) -> int | None:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        val = float(raw)
+        if not math.isfinite(val) or val < 0.0:
+            return None
+        return int(val)
+
+    def observe(self, feeder_metrics: object, now_ms: int) -> dict[str, dict[str, int]]:
+        cutoff = int(now_ms) - self.window_ms
+        out: dict[str, dict[str, int]] = {}
+        available = isinstance(feeder_metrics, dict) and bool(feeder_metrics.get("available"))
+        venues = feeder_metrics.get("venues") if available and isinstance(feeder_metrics, dict) else None
+        with self._lock:
+            if not available or not isinstance(venues, dict):
+                # Retain non-expired window sums across transient /metrics scrape timeouts
+                # so active 5-minute alerts never flap to [resolved] and re-fire 15s later.
+                for venue, q in self._events.items():
+                    while q and q[0][0] < cutoff:
+                        q.popleft()
+                    out[venue] = {
+                        "reconnects_delta": sum(item[1] for item in q),
+                        "bad_frames_delta": sum(item[2] for item in q),
+                        "window_sec": self.window_ms // 1000,
+                    }
+                return out
+            for venue, series in venues.items():
+                if not isinstance(venue, str) or not venue or not isinstance(series, dict):
+                    continue
+                rec = self._non_neg_int(series.get("alephtx_feeder_venue_reconnects_total"))
+                bad = self._non_neg_int(series.get("alephtx_feeder_venue_bad_frames_total"))
+                if rec is None and bad is None:
+                    continue
+                curr_rec = rec or 0
+                curr_bad = bad or 0
+                prev = self._last.get(venue)
+                self._last[venue] = (curr_rec, curr_bad)
+                q = self._events.setdefault(venue, deque())
+                if prev is not None:
+                    prev_rec, prev_bad = prev
+                    d_rec = curr_rec if curr_rec < prev_rec else (curr_rec - prev_rec)
+                    d_bad = curr_bad if curr_bad < prev_bad else (curr_bad - prev_bad)
+                    if d_rec > 0 or d_bad > 0:
+                        q.append((int(now_ms), d_rec, d_bad))
+                while q and q[0][0] < cutoff:
+                    q.popleft()
+                out[venue] = {
+                    "reconnects_delta": sum(item[1] for item in q),
+                    "bad_frames_delta": sum(item[2] for item in q),
+                    "window_sec": self.window_ms // 1000,
+                }
+        return out
 
 
 def parse_disk_warn_free_gib(raw: object) -> float | None:
@@ -212,6 +304,129 @@ def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts, n
                 CRITICAL,
                 f"跨所裸敞口 {base} 净头寸 {net:+.6g}（{detail}）",
             ))
+
+
+def _parse_finite_float(raw: object) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        val = float(raw)
+    except (ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _evaluate_liquidation_distance(alerts, accounts, markets, now_ms):
+    """Alert on directional distance to liquidation using live mark prices ONLY (never entry)."""
+    if not isinstance(accounts, dict) or not accounts:
+        return
+    by_venue_base: dict[tuple[str, str], float] = {}
+    by_base_vals: dict[str, list[float]] = {}
+    if isinstance(markets, list):
+        for row in markets:
+            if not isinstance(row, dict) or row.get("state") != "live":
+                continue
+            age_ms = _parse_finite_float(row.get("age_ms"))
+            if age_ms is not None and (age_ms < 0 or age_ms > QUOTE_STALE_MS):
+                continue
+            bid = _parse_finite_float(row.get("bid"))
+            ask = _parse_finite_float(row.get("ask"))
+            if bid is None or ask is None or bid <= 0.0 or ask <= bid:
+                continue
+            base = _normalize_base_symbol(row.get("symbol"))
+            if not base:
+                continue
+            mid = 0.5 * (bid + ask)
+            venue_label = str(row.get("venue") or "").strip().lower()
+            if venue_label:
+                by_venue_base[(venue_label, base)] = mid
+            by_base_vals.setdefault(base, []).append(mid)
+
+    for venue, snap in sorted(accounts.items()):
+        if not isinstance(snap, dict) or snap.get("state") != "ready":
+            continue
+        if not _fresh_account(snap.get("as_of"), now_ms):
+            continue
+        positions = snap.get("positions")
+        if not isinstance(positions, list):
+            continue
+        venue_lower = str(venue).strip().lower()
+        for pos in positions:
+            if not isinstance(pos, dict):
+                continue
+            size = _parse_finite_float(pos.get("size"))
+            liq = _parse_finite_float(pos.get("liquidation"))
+            if size is None or abs(size) <= 1e-12 or liq is None or liq <= 0.0:
+                continue
+            base = _normalize_base_symbol(pos.get("symbol"))
+            if not base:
+                continue
+            # Strictly require a live mark price (exchange position mark or live SHM mid).
+            # Never fall back to historical entry price.
+            mark = _parse_finite_float(pos.get("mark"))
+            if mark is None or mark <= 0.0:
+                mark = _parse_finite_float(pos.get("mark_price"))
+            if mark is None or mark <= 0.0:
+                mark = by_venue_base.get((venue_lower, base))
+            if (mark is None or mark <= 0.0) and base in by_base_vals:
+                vals = sorted(by_base_vals[base])
+                mark = vals[len(vals) // 2]
+            if mark is None or mark <= 0.0:
+                continue
+            dist = (mark - liq) / mark if size > 0.0 else (liq - mark) / mark
+            if not math.isfinite(dist):
+                continue
+            if dist < LIQ_DIST_CRIT_FRACTION:
+                severity = CRITICAL
+            elif dist < LIQ_DIST_WARN_FRACTION:
+                severity = WARNING
+            else:
+                continue
+            side = "多" if size > 0.0 else "空"
+            alerts.append(_alert(
+                f"liq_distance_{venue_lower}_{base}",
+                severity,
+                f"{venue} {base}({side}头) 距强平价仅 {dist * 100:.2f}%（mark={mark:.4g}, liq={liq:.4g}）",
+            ))
+
+
+def _evaluate_feeder_health(alerts, feeder_health):
+    """Alert on windowed spikes in feeder WebSocket reconnects or isolated bad frames."""
+    if not isinstance(feeder_health, dict):
+        return
+    for venue, stats in sorted(feeder_health.items()):
+        if not isinstance(venue, str) or not venue or not isinstance(stats, dict):
+            continue
+        win = stats.get("window_sec")
+        win_label = f"{win}s" if isinstance(win, int) and not isinstance(win, bool) and win > 0 else "窗口"
+        rec_d = stats.get("reconnects_delta")
+        if _valid_count(rec_d):
+            if rec_d >= FEEDER_RECONNECT_CRIT_DELTA:
+                alerts.append(_alert(
+                    f"feeder_reconnect_spike_{venue}",
+                    CRITICAL,
+                    f"Feeder {venue} {win_label}内频繁重连 {rec_d} 次",
+                ))
+            elif rec_d >= FEEDER_RECONNECT_WARN_DELTA:
+                alerts.append(_alert(
+                    f"feeder_reconnect_spike_{venue}",
+                    WARNING,
+                    f"Feeder {venue} {win_label}内重连 {rec_d} 次",
+                ))
+        bad_d = stats.get("bad_frames_delta")
+        if _valid_count(bad_d):
+            if bad_d >= FEEDER_BAD_FRAMES_CRIT_DELTA:
+                alerts.append(_alert(
+                    f"feeder_bad_frames_spike_{venue}",
+                    CRITICAL,
+                    f"Feeder {venue} {win_label}内异常/倒挂帧 {bad_d} 条",
+                ))
+            elif bad_d >= FEEDER_BAD_FRAMES_WARN_DELTA:
+                alerts.append(_alert(
+                    f"feeder_bad_frames_spike_{venue}",
+                    WARNING,
+                    f"Feeder {venue} {win_label}内异常/倒挂帧 {bad_d} 条",
+                ))
 
 
 def _finite_reading(value):
@@ -504,6 +719,13 @@ def evaluate(status, summary, now_ms):
                 f"遥测目录存在 {unreadable} 个无法读取的 .jsonl 文件，请检查属主与权限",
             ))
     _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, status_dict.get("accounts"), now_ms)
+    _evaluate_liquidation_distance(
+        alerts,
+        status_dict.get("accounts"),
+        status_dict.get("markets"),
+        now_ms,
+    )
+    _evaluate_feeder_health(alerts, status_dict.get("feeder_health"))
 
     if "disk" in status_dict:
         disk = status_dict.get("disk")
@@ -630,20 +852,25 @@ def evaluate(status, summary, now_ms):
 class Alerter:
     """Tracks raised alerts and notifies a webhook on transitions."""
 
-    def __init__(self, webhook="", post=None, clock=time.time):
+    def __init__(self, webhook="", post=None, clock=time.time, critical_realert_sec=None):
         self.webhook = webhook
         self.post = post or self._post
         self.clock = clock
+        self.critical_realert_sec = parse_critical_realert_sec(
+            CRITICAL_REALERT_DEFAULT_SEC if critical_realert_sec is None else critical_realert_sec
+        )
         self.active = {}
         self._targets = {}
         self._session_scopes = {}
         self._quote_consumers = frozenset()
         self._delivered = {}
+        self._last_critical_sent_at = {}
         self.lock = threading.Lock()
         self._delivery_lock = threading.Lock()
 
     def update(self, alerts):
-        now = int(self.clock() * 1000)
+        now_sec = float(self.clock())
+        now = int(now_sec * 1000)
         hold_keys = getattr(alerts, "hold_keys", frozenset())
         hold_prefixes = getattr(alerts, "hold_prefixes", ())
         observed_targets = getattr(alerts, "observed_targets", {})
@@ -691,20 +918,32 @@ class Alerter:
             snapshot = sorted(self.active.values(),
                               key=lambda a: (a["severity"] != CRITICAL, a["key"]))
         if self.webhook:
-            self._deliver()
+            self._deliver(now_sec)
         return snapshot
 
-    def _deliver(self):
+    def _deliver(self, now_sec=None):
         with self._delivery_lock:
+            if now_sec is None:
+                now_sec = float(self.clock())
             with self.lock:
                 current = self.active.copy()
                 consumers = self._quote_consumers
             changed = [alert for key, alert in current.items()
                        if key not in self._delivered or self._delivered[key]["severity"] != alert["severity"]]
+            changed_keys = {alert["key"] for alert in changed}
+            reminders = []
+            if self.critical_realert_sec > 0.0:
+                for key, alert in current.items():
+                    if alert["severity"] != CRITICAL or key in changed_keys or key not in self._delivered:
+                        continue
+                    last_sent = self._last_critical_sent_at.get(key)
+                    if last_sent is not None and (now_sec - last_sent) >= self.critical_realert_sec:
+                        reminders.append(alert)
             resolved = {key: alert for key, alert in self._delivered.items() if key not in current}
-            if not (changed or resolved):
+            if not (changed or reminders or resolved):
                 return
             lines = [f"[{a['severity']}] {a['message']}" for a in changed]
+            lines.extend(f"[critical:reminder] {a['message']}" for a in reminders)
             for key, alert in resolved.items():
                 action = "retired" if key.startswith("quote_") and key not in consumers else "resolved"
                 lines.append(f"[{action}] {alert['message']}")
@@ -714,6 +953,16 @@ class Alerter:
                 print(f"alert webhook failed: {type(exc).__name__}", flush=True)
             else:
                 self._delivered = current
+                for alert in changed:
+                    if alert["severity"] == CRITICAL:
+                        self._last_critical_sent_at[alert["key"]] = now_sec
+                    else:
+                        self._last_critical_sent_at.pop(alert["key"], None)
+                for alert in reminders:
+                    self._last_critical_sent_at[alert["key"]] = now_sec
+                for key in list(self._last_critical_sent_at):
+                    if key not in current or current[key]["severity"] != CRITICAL:
+                        self._last_critical_sent_at.pop(key, None)
 
     def snapshot(self):
         with self.lock:

@@ -697,10 +697,11 @@ impl ReconcileSweepState {
                         let Some(failure) = failure else {
                             continue;
                         };
-                        let outage = looks_like_transient_outage(failure);
-                        self.rate_limited |= looks_like_rate_limit(failure);
+                        let rl = looks_like_rate_limit(failure);
+                        let outage = rl || looks_like_transient_outage(failure);
+                        self.rate_limited |= rl;
                         self.hard_err |= !outage;
-                        telemetry.record_venue_error(v, outage, slot_now);
+                        telemetry.record_venue_error(v, outage, rl, slot_now);
                         self.failed_venues.insert(v);
                         let dom = self.failed_domains.entry(outage_domain(v)).or_insert(false);
                         *dom |= !outage;

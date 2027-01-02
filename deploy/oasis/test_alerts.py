@@ -1453,6 +1453,263 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
         self.assertEqual([(a["key"], a["severity"]) for a in ev_fc], [("disk_space_low", "warning")])
         self.assertIn("< 25 GiB", ev_fc[0]["message"])
 
+    def test_m50_critical_realert_reminder_disable_downgrade_and_env_preservation(self):
+        import sync_monitor_env
+        from alerts import parse_critical_realert_sec
+
+        self.assertEqual(parse_critical_realert_sec(None), 900.0)
+        self.assertEqual(parse_critical_realert_sec("0"), 0.0)
+        self.assertEqual(parse_critical_realert_sec("300"), 300.0)
+        self.assertEqual(parse_critical_realert_sec("-5"), 900.0)
+        self.assertEqual(parse_critical_realert_sec("nan"), 900.0)
+        self.assertEqual(parse_critical_realert_sec(True), 900.0)
+
+        sent = []
+        now_s = [1_000.0]
+        alerter = Alerter(
+            "https://hooks.example/x",
+            post=lambda _u, body: sent.append(body["text"]),
+            clock=lambda: now_s[0],
+            critical_realert_sec=60.0,
+        )
+        crit = [{"key": "naked_exposure_WDC", "severity": "critical", "message": "WDC naked"}]
+        warn = [{"key": "naked_exposure_WDC", "severity": "warning", "message": "WDC partial"}]
+
+        alerter.update(crit)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("[critical] WDC naked", sent[-1])
+
+        # Before 60s -> no reminder.
+        now_s[0] = 1_059.0
+        alerter.update(crit)
+        self.assertEqual(len(sent), 1)
+
+        # At 60s -> emits [critical:reminder].
+        now_s[0] = 1_060.0
+        alerter.update(crit)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("[critical:reminder] WDC naked", sent[-1])
+
+        # Downgrade CRITICAL -> WARNING clears critical timestamp.
+        now_s[0] = 1_070.0
+        alerter.update(warn)
+        self.assertEqual(len(sent), 3)
+        self.assertNotIn("naked_exposure_WDC", alerter._last_critical_sent_at)
+
+        # Re-escalation sends fresh [critical] and starts a fresh 60s reminder window.
+        now_s[0] = 1_080.0
+        alerter.update(crit)
+        self.assertEqual(len(sent), 4)
+        now_s[0] = 1_130.0
+        alerter.update(crit)
+        self.assertEqual(len(sent), 4)
+        now_s[0] = 1_140.0
+        alerter.update(crit)
+        self.assertEqual(len(sent), 5)
+
+        # critical_realert_sec=0 disables periodic reminders cleanly.
+        quiet_sent = []
+        t2 = [1_000.0]
+        quiet = Alerter(
+            "https://hooks.example/x",
+            post=lambda _u, body: quiet_sent.append(body["text"]),
+            clock=lambda: t2[0],
+            critical_realert_sec=0,
+        )
+        quiet.update(crit)
+        t2[0] = 9_999.0
+        quiet.update(crit)
+        self.assertEqual(len(quiet_sent), 1)
+
+        # sync_monitor_env preserves ALEPH_MONITOR_CRITICAL_REALERT_SEC unredacted.
+        pairs = sync_monitor_env.build_monitor_env(
+            {"HYPERLIQUID_ACCOUNT_ADDRESS": "0x" + "a" * 40},
+            {"ALEPH_MONITOR_CRITICAL_REALERT_SEC": "600", "ALEPH_MONITOR_ALERT_WEBHOOK": "https://secret"},
+        )
+        rendered = sync_monitor_env.render_monitor_env(pairs, redact_sensitive=True)
+        self.assertIn("ALEPH_MONITOR_CRITICAL_REALERT_SEC=600", rendered)
+        self.assertIn("ALEPH_MONITOR_ALERT_WEBHOOK=<redacted>", rendered)
+
+    def test_m50_liquidation_distance_uses_live_mark_only_never_entry(self):
+        as_of = datetime.fromtimestamp(NOW / 1000, timezone.utc).isoformat()
+        # 1. Position with entry + liquidation ONLY (no mark, no live market) -> MUST NOT alert!
+        st_no_mark = {
+            "services": {"aleph-tx-feeder": {"ActiveState": "active"}},
+            "markets": [],
+            "accounts": {
+                "TradeXYZ": {
+                    "state": "ready",
+                    "as_of": as_of,
+                    "positions": [
+                        {"symbol": "xyz:WDC", "size": "-0.1", "entry": "100.0", "unrealized_pnl": "0", "liquidation": "102.0"}
+                    ],
+                },
+                "Arcus": {
+                    "state": "ready",
+                    "as_of": as_of,
+                    "positions": [
+                        {"symbol": "WDC-USD", "size": "0.1", "entry": "100.0", "unrealized_pnl": "0", "liquidation": None}
+                    ],
+                },
+            },
+        }
+        ev0 = evaluate(st_no_mark, summary(), NOW)
+        self.assertEqual([a["key"] for a in ev0 if a["key"].startswith("liq_distance_")], [])
+
+        # 2. Live SHM market gives mark=100.0 -> short liq=106.0 => 6% (< 8% critical)!
+        st_crit = {
+            **st_no_mark,
+            "markets": [
+                {"venue": "TradeXYZ", "symbol": "WDC", "state": "live", "bid": 99.9, "ask": 100.1, "age_ms": 50}
+            ],
+            "accounts": {
+                "TradeXYZ": {
+                    "state": "ready",
+                    "as_of": as_of,
+                    "positions": [
+                        {"symbol": "xyz:WDC", "size": "-0.1", "entry": "300.0", "unrealized_pnl": "0", "liquidation": "106.0"}
+                    ],
+                },
+                "Arcus": {
+                    "state": "ready",
+                    "as_of": as_of,
+                    "positions": [
+                        {"symbol": "WDC-USD", "size": "0.1", "entry": "300.0", "unrealized_pnl": "0", "liquidation": None}
+                    ],
+                },
+            },
+        }
+        ev_crit = [a for a in evaluate(st_crit, summary(), NOW) if a["key"].startswith("liq_distance_")]
+        self.assertEqual([(a["key"], a["severity"]) for a in ev_crit], [("liq_distance_tradexyz_WDC", "critical")])
+
+        # 3. Direct pos["mark"]=100.0 with long liq=88.0 => 12% (< 15% warning), healthy liq=60.0 => OK!
+        st_warn = {
+            "services": {"aleph-tx-feeder": {"ActiveState": "active"}},
+            "markets": [],
+            "accounts": {
+                "TradeXYZ": {
+                    "state": "ready",
+                    "as_of": as_of,
+                    "positions": [
+                        {"symbol": "xyz:NVDA", "size": "0.2", "entry": "50.0", "mark": "100.0", "unrealized_pnl": "0", "liquidation": "88.0"},
+                        {"symbol": "xyz:MU", "size": "0.2", "entry": "100.0", "mark": "100.0", "unrealized_pnl": "0", "liquidation": "60.0"},
+                    ],
+                },
+                "Entropy": {
+                    "state": "ready",
+                    "as_of": as_of,
+                    "positions": [
+                        {"symbol": "io:NVDA", "size": "-0.2", "entry": "50.0", "mark": "100.0", "unrealized_pnl": "0", "liquidation": None},
+                        {"symbol": "io:MU", "size": "-0.2", "entry": "100.0", "mark": "100.0", "unrealized_pnl": "0", "liquidation": None},
+                    ],
+                },
+            },
+        }
+        ev_warn = [a for a in evaluate(st_warn, summary(), NOW) if a["key"].startswith("liq_distance_")]
+        self.assertEqual([(a["key"], a["severity"]) for a in ev_warn], [("liq_distance_tradexyz_NVDA", "warning")])
+
+        # 4. monitor.hyperliquid_positions extracts live mark from positionValue / |szi| when present.
+        hl_payload = {
+            "assetPositions": [
+                {
+                    "position": {
+                        "coin": "xyz:WDC",
+                        "szi": "-0.5",
+                        "entryPx": "345.0",
+                        "positionValue": "170.0",
+                        "unrealizedPnl": "2.5",
+                        "liquidationPx": "510.0",
+                    }
+                }
+            ]
+        }
+        with mock.patch.object(monitor, "request_json", return_value=hl_payload):
+            rows = monitor.hyperliquid_positions("0x" + "1" * 40, dex="xyz")
+        self.assertEqual(rows[0]["mark"], "340")
+
+    def test_m50_feeder_delta_tracker_sliding_window_and_restart_reset(self):
+        from alerts import FeederDeltaTracker
+
+        tracker = FeederDeltaTracker(window_ms=60_000)
+        # Baseline observation produces 0 deltas (no false startup alert on existing uptime counters).
+        d0 = tracker.observe(
+            {
+                "available": True,
+                "venues": {
+                    "arcus": {
+                        "alephtx_feeder_venue_reconnects_total": 50.0,
+                        "alephtx_feeder_venue_bad_frames_total": 100.0,
+                    }
+                },
+            },
+            NOW,
+        )
+        self.assertEqual(d0["arcus"]["reconnects_delta"], 0)
+        self.assertEqual(d0["arcus"]["bad_frames_delta"], 0)
+
+        # +4 reconnects and +12 bad frames -> WARNING on both!
+        d1 = tracker.observe(
+            {
+                "available": True,
+                "venues": {
+                    "arcus": {
+                        "alephtx_feeder_venue_reconnects_total": 54.0,
+                        "alephtx_feeder_venue_bad_frames_total": 112.0,
+                    }
+                },
+            },
+            NOW + 10_000,
+        )
+        st = {
+            "services": {"aleph-tx-feeder": {"ActiveState": "active"}},
+            "markets": [],
+            "feeder_health": d1,
+        }
+        ev1 = [(a["key"], a["severity"]) for a in evaluate(st, summary(), NOW + 10_000)]
+        self.assertIn(("feeder_reconnect_spike_arcus", "warning"), ev1)
+        self.assertIn(("feeder_bad_frames_spike_arcus", "warning"), ev1)
+
+        # Feeder restarts (counters reset below previous: 7 reconnects, 45 bad frames) -> delta = curr!
+        # Cumulative in 60s window: 4 + 7 = 11 reconnects (CRIT), 12 + 45 = 57 bad frames (CRIT)!
+        d2 = tracker.observe(
+            {
+                "available": True,
+                "venues": {
+                    "arcus": {
+                        "alephtx_feeder_venue_reconnects_total": 7.0,
+                        "alephtx_feeder_venue_bad_frames_total": 45.0,
+                    }
+                },
+            },
+            NOW + 20_000,
+        )
+        self.assertEqual(d2["arcus"]["reconnects_delta"], 11)
+        self.assertEqual(d2["arcus"]["bad_frames_delta"], 57)
+        ev2 = [(a["key"], a["severity"]) for a in evaluate({**st, "feeder_health": d2}, summary(), NOW + 20_000)]
+        self.assertIn(("feeder_reconnect_spike_arcus", "critical"), ev2)
+        self.assertIn(("feeder_bad_frames_spike_arcus", "critical"), ev2)
+
+        # Carbon P2-2: Transient /metrics scrape failure retains active window sums (no flap!).
+        d_unavail = tracker.observe({"available": False, "error": "TimeoutError"}, NOW + 25_000)
+        self.assertEqual(d_unavail["arcus"]["reconnects_delta"], 11)
+        self.assertEqual(d_unavail["arcus"]["bad_frames_delta"], 57)
+
+        # After 60s window expires with no new events -> deltas return to 0 (even when unavailable)!
+        d3 = tracker.observe(
+            {
+                "available": True,
+                "venues": {
+                    "arcus": {
+                        "alephtx_feeder_venue_reconnects_total": 7.0,
+                        "alephtx_feeder_venue_bad_frames_total": 45.0,
+                    }
+                },
+            },
+            NOW + 90_000,
+        )
+        self.assertEqual(d3["arcus"]["reconnects_delta"], 0)
+        self.assertEqual(d3["arcus"]["bad_frames_delta"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

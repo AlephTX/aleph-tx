@@ -15,7 +15,7 @@ use eval::{
     HEDGE_ADMISSION_REASONS, PRIMARY_ADMISSION_REASONS, check_leg_entry_admission,
     effective_receipt_ms, intersect_window, quote_valid_window,
 };
-pub(super) use eval::{
+pub(in crate::strategy::pair_basis) use eval::{
     PassiveExitEval, combine_fill_vwap, compute_realized_pair_edge_bps, hedge_valuation_floor_px,
     is_book_future_skewed_at_receipt, is_exit_leg2_candidate_admissible,
     is_passive_exit_arrival_latency_gated, is_passive_leg1_exit_eligible,

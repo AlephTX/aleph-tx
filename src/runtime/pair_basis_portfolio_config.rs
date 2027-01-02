@@ -97,6 +97,10 @@ pub struct PairPortfolioSlotOverride {
     #[serde(default)]
     pub leg2_entry_slip_reserve_bps: Option<f64>,
     #[serde(default)]
+    pub post_leg1_min_roundtrip_net_bps: Option<f64>,
+    #[serde(default)]
+    pub passive_exit_min_notional_mult: Option<f64>,
+    #[serde(default)]
     pub session_bands: Option<crate::strategy::basis_core::BasisSessionBandsConfig>,
     #[serde(default)]
     pub kalman_basis: Option<crate::strategy::kalman_basis::KalmanBasisConfig>,
@@ -344,6 +348,12 @@ impl PairPortfolioConfig {
             }
             if let Some(v) = slot.leg2_entry_slip_reserve_bps {
                 cfg.leg2_entry_slip_reserve_bps = Some(v);
+            }
+            if let Some(v) = slot.post_leg1_min_roundtrip_net_bps {
+                cfg.post_leg1_min_roundtrip_net_bps = Some(v);
+            }
+            if let Some(v) = slot.passive_exit_min_notional_mult {
+                cfg.passive_exit_min_notional_mult = Some(v);
             }
             if let Some(v) = slot.session_bands {
                 cfg.session_bands = Some(v);

@@ -311,9 +311,64 @@ impl super::PairBasisConfig {
         if eff_max <= start_ms {
             return eff_floor;
         }
-        let frac = ((hold_ms - start_ms) as f64 / (eff_max - start_ms) as f64).clamp(0.0, 1.0);
+        let span = (eff_max - start_ms).max(1) as f64;
+        let frac = ((hold_ms - start_ms) as f64 / span).clamp(0.0, 1.0);
         base_exit + frac * (eff_floor - base_exit)
     }
+}
+
+/// Pure zero-alloc preview of whether Tick `T`'s books clear `BasisCoreEngine`'s Kalman entry
+/// filter without mutating filter state, preserving exact unchanged-BBO & same-ms-conflict parity
+/// with `BasisCoreEngine::on_books_with_context`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn preview_kalman_entry_allowed_for_books(
+    core: &crate::strategy::basis_core::BasisCoreEngine,
+    now_ms: u64,
+    eval_p: &crate::strategy::basis_core::NormalizedLegBook,
+    h_book: &crate::strategy::basis_core::NormalizedLegBook,
+    basis_bps: f64,
+    combined_spread_bps: f64,
+    regime: crate::strategy::kalman_basis::SessionRegime,
+    dir_primary_buy: bool,
+) -> bool {
+    let Some(k) = core.kalman_filter() else {
+        return true;
+    };
+    let obs = (
+        (eval_p.source_ms, eval_p.bid_px, eval_p.ask_px),
+        (h_book.source_ms, h_book.bid_px, h_book.ask_px),
+        regime,
+    );
+    if core.last_kalman_obs() == Some(obs) {
+        let Some(prev_snap) = core.last_kalman_snapshot() else {
+            return false;
+        };
+        let cfg = k.config();
+        let disloc = prev_snap.dislocation_bps;
+        let abs_d = disloc.abs();
+        return prev_snap.valid_observation
+            && prev_snap.stationarity
+                == crate::strategy::kalman_basis::StationarityStatus::Stationary
+            && disloc.is_finite()
+            && abs_d >= cfg.min_dislocation_bps
+            && abs_d <= cfg.max_dislocation_bps
+            && ((dir_primary_buy && disloc < 0.0) || (!dir_primary_buy && disloc > 0.0));
+    }
+    if core.last_kalman_obs().is_some_and(|(lp, lh, _)| {
+        (lp.0 == eval_p.source_ms && (lp.1 != eval_p.bid_px || lp.2 != eval_p.ask_px))
+            || (lh.0 == h_book.source_ms && (lh.1 != h_book.bid_px || lh.2 != h_book.ask_px))
+    }) {
+        return false;
+    }
+    preview_kalman_entry_allowed(
+        core,
+        now_ms,
+        basis_bps,
+        combined_spread_bps,
+        regime,
+        dir_primary_buy,
+    )
 }
 
 /// Pure zero-alloc preview of whether Tick `T`'s fresh mid-basis clears `BasisCoreEngine`'s

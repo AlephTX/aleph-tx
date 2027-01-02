@@ -11,7 +11,7 @@ use rust_decimal::prelude::ToPrimitive;
 
 /// Increment `valid_observations` and best observed edges ONLY when BOTH raw books passed
 /// monotonic order/freshness admission, FX is valid, and FX-scaled `book_problem` is `None`.
-pub(in super::super) fn record_trusted_book_observation(
+pub(in crate::strategy::pair_basis) fn record_trusted_book_observation(
     core_cfg: &BasisCoreConfig,
     now_ms: u64,
     eval_primary: &NormalizedLegBook,
@@ -53,7 +53,7 @@ pub(in super::super) fn record_trusted_book_observation(
 
 /// Compute FX-adjusted realized gross edge (bps) strictly from exchange-reported average fill
 /// prices on both legs; returns `None` whenever either leg lacks an authoritative fill price.
-pub(in super::super) fn compute_realized_pair_edge_bps(
+pub(in crate::strategy::pair_basis) fn compute_realized_pair_edge_bps(
     first_leg: LegRole,
     first_buy: bool,
     first_avg_px: Option<Decimal>,
@@ -86,7 +86,7 @@ pub(in super::super) fn compute_realized_pair_edge_bps(
 
 /// Combine two fill slices on the same leg into an authoritative VWAP, returning `None` if any
 /// positive-quantity slice lacks a valid fill price or arithmetic is unrepresentable.
-pub(in super::super) fn combine_fill_vwap(
+pub(in crate::strategy::pair_basis) fn combine_fill_vwap(
     q1: Decimal,
     px1: Option<Decimal>,
     q2: Decimal,
@@ -108,24 +108,26 @@ pub(in super::super) fn combine_fill_vwap(
 
 /// Inputs for [`should_use_passive_leg1_exit`].
 #[derive(Debug, Clone, Copy)]
-pub(in super::super) struct PassiveExitEval<'a> {
-    pub(in super::super) first_leg: LegRole,
-    pub(in super::super) first_buy: bool,
-    pub(in super::super) reduce_only: bool,
-    pub(in super::super) timed_out: bool,
-    pub(in super::super) qty: Decimal,
-    pub(in super::super) primary_book: &'a NormalizedLegBook,
-    pub(in super::super) hedge_book: &'a NormalizedLegBook,
-    pub(in super::super) primary_limit_px: Decimal,
-    pub(in super::super) hedge_limit_px: Decimal,
-    pub(in super::super) primary_price_scale: Decimal,
+pub(in crate::strategy::pair_basis) struct PassiveExitEval<'a> {
+    pub(in crate::strategy::pair_basis) first_leg: LegRole,
+    pub(in crate::strategy::pair_basis) first_buy: bool,
+    pub(in crate::strategy::pair_basis) reduce_only: bool,
+    pub(in crate::strategy::pair_basis) timed_out: bool,
+    pub(in crate::strategy::pair_basis) qty: Decimal,
+    pub(in crate::strategy::pair_basis) primary_book: &'a NormalizedLegBook,
+    pub(in crate::strategy::pair_basis) hedge_book: &'a NormalizedLegBook,
+    pub(in crate::strategy::pair_basis) primary_limit_px: Decimal,
+    pub(in crate::strategy::pair_basis) hedge_limit_px: Decimal,
+    pub(in crate::strategy::pair_basis) primary_price_scale: Decimal,
 }
 
 /// Compute the FX-normalized L2-VWAP crossing exit edge (bps, gross before fees) across BOTH legs
 /// for `eval.qty` within `(primary_limit_px, hedge_limit_px)` in each leg's native currency.
 /// Returns `None` when either leg lacks full displayed L2 depth within its limit price.
 #[must_use]
-pub(in super::super) fn l2_crossing_exit_edge_bps(eval: PassiveExitEval<'_>) -> Option<f64> {
+pub(in crate::strategy::pair_basis) fn l2_crossing_exit_edge_bps(
+    eval: PassiveExitEval<'_>,
+) -> Option<f64> {
     let primary_buy = match eval.first_leg {
         LegRole::Primary => eval.first_buy,
         LegRole::Hedge => !eval.first_buy,
@@ -168,7 +170,7 @@ pub(in super::super) fn l2_crossing_exit_edge_bps(eval: PassiveExitEval<'_>) -> 
 /// US RTH IOC routing (`passive_exit_disable_during_us_rth`) never inflates
 /// `passive_exit_ioc_bypasses`.
 #[must_use]
-pub(in super::super) fn is_passive_leg1_exit_eligible(
+pub(in crate::strategy::pair_basis) fn is_passive_leg1_exit_eligible(
     cfg: &PairBasisConfig,
     reduce_only: bool,
     timed_out: bool,
@@ -191,7 +193,7 @@ pub(in super::super) fn is_passive_leg1_exit_eligible(
 /// (preventing thin L1 top-of-book mirages from triggering costly L2 sweep slippage).
 #[cfg(test)]
 #[must_use]
-pub(in super::super) fn should_use_passive_leg1_exit(
+pub(in crate::strategy::pair_basis) fn should_use_passive_leg1_exit(
     cfg: &PairBasisConfig,
     eval: PassiveExitEval<'_>,
     regime: SessionRegime,
@@ -199,14 +201,52 @@ pub(in super::super) fn should_use_passive_leg1_exit(
     should_use_passive_leg1_exit_at_latency(cfg, eval, regime, None)
 }
 
+/// Fail-closed notional guard for passive `PostOnly` exits: bypasses resting `PostOnly` when
+/// `passive_exit_min_notional_mult` is set and the position USD notional is below
+/// `mult * max(primary.min_order_notional_usd, hedge.min_order_notional_usd)`, preventing
+/// sub-minimum partial fills that would stall Leg-2 hedging or strand uncloseable dust.
 #[must_use]
-pub(in super::super) fn should_use_passive_leg1_exit_at_latency(
+fn passive_exit_notional_ok(cfg: &PairBasisConfig, eval: PassiveExitEval<'_>) -> bool {
+    let Some(mult) = cfg
+        .passive_exit_min_notional_mult
+        .filter(|v| v.is_finite() && *v >= 1.0)
+    else {
+        return true;
+    };
+    let min_venue_usd = cfg
+        .primary
+        .min_order_notional_usd
+        .max(cfg.hedge.min_order_notional_usd);
+    if !min_venue_usd.is_finite() || min_venue_usd <= 0.0 {
+        return true;
+    }
+    let scale = if eval.primary_price_scale > Decimal::ZERO {
+        eval.primary_price_scale
+    } else {
+        Decimal::ONE
+    };
+    let (Some(q), Some(p_mid), Some(h_mid), Some(sc)) = (
+        eval.qty.to_f64(),
+        eval.primary_book.mid_px_upper().to_f64(),
+        eval.hedge_book.mid_px_upper().to_f64(),
+        scale.to_f64(),
+    ) else {
+        return false;
+    };
+    let pos_usd = (q * p_mid * sc).min(q * h_mid);
+    pos_usd.is_finite() && pos_usd + 1e-6 >= mult * min_venue_usd
+}
+
+#[must_use]
+pub(in crate::strategy::pair_basis) fn should_use_passive_leg1_exit_at_latency(
     cfg: &PairBasisConfig,
     eval: PassiveExitEval<'_>,
     regime: SessionRegime,
     observed_arrival_ms: Option<f64>,
 ) -> bool {
-    if !is_passive_leg1_exit_eligible(cfg, eval.reduce_only, eval.timed_out, regime) {
+    if !is_passive_leg1_exit_eligible(cfg, eval.reduce_only, eval.timed_out, regime)
+        || !passive_exit_notional_ok(cfg, eval)
+    {
         return false;
     }
     let mut threshold = cfg
@@ -236,7 +276,7 @@ pub(in super::super) fn should_use_passive_leg1_exit_at_latency(
 /// exit edge to escalate to IOC, but the causal `max_observed_arrival_ms` gate failed closed
 /// back to passive `PostOnly` (and no static `passive_exit_ioc_bypass_edge_bp` bypassed it).
 #[must_use]
-pub(in super::super) fn is_passive_exit_arrival_latency_gated(
+pub(in crate::strategy::pair_basis) fn is_passive_exit_arrival_latency_gated(
     cfg: &PairBasisConfig,
     eval: PassiveExitEval<'_>,
     regime: SessionRegime,
@@ -244,6 +284,7 @@ pub(in super::super) fn is_passive_exit_arrival_latency_gated(
 ) -> bool {
     if regime != SessionRegime::UsRth
         || !is_passive_leg1_exit_eligible(cfg, eval.reduce_only, eval.timed_out, regime)
+        || !passive_exit_notional_ok(cfg, eval)
     {
         return false;
     }
@@ -299,7 +340,7 @@ pub(super) fn intersect_window(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> 
 /// Conservative `Decimal` upper bound of `last_mid_px` whenever retained hedge valuation exceeds
 /// the current hedge book mid (e.g., after exact same-source healing preserves a higher price
 /// floor). Returns `None` on normal ticks (`last_mid_px <= book_mid`) to avoid float perturbation.
-pub(in super::super) fn hedge_valuation_floor_px(
+pub(in crate::strategy::pair_basis) fn hedge_valuation_floor_px(
     hedge_book: &NormalizedLegBook,
     last_mid_px: f64,
 ) -> Option<Decimal> {
@@ -385,7 +426,7 @@ pub(super) fn effective_receipt_ms(order: LegQuoteOrder) -> Option<u64> {
 /// Returns `true` when `book.source_ms` already exceeded `max_venue_clock_skew_ms` ahead of its
 /// own local `receipt_ms` when received, preventing a future-skewed cached quote from silently
 /// becoming valid later just because wall clock caught up.
-pub(in super::super) fn is_book_future_skewed_at_receipt(
+pub(in crate::strategy::pair_basis) fn is_book_future_skewed_at_receipt(
     core_cfg: &BasisCoreConfig,
     book: &NormalizedLegBook,
 ) -> bool {
@@ -401,7 +442,7 @@ pub(in super::super) fn is_book_future_skewed_at_receipt(
 /// Verifies per-leg source/receipt freshness and clock-skew bounds at the actual `dispatch_ms`
 /// clock, enforces monotonic order and original `effective_receipt_ms` freshness, and rejects
 /// candidates affected by same-source conflicts, superseded sources, or pin-capacity overflow.
-pub(in super::super) fn is_exit_leg2_candidate_admissible(
+pub(in crate::strategy::pair_basis) fn is_exit_leg2_candidate_admissible(
     core_cfg: &BasisCoreConfig,
     book_order: &super::BookOrderState,
     leg: LegRole,

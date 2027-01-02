@@ -348,13 +348,13 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
     } else {
         budget.write_until
     };
-    // Latch cooldowns *before* even the passive cancel pass. A slow unrelated
-    // venue must not let a previously active fence expire during that pass.
+    // Latch true 429/outage fences *before* even the passive cancel pass (ignoring local non-outage
+    // single-slot error backoff so a local lineage/validation halt never fences unrelated slots).
     if let Some(telemetry) = telemetry {
         let now = now_ms();
         for c in coords.iter() {
             for venue in [c.config().primary.venue, c.config().hedge.venue] {
-                if telemetry.venue_in_cooldown(venue.as_str(), now) {
+                if telemetry.venue_shutdown_fenced(venue, now) {
                     budget.rate_limited(venue);
                 }
             }
@@ -652,3 +652,7 @@ pub(in super::super) async fn disarm_passive_dms<P: VenuePort, H: VenuePort>(
     }
     verified
 }
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m50_tests.rs"]
+mod m50_tests;

@@ -312,6 +312,8 @@ async fn staggered_hl_family_venues_do_not_double_count_single_outage_window() {
             shm_depth_path: None,
             leg1_edge_bounded_min_net_bps: None,
             leg2_entry_slip_reserve_bps: None,
+            post_leg1_min_roundtrip_net_bps: None,
+            passive_exit_min_notional_mult: None,
             passive_exit_wait_ms: 0,
             non_blocking_passive_supervision: false,
             passive_exit_improve_inside_spread: false,

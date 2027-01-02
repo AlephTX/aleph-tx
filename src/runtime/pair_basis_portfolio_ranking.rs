@@ -307,9 +307,11 @@ where
                 continue;
             }
         }
-        let kalman_ok = crate::strategy::pair_basis::preview_kalman_entry_allowed(
+        let kalman_ok = crate::strategy::pair_basis::preview_kalman_entry_allowed_for_books(
             coord.core(),
             now_ms,
+            eval_p,
+            &h_book,
             mid_basis_bps,
             spread_bps,
             regime,

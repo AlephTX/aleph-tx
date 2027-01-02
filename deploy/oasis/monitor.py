@@ -37,8 +37,10 @@ if __package__:
         QUOTE_STALE_MS,
         Alerter,
         DeadManHeartbeat,
+        FeederDeltaTracker,
         disk_severity,
         evaluate,
+        parse_critical_realert_sec,
         parse_disk_warn_free_gib,
         parse_heartbeat_interval,
     )
@@ -50,8 +52,10 @@ else:
         QUOTE_STALE_MS,
         Alerter,
         DeadManHeartbeat,
+        FeederDeltaTracker,
         disk_severity,
         evaluate,
+        parse_critical_realert_sec,
         parse_disk_warn_free_gib,
         parse_heartbeat_interval,
     )
@@ -114,6 +118,7 @@ DISK_WARN_FREE_GIB = parse_disk_warn_free_gib(os.environ.get("ALEPH_MONITOR_DISK
 DB_PATH = os.environ.get("ALEPH_MONITOR_DB", "/var/lib/aleph-tx-monitor/telemetry.sqlite3")
 CONTROL_TOKEN = os.environ.get("ALEPH_MONITOR_CONTROL_TOKEN", "")
 ALERT_WEBHOOK = os.environ.get("ALEPH_MONITOR_ALERT_WEBHOOK", "").strip()
+CRITICAL_REALERT_SEC = parse_critical_realert_sec(os.environ.get("ALEPH_MONITOR_CRITICAL_REALERT_SEC"))
 HEARTBEAT_URL = os.environ.get("ALEPH_MONITOR_HEARTBEAT_URL", "").strip()
 HEARTBEAT_INTERVAL = parse_heartbeat_interval(os.environ.get("ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC"))
 ALERT_INTERVAL = 15
@@ -941,12 +946,16 @@ def _optional_decimal_string(value):
     return decimal_string(value)
 
 
-def position(symbol, size, entry, pnl, liquidation, *, optional_pnl=False):
+def position(symbol, size, entry, pnl, liquidation, *, optional_pnl=False, mark=None):
     if not isinstance(symbol, str) or not symbol.strip():
         raise ValueError("missing position symbol")
-    return {"symbol": symbol.strip(), "size": decimal_string(size), "entry": _optional_decimal_string(entry),
-            "unrealized_pnl": _optional_decimal_string(pnl) if optional_pnl else decimal_string(pnl),
-            "liquidation": _optional_decimal_string(liquidation)}
+    row = {"symbol": symbol.strip(), "size": decimal_string(size), "entry": _optional_decimal_string(entry),
+           "unrealized_pnl": _optional_decimal_string(pnl) if optional_pnl else decimal_string(pnl),
+           "liquidation": _optional_decimal_string(liquidation)}
+    mark_str = _optional_decimal_string(mark)
+    if mark_str is not None:
+        row["mark"] = mark_str
+    return row
 
 
 def lighter_positions(index, base_url="https://mainnet.zklighter.elliot.ai"):
@@ -982,7 +991,14 @@ def hyperliquid_positions(address, dex=""):
         p = item["position"]
         size = Decimal(decimal_string(p["szi"]))
         if size != 0:
-            rows.append(position(p["coin"], size, p.get("entryPx"), p["unrealizedPnl"], p.get("liquidationPx")))
+            mark_val = None
+            raw_pv = _optional_decimal_string(p.get("positionValue"))
+            if raw_pv is not None:
+                pv = abs(Decimal(raw_pv))
+                if pv > 0:
+                    mark_val = pv / abs(size)
+            rows.append(position(p["coin"], size, p.get("entryPx"), p["unrealizedPnl"],
+                                 p.get("liquidationPx"), mark=mark_val))
     return rows
 
 
@@ -1013,7 +1029,8 @@ def arcus_positions(spec):
         if isinstance(symbol, int) and not isinstance(symbol, bool):
             symbol = str(symbol)
         rows.append(position(symbol, size, item.get("entryPrice"), item.get("unrealizedPnl"),
-                             item.get("liquidationPrice"), optional_pnl=True))
+                             item.get("liquidationPrice"), optional_pnl=True,
+                             mark=item.get("markPrice")))
     return rows
 
 
@@ -1639,11 +1656,17 @@ def ingest_loop(store, on_beat=None):
         time.sleep(2)
 
 
-def run_alert_pass(store, alerter, accounts=None, *, now_ms=None):
+def run_alert_pass(store, alerter, accounts=None, *, now_ms=None, feeder_tracker=None):
     try:
         rows = markets(for_alerts=True)
     except (OSError, ValueError, TypeError, AttributeError):
         rows = []  # Hold prior market warnings; keep independent risk and service checks running.
+    if now_ms is None:
+        summary = store.alert_summary()
+        ts_ms = int(time.time() * 1000)
+    else:
+        ts_ms = now_ms
+        summary = store.alert_summary(now_ms=ts_ms)
     status = {
         "services": services(for_alerts=True),
         "markets": rows,
@@ -1653,19 +1676,16 @@ def run_alert_pass(store, alerter, accounts=None, *, now_ms=None):
         "flywheel": flywheel_status(),
         "ingest_health": store.ingest_health(),
     }
-    if now_ms is None:
-        summary = store.alert_summary()
-        ts_ms = int(time.time() * 1000)
-    else:
-        ts_ms = now_ms
-        summary = store.alert_summary(now_ms=ts_ms)
+    if feeder_tracker is not None:
+        status["feeder_health"] = feeder_tracker.observe(read_feeder_metrics(), ts_ms)
     return alerter.update(evaluate(status, summary, ts_ms))
 
 
 def alert_loop(store, alerter, accounts=None, heartbeat=None):
+    feeder_tracker = FeederDeltaTracker()
     while True:
         try:
-            run_alert_pass(store, alerter, accounts)
+            run_alert_pass(store, alerter, accounts, feeder_tracker=feeder_tracker)
             if heartbeat is not None:
                 heartbeat.maybe_ping()
         except Exception as exc:  # keep serving; the next pass retries
@@ -2452,7 +2472,7 @@ if __name__ == "__main__":
         kwargs={"on_beat": lambda ts: last_ingest_mono.__setitem__(0, ts)},
         daemon=True,
     ).start()
-    server.alerter = Alerter(ALERT_WEBHOOK)
+    server.alerter = Alerter(ALERT_WEBHOOK, critical_realert_sec=CRITICAL_REALERT_SEC)
     server.heartbeat = DeadManHeartbeat(HEARTBEAT_URL, HEARTBEAT_INTERVAL)
     threading.Thread(
         target=alert_loop,

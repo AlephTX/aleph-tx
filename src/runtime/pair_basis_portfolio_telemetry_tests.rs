@@ -30,6 +30,9 @@ fn blank_tel() -> PortfolioTelemetry {
         venue_intra_margin_consumed: BTreeMap::new(),
         slot_intra_margin_consumed: BTreeMap::new(),
         venue_cooldowns: BTreeMap::new(),
+        venue_shutdown_fence_until: [0;
+            crate::runtime::pair_basis_portfolio::slot_caps::VENUE_SLOT_CAP_LEN],
+        use_shared_rest_load: false,
         session_start_equity: 0.0,
         daily_loss: None,
         portfolio_halted: false,
@@ -252,6 +255,8 @@ fn sim_slot(
         shm_depth_path: None,
         leg1_edge_bounded_min_net_bps: None,
         leg2_entry_slip_reserve_bps: None,
+        post_leg1_min_roundtrip_net_bps: None,
+        passive_exit_min_notional_mult: None,
         passive_exit_wait_ms: 0,
         non_blocking_passive_supervision: false,
         passive_exit_improve_inside_spread: false,

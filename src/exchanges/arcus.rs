@@ -26,14 +26,50 @@ pub use ticks::{
 
 /// A modify first emits CANCELED, then reuses the very same OID. Neither the
 /// pre-modify quantity nor a future unknown qualifier proves a terminal outcome.
-pub(crate) fn order_reason_consistent(status: &str, reason: Option<&str>) -> bool {
-    match reason {
-        None => true,
-        Some("MARKET_HALTED") => {
-            status.eq_ignore_ascii_case("CANCELED") || status.eq_ignore_ascii_case("TPSL_CANCELED")
-        }
-        Some(_) => false,
+///
+/// Unified intent-aware classifier for Arcus `cancelReason` / `rejectionReason`
+/// across both REST `/v1/order` and strictly-passive Private WS frames.
+pub(crate) fn arcus_terminal_reason_matches_intent(
+    status: &str,
+    reason: Option<&str>,
+    is_ioc: Option<bool>,
+    is_post_only: Option<bool>,
+    reduce_only: Option<bool>,
+) -> bool {
+    let Some(raw) = reason else {
+        return true;
+    };
+    let is_canceled = status.eq_ignore_ascii_case("CANCELED");
+    let is_rejected = status.eq_ignore_ascii_case("REJECTED");
+    let is_tpsl_canceled = status.eq_ignore_ascii_case("TPSL_CANCELED");
+    if !(is_canceled || is_rejected || is_tpsl_canceled) {
+        return false;
     }
+    match raw {
+        "MARKET_HALTED" => true,
+        // Routine user/DMS cancels apply only to CANCELED non-IOC (resting) orders.
+        "USER_CANCELED" | "SCHEDULED_CANCEL" => is_canceled && is_ioc != Some(true),
+        // Intent-bound terminal outcomes that can appear on either CANCELED or REJECTED.
+        "IOC_CANCELED" => (is_canceled || is_rejected) && is_ioc != Some(false),
+        "POST_ONLY_WOULD_CROSS" => (is_canceled || is_rejected) && is_post_only != Some(false),
+        "REDUCE_ONLY_WOULD_INCREASE" => (is_canceled || is_rejected) && reduce_only != Some(false),
+        // Documented venue/placement terminal rejections and risk-engine cancels (never modify reuse).
+        "SELF_TRADE_PREVENTION"
+        | "INSUFFICIENT_MARGIN"
+        | "INSUFFICIENT_LIQUIDITY"
+        | "MIN_NOTIONAL"
+        | "MAX_POSITION_EXCEEDED"
+        | "PRICE_BAND"
+        | "MARKET_POST_ONLY"
+        | "EXPIRED" => is_canceled || is_rejected,
+        // Reject MODIFY_CANCELED, MODIFY_*, AMEND_*, DUPLICATE_CLIENT_ID, ORDER_NOT_FOUND_FOR_CANCEL,
+        // empty strings, and unknown future qualifiers fail-closed.
+        _ => false,
+    }
+}
+
+pub(crate) fn order_reason_consistent(status: &str, reason: Option<&str>) -> bool {
+    arcus_terminal_reason_matches_intent(status, reason, None, None, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
