@@ -2752,6 +2752,44 @@ class EquityAttributionTest(unittest.TestCase):
         finally:
             verify.db.close()
 
+    def test_read_ingested_offsets_readonly_never_checkpoints_wal_and_handles_missing_tables(self):
+        # 1. Empty SQLite DB (no tables yet) -> fail-closed empty dict (no OperationalError).
+        empty_db = self.dir / "empty.sqlite3"
+        c_empty = sqlite3.connect(empty_db)
+        c_empty.close()
+        self.assertEqual(telemetry_store.read_ingested_offsets_readonly(empty_db), {})
+
+        # 2. Legacy DB with ingest_offsets only (no basis_fill_history) -> succeeds without error.
+        legacy_db = self.dir / "legacy.sqlite3"
+        c_leg = sqlite3.connect(legacy_db)
+        try:
+            c_leg.execute("CREATE TABLE ingest_offsets(file TEXT, inode INT, offset INT)")
+            c_leg.execute("INSERT INTO ingest_offsets VALUES ('s1.jsonl', 42, 128)")
+            c_leg.commit()
+        finally:
+            c_leg.close()
+        self.assertEqual(
+            telemetry_store.read_ingested_offsets_readonly(legacy_db),
+            {"s1.jsonl": (42, 128)},
+        )
+
+        # 3. Active WAL DB: closing a ?mode=ro reader even as the last connection never checkpoints WAL.
+        wal_db = self.dir / "wal_active.sqlite3"
+        w = sqlite3.connect(wal_db)
+        w.execute("PRAGMA journal_mode=WAL")
+        w.execute("CREATE TABLE ingest_offsets(file TEXT, inode INT, offset INT)")
+        w.execute("INSERT INTO ingest_offsets VALUES ('s2.jsonl', 7, 256)")
+        w.commit()
+        wal_file = self.dir / "wal_active.sqlite3-wal"
+        wal_size_before = wal_file.stat().st_size
+        self.assertGreater(wal_size_before, 0)
+        try:
+            offsets = telemetry_store.read_ingested_offsets_readonly(wal_db)
+            self.assertEqual(offsets, {"s2.jsonl": (7, 256)})
+            self.assertEqual(wal_file.stat().st_size, wal_size_before)
+        finally:
+            w.close()
+
 
 if __name__ == "__main__":
     unittest.main()

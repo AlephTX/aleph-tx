@@ -4,9 +4,9 @@ python_bin="${python_bin:-${ALEPH_PYTHON_BIN:-python3}}"
 managed_units=(
   aleph-tx-feeder.service aleph-tx-monitor.service aleph-tx-live.service
   aleph-tx-arcus-xyz.service aleph-tx-pair-basis.service
-  aleph-tx-flywheel.service aleph-tx-alert@.service
-  aleph-tx-flywheel.timer aleph-tx-telemetry-prune.service
-  aleph-tx-telemetry-prune.timer aleph-perp-capture-crypto.service
+  aleph-tx-flywheel.timer aleph-tx-flywheel.service
+  aleph-tx-alert@.service aleph-tx-telemetry-prune.timer
+  aleph-tx-telemetry-prune.service aleph-perp-capture-crypto.service
   aleph-perp-capture-rwa.service aleph-perp-capture-bulk.service
 )
 trading_units=(
@@ -800,7 +800,7 @@ apply_planned_unit_archive() {
         continue
       fi
       unit_archive_mutated=1
-      if [[ "$unit" == *.timer ]]; then
+      if [[ "$unit" != *@.* ]]; then
         run_priv systemctl disable --now "$unit" >/dev/null 2>&1 || true
       fi
       run_priv rm -f "$systemd_dir/$unit" || return 1

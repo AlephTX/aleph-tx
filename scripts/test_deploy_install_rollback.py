@@ -2246,7 +2246,17 @@ sys.exit(0)
             self.assertEqual(rb.returncode, 0, rb.stderr)
             self.assertFalse((p["systemd_dir"] / "aleph-tx-telemetry-prune.service").exists())
             self.assertFalse((p["systemd_dir"] / "aleph-tx-telemetry-prune.timer").exists())
-            self.assertIn("disable --now aleph-tx-telemetry-prune.timer", ctl_log.read_text(encoding="utf-8"))
+            ctl_lines = ctl_log.read_text(encoding="utf-8").splitlines()
+            timer_idx = next(
+                (i for i, line in enumerate(ctl_lines) if "disable --now aleph-tx-telemetry-prune.timer" in line),
+                -1,
+            )
+            svc_idx = next(
+                (i for i, line in enumerate(ctl_lines) if "disable --now aleph-tx-telemetry-prune.service" in line),
+                -1,
+            )
+            self.assertGreaterEqual(timer_idx, 0, ctl_lines)
+            self.assertGreater(svc_idx, timer_idx, ctl_lines)
 
     def test_lean_pair_basis_layout_upgrades_and_rolls_back_bidirectionally(self) -> None:
         with exec_safe_tempdir() as tmp:

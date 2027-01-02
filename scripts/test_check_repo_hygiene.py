@@ -392,6 +392,101 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertNotIn("quote_token", joined)
             self.assertNotIn("token_bucket", joined)
 
+    def test_cfg_test_field_or_variant_never_swallows_next_prod_block_or_secret_struct(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root, max_new_file_lines=12)
+            (root / "src" / "auth").mkdir(parents=True)
+
+            # A non-Debug struct with #[cfg(test)] generic field and trailing field (no comma),
+            # followed immediately by a #[derive(Debug)] secret struct and prod impl block.
+            (root / "src" / "auth" / "field_cfg_test.rs").write_text(
+                "pub struct Client {\n"
+                "    pub url: String,\n"
+                "    #[cfg(test)]\n"
+                "    pub mock_map: std::collections::HashMap<String, Vec<u8>>,\n"
+                "    #[cfg(test)]\n"
+                "    pub trailing_no_comma: Option<u64>\n"
+                "}\n"
+                "#[derive(Debug)]\n"
+                "pub struct HiddenSecretAfterField {\n"
+                "    pub api_secret: String,\n"
+                "}\n"
+                "impl Client {\n"
+                "    pub fn p1(&self) {}\n"
+                "    pub fn p2(&self) {}\n"
+                "    pub fn p3(&self) {}\n"
+                "    pub fn p4(&self) {}\n"
+                "    pub fn p5(&self) {}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # Enum with #[cfg(test)] tuple & struct variants followed by a secret Debug struct.
+            (root / "src" / "auth" / "variant_cfg_test.rs").write_text(
+                "pub enum Event {\n"
+                "    Live,\n"
+                "    #[cfg(test)]\n"
+                "    Synthetic(u8, u16),\n"
+                "    #[cfg(test)]\n"
+                "    SyntheticStruct { a: u8, b: u16 }\n"
+                "}\n"
+                "#[derive(Debug)]\n"
+                "pub struct HiddenSecretAfterEnum {\n"
+                "    pub private_key: String,\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # Item with `where` clause commas under #[cfg(test)] MUST still be skipped in full.
+            (root / "src" / "auth" / "where_cfg_test.rs").write_text(
+                "pub fn ok() {}\n"
+                "#[cfg(test)]\n"
+                "fn helper<A, B>(_a: A, _b: B)\n"
+                "where\n"
+                "    A: Clone,\n"
+                "    B: std::fmt::Debug,\n"
+                "{\n"
+                "    #[derive(Debug)]\n"
+                "    struct LocalTestSecret { api_secret: String }\n"
+                "    let _ = LocalTestSecret { api_secret: String::new() };\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # Trailing #[cfg(test)] fn param (no comma before `)`) must NOT swallow the fn body,
+            # and bitshift `1 << 7,` in an enum discriminant must NOT swallow subsequent variants.
+            (root / "src" / "auth" / "param_and_shift.rs").write_text(
+                "pub fn connect(\n"
+                "    url: &str,\n"
+                "    #[cfg(test)]\n"
+                "    mock_flag: bool\n"
+                ") {\n"
+                "    #[derive(Debug)]\n"
+                "    struct InnerSecret { api_secret: String }\n"
+                "    let _ = (url, InnerSecret { api_secret: String::new() });\n"
+                "}\n"
+                "#[repr(u8)]\n"
+                "pub enum Flags {\n"
+                "    Live = 1 << 0,\n"
+                "    #[cfg(test)]\n"
+                "    TestOnly = 1 << 7,\n"
+                "    ProdA = 1 << 1,\n"
+                "    ProdB = 1 << 2,\n"
+                "    ProdC = 1 << 3,\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            violations = run_hygiene_checks(root)
+            joined = "\n".join(violations)
+            self.assertIn("src/auth/field_cfg_test.rs: 14 prod LOC exceeds", joined)
+            self.assertIn("src/auth/field_cfg_test.rs:10: `HiddenSecretAfterField.api_secret`", joined)
+            self.assertIn("src/auth/variant_cfg_test.rs:10: `HiddenSecretAfterEnum.private_key`", joined)
+            self.assertIn("src/auth/param_and_shift.rs: 14 prod LOC exceeds", joined)
+            self.assertIn("src/auth/param_and_shift.rs:7: `InnerSecret.api_secret`", joined)
+            self.assertNotIn("where_cfg_test.rs", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

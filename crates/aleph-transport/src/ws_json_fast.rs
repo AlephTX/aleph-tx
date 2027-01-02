@@ -618,3 +618,87 @@ pub fn visit_object_raw<'a, E>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_fields_supports_last_wins_duplicates_and_escaped_keys() {
+        let raw = r#"{"a": 1, "b": "first", "\u0062": "second", "nested": {"x": [1,2]}, "a": 42}"#;
+        let [a, b, missing] = pick_fields(raw, ["a", "b", "c"]).expect("valid object");
+        assert_eq!(a, Some("42"));
+        assert_eq!(b, Some("\"second\""));
+        assert_eq!(missing, None);
+        assert_eq!(parse_u64(a.expect("a")), Some(42));
+        assert_eq!(parse_cow_str(b.expect("b")).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn scan_top_level_fields_distinguishes_valid_non_object_from_malformed() {
+        assert!(matches!(
+            scan_top_level_fields("[1, 2, 3]", ["a"]),
+            FastObjectScan::NonObjectValid
+        ));
+        assert!(matches!(
+            scan_top_level_fields("{\"a\": 1} trailing", ["a"]),
+            FastObjectScan::Malformed
+        ));
+        assert!(matches!(
+            scan_top_level_fields("{\"a\": 1,}", ["a"]),
+            FastObjectScan::Malformed
+        ));
+        assert!(matches!(
+            scan_top_level_fields("{\"a\": true}", ["a"]),
+            FastObjectScan::Fields([Some("true")])
+        ));
+    }
+
+    #[test]
+    fn visit_array_and_object_raw_enforce_rfc8259_and_domain_errors() {
+        let mut elems = Vec::new();
+        visit_array_raw(r#" [ 1 , "two" , {"k":3} ] "#, |e| elems.push(e)).expect("valid array");
+        assert_eq!(elems, vec!["1", "\"two\"", "{\"k\":3}"]);
+        assert_eq!(visit_array_raw("[1,]", |_| {}), Err(JsonScanError));
+
+        let mut pairs = Vec::new();
+        let res: Result<Result<(), &str>, JsonScanError> =
+            visit_object_raw(r#"{"x":10,"y":-5}"#, |k, v| {
+                pairs.push((k.into_owned(), v));
+                Ok(())
+            });
+        assert_eq!(res, Ok(Ok(())));
+        assert_eq!(pairs, vec![("x".to_owned(), "10"), ("y".to_owned(), "-5")]);
+        assert_eq!(parse_i64("-5"), Some(-5));
+        assert_eq!(parse_bool("false"), Some(false));
+
+        let domain_err: Result<Result<(), &'static str>, JsonScanError> =
+            visit_object_raw(r#"{"x":1}"#, |_, _| Err("bad"));
+        assert_eq!(domain_err, Ok(Err("bad")));
+        assert_eq!(
+            visit_object_raw::<()>("not-json", |_, _| Ok(())),
+            Err(JsonScanError)
+        );
+    }
+
+    #[test]
+    fn depth_limit_and_zero_copy_cow_str_behave_deterministically() {
+        let ok_nested = format!("{}{}", "[".repeat(127), "]".repeat(127));
+        let too_deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        assert!(serde_json::from_str::<serde_json::Value>(&ok_nested).is_ok());
+        assert!(serde_json::from_str::<serde_json::Value>(&too_deep).is_err());
+        assert!(is_valid_json_value(&ok_nested));
+        assert!(!is_valid_json_value(&too_deep));
+
+        let borrowed =
+            deserialize_seeded("\"plain\"", std::marker::PhantomData::<ZeroCopyCowStr<'_>>)
+                .expect("borrowed")
+                .0;
+        assert!(matches!(borrowed, Cow::Borrowed("plain")));
+        let owned = deserialize_seeded("\"a\\nb\"", std::marker::PhantomData::<ZeroCopyCowStr<'_>>)
+            .expect("escaped")
+            .0;
+        assert!(matches!(owned, Cow::Owned(ref s) if s == "a\nb"));
+        assert_eq!(std::mem::size_of::<JsonScanError>(), 0);
+    }
+}

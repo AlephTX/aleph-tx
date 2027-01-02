@@ -86,7 +86,6 @@ dependencies = [
  "aleph-transport",
  "anyhow",
  "async-trait",
- "base64",
  "chrono",
  "core_affinity",
  "crossbeam",

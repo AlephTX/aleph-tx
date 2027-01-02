@@ -55,6 +55,8 @@ jobs:
             echo "ERROR: normal workspace dependency graph unexpectedly enables test-support" >&2
             exit 1
           fi
+          cargo check -p aleph-transport --locked --lib
+          cargo check --workspace --locked --no-default-features --lib --bins
           cargo check --workspace --locked --no-default-features --all-targets
 
   verify-miri-and-python:
@@ -111,6 +113,8 @@ jobs:
             exit 1
           fi
           echo "$out" | grep -q "Usage: lighter_inventory_mm"
+      - name: Verify pair_basis --help exits 0 (lean_pair_basis install smoke)
+        run: LD_LIBRARY_PATH="$PWD/src/native" target/release/pair_basis --help >/dev/null
 
   verify:
     if: ${{ always() }}

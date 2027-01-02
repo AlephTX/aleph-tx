@@ -252,3 +252,39 @@ fn assume_fx_parity_is_shadow_only_and_rejected_by_all_other_modes() {
         );
     }
 }
+
+#[test]
+fn help_flags_and_e4_producer_guard_prevent_offline_smoke_failures() {
+    use std::ffi::OsStr;
+
+    assert!(USAGE.contains("pair_basis --help"));
+    assert!(USAGE.contains("--portfolio-check"));
+    assert!(is_help_flag(Some(OsStr::new("--help"))));
+    assert!(is_help_flag(Some(OsStr::new("-h"))));
+    assert!(!is_help_flag(Some(OsStr::new("--check"))));
+    assert!(!is_help_flag(None));
+
+    for non_producer_cmd in [
+        None,
+        Some("--help"),
+        Some("-h"),
+        Some("--check"),
+        Some("--portfolio-check"),
+    ] {
+        assert!(
+            !should_start_e4_producer(non_producer_cmd.map(OsStr::new)),
+            "must not spawn E4 producer for {non_producer_cmd:?}"
+        );
+    }
+    for producer_cmd in [
+        "--canary",
+        "--portfolio-canary",
+        "--flatten-once",
+        "--portfolio-preflight",
+    ] {
+        assert!(
+            should_start_e4_producer(Some(OsStr::new(producer_cmd))),
+            "must allow E4 producer for {producer_cmd}"
+        );
+    }
+}

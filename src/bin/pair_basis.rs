@@ -446,13 +446,27 @@ async fn run_shadow(cfg: PairBasisConfig, opts: ShadowOptions) -> Result<()> {
     Ok(())
 }
 
+const USAGE: &str = "Usage:\n  pair_basis --help\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS] [--assume-fx-parity]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --flatten-once <config.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --portfolio-check <portfolio.toml> [--state-dir ORIGINAL_DIR]\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS] [--assume-fx-parity]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-flatten-once <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --matrix [--samples N]";
+
+fn is_help_flag(cmd: Option<&std::ffi::OsStr>) -> bool {
+    cmd.is_some_and(|c| c == "--help" || c == "-h")
+}
+
+fn should_start_e4_producer(cmd: Option<&std::ffi::OsStr>) -> bool {
+    cmd.is_some_and(|c| c != "--help" && c != "-h" && c != "--portfolio-check" && c != "--check")
+}
+
 fn main() -> Result<()> {
+    let first_arg = std::env::args_os().nth(1);
+    if is_help_flag(first_arg.as_deref()) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     // Config-only ExecStartPre runs under a different PID in the same unit.
     // Retain the producer until the entire request runtime has shut down.
-    let _producer = std::env::args_os()
-        .nth(1)
-        .filter(|cmd| cmd != "--portfolio-check" && cmd != "--check")
-        .and_then(|_| aleph_tx::order_budget::start_e4_producer());
+    let _producer = should_start_e4_producer(first_arg.as_deref())
+        .then(aleph_tx::order_budget::start_e4_producer)
+        .flatten();
     run_cli()
 }
 
@@ -465,10 +479,13 @@ async fn run_cli() -> Result<()> {
         )
         .init();
     let args: Vec<String> = std::env::args().collect();
-    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS] [--assume-fx-parity]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --flatten-once <config.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --portfolio-check <portfolio.toml> [--state-dir ORIGINAL_DIR]\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS] [--assume-fx-parity]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-flatten-once <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --matrix [--samples N]";
     let Some(cmd) = args.get(1).map(String::as_str) else {
-        bail!("{usage}");
+        bail!("{USAGE}");
     };
+    if matches!(cmd, "--help" | "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     validate_shadow_only_flags(&args)?;
     if let Some(opts) = flatten_options(&args)? {
         let path = &args[2];
@@ -664,7 +681,7 @@ async fn run_cli() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&rows)?);
             Ok(())
         }
-        _ => bail!("{usage}"),
+        _ => bail!("{USAGE}"),
     }
 }
 

@@ -34,6 +34,7 @@ from decimal import Context, Decimal, InvalidOperation, localcontext
 from functools import wraps
 from pathlib import Path
 from typing import Any, overload
+from urllib.parse import quote
 
 if __package__:
     from .quote_consumption import PAIR_ROUTE, PAIR_UNIT, record_consumption
@@ -1871,23 +1872,35 @@ def prune_telemetry_dir(
 def read_ingested_offsets_readonly(db_path):
     """Read committed ingest offsets without acquiring SQLite write locks or mutating schema.
 
-    Honors both `ingest_offsets` and `basis_fill_history` cursors; `prune_telemetry_dir`
+    Opens SQLite strictly with URI `?mode=ro` (plus `PRAGMA query_only=ON`) so closing the
+    connection never triggers a WAL passive checkpoint or mutates the main database file.
+    Honors both `ingest_offsets` and `basis_fill_history` cursors when present; `prune_telemetry_dir`
     additionally performs a full record-bounded EOF scan (`_verified_for_prune`) to veto
     queue-event, truncated, unreadable, or mutated files before unlinking.
     """
     path = Path(db_path)
     if not path.is_file():
         raise FileNotFoundError(f"telemetry database not found: {path}")
-    conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+    uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA query_only=ON")
-        rows = conn.execute(
-            "SELECT i.file,i.inode,min(i.offset,coalesce(h.cursor,i.offset)) AS offset"
-            " FROM ingest_offsets i LEFT JOIN basis_fill_history h"
-            " ON h.session_id=substr(i.file,1,length(i.file)-6)"
-        ).fetchall()
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "ingest_offsets" not in tables:
+            return {}
+        if "basis_fill_history" in tables:
+            rows = conn.execute(
+                "SELECT i.file,i.inode,min(i.offset,coalesce(h.cursor,i.offset)) AS offset"
+                " FROM ingest_offsets i LEFT JOIN basis_fill_history h"
+                " ON h.session_id=substr(i.file,1,length(i.file)-6)"
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT file,inode,offset FROM ingest_offsets").fetchall()
         return {row["file"]: (int(row["inode"]), int(row["offset"])) for row in rows}
     finally:
         conn.close()

@@ -18,4 +18,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# `telemetry_store.py --verify-only-db` opens SQLite with `?mode=ro` + `PRAGMA query_only=ON`
+# (never writing DB/WAL or checkpointing), but SQLite WAL mode still requires `-shm` creation
+# in `/var/lib/aleph-tx-monitor` if `aleph-tx-monitor.service` is stopped; `-` tolerates absence.
 ReadWritePaths=/var/lib/aleph-tx-telemetry -/var/lib/aleph-tx-monitor

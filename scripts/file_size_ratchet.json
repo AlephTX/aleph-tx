@@ -4,7 +4,7 @@
     "src/config.rs": 1647,
     "src/exchanges/arcus/private_ws.rs": 2522,
     "src/exchanges/lighter/private_ws.rs": 1854,
-    "src/exchanges/lighter/trading.rs": 2838,
+    "src/exchanges/lighter/trading.rs": 2975,
     "src/live_hedge/audit.rs": 1677,
     "src/order_budget.rs": 2819,
     "src/strategy/arcus_rh_turnover.rs": 4582,

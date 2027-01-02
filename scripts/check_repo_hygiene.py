@@ -219,8 +219,11 @@ def _count_prod_loc_and_path_attrs(src: str) -> tuple[int, int]:
                 break
         if any(_CFG_TEST_RE.match(a) for a in attrs):
             end_item = _skip_item_body(cleaned, j)
+            end_nonws = end_item
+            while end_nonws > i and cleaned[end_nonws - 1].isspace():
+                end_nonws -= 1
             start_line = cleaned.count("\n", 0, i)
-            end_line = cleaned.count("\n", 0, end_item)
+            end_line = cleaned.count("\n", 0, max(i, end_nonws - 1))
             test_line_spans.append((start_line, end_line))
             i = end_item
             continue
@@ -480,26 +483,131 @@ def _split_top_level_commas(text: str, start: int, end: int) -> list[tuple[int, 
     return chunks
 
 
-def _skip_item_body(text: str, pos: int) -> int:
+_ITEM_KEYWORDS = frozenset(
+    {
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "mod",
+        "use",
+        "type",
+        "const",
+        "static",
+        "union",
+        "extern",
+        "macro_rules",
+    }
+)
+_ITEM_QUALIFIERS = frozenset({"default", "async", "unsafe"})
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _is_rust_item_start(text: str, pos: int) -> bool:
+    """Return True if comment/literal-stripped `text[pos:]` starts a Rust item declaration."""
     n = len(text)
+    i = pos
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            return False
+        m = _IDENT_RE.match(text, i)
+        if not m:
+            return False
+        word = m.group(0)
+        i = m.end()
+        if word == "pub":
+            while i < n and text[i].isspace():
+                i += 1
+            if i < n and text[i] == "(":
+                end_p = _find_matching_delim(text, i, "(", ")")
+                if end_p == -1:
+                    return False
+                i = end_p + 1
+            continue
+        if word in _ITEM_QUALIFIERS:
+            continue
+        return word in _ITEM_KEYWORDS
+    return False
+
+
+def _skip_item_body(text: str, pos: int) -> int:
+    """Skip one Rust item, struct field, enum variant, or statement following `#[cfg(test)]`.
+
+    Item declarations (`fn`, `struct`, `enum`, `impl`, `mod`, `use`, ...) may contain commas in
+    `where` clauses before their `{...}` body or `;`, so they terminate only on top-level `{...}`
+    (plus trailing `;` for `use foo::{...};`), `;`, or an unexpected enclosing `}`.
+    Non-item targets (struct fields, enum variants, match arms) also terminate at a top-level `,`
+    (respecting balanced `<...>`) or before the enclosing `}` so they never swallow following
+    production items.
+    """
+    n = len(text)
+    is_item = _is_rust_item_start(text, pos)
     i = pos
     paren = 0
     bracket = 0
+    angle = 0
+    in_value_expr = False
     while i < n:
         ch = text[i]
         if ch == "(":
             paren += 1
-        elif ch == ")" and paren > 0:
+        elif ch == ")":
+            if paren == 0:
+                return i
             paren -= 1
         elif ch == "[":
             bracket += 1
-        elif ch == "]" and bracket > 0:
+        elif ch == "]":
+            if bracket == 0:
+                return i
             bracket -= 1
         elif paren == 0 and bracket == 0:
+            if not is_item:
+                if ch == "=" and i + 1 < n and text[i + 1] == ">":
+                    # Reset any `<` from a match-arm `if a < b =>` guard before scanning the arm body.
+                    angle = 0
+                    in_value_expr = False
+                    i += 2
+                    continue
+                if (
+                    angle == 0
+                    and ch == "="
+                    and (i == pos or text[i - 1] not in ("=", "!", "<", ">"))
+                    and (i + 1 >= n or text[i + 1] not in ("=", ">"))
+                ):
+                    # After `=` (e.g. enum discriminant `1 << 7,`), ignore `<`/`>` shifts/comparisons.
+                    in_value_expr = True
+                    i += 1
+                    continue
+                if not in_value_expr:
+                    if ch == "<":
+                        angle += 1
+                        i += 1
+                        continue
+                    if ch == ">" and angle > 0 and (i == pos or text[i - 1] not in ("-", "=")):
+                        angle -= 1
+                        i += 1
+                        continue
             if ch == "{":
                 end = _find_matching_delim(text, i, "{", "}")
-                return (end + 1) if end != -1 else n
+                if end == -1:
+                    return n
+                after = end + 1
+                k = after
+                while k < n and text[k].isspace():
+                    k += 1
+                if k < n and ((is_item and text[k] == ";") or (not is_item and text[k] in (",", ";"))):
+                    return k + 1
+                return after
             if ch == ";":
+                return i + 1
+            if ch == "}":
+                # Do not consume the enclosing block/struct/enum's closing brace.
+                return i
+            if not is_item and angle == 0 and ch == ",":
                 return i + 1
         i += 1
     return n
