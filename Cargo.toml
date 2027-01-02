@@ -5,6 +5,7 @@ members = [
     "crates/aleph-domain",
     "crates/aleph-shm",
     "crates/aleph-exec",
+    "crates/aleph-lighter-ffi",
 ]
 resolver = "2"
 
@@ -20,8 +21,10 @@ publish = false
 aleph-abi = { path = "crates/aleph-abi" }
 aleph-domain = { path = "crates/aleph-domain" }
 aleph-exec = { path = "crates/aleph-exec" }
+aleph-lighter-ffi = { path = "crates/aleph-lighter-ffi" }
 aleph-shm = { path = "crates/aleph-shm" }
 anyhow = "1"
+hex = "0.4"
 memmap2 = "0.9"
 rust_decimal = { version = "1", features = ["serde-float", "serde-with-str"] }
 serde = { version = "1", features = ["derive"] }
@@ -53,12 +56,15 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+default = ["venue-lighter"]
+venue-lighter = ["dep:aleph-lighter-ffi"]
 research-replay = ["tokio/test-util"]
 
 [dependencies]
 aleph-abi.workspace = true
 aleph-domain.workspace = true
 aleph-exec.workspace = true
+aleph-lighter-ffi = { workspace = true, optional = true }
 aleph-shm.workspace = true
 anyhow.workspace = true
 memmap2.workspace = true
@@ -76,7 +82,7 @@ k256 = "0.14"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", features = ["serde"] }
 parking_lot = "0.13"
-hex = "0.4"
+hex.workspace = true
 reqwest = { version = "0.13", features = ["json", "multipart", "query"] }
 sha3 = "0.12"
 num-bigint = "0.5"
@@ -88,10 +94,6 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 toml = "1"
 core_affinity = "0.8"
 crossbeam = "0.8"
-
-[build-dependencies]
-hex = "0.4"
-sha2.workspace = true
 
 [dev-dependencies]
 # Paused clock for deterministic async timing tests.

@@ -34,7 +34,7 @@ help:
 	@echo "$(YELLOW)Build Commands:$(NC)"
 	@echo "  make build          - Compile Rust binaries and Go feeder"
 	@echo "  make build-release-portable - Compile portable release binaries (fat LTO, ALEPH_PORTABLE_RELEASE=1) and check RPATH"
-	@echo "  make build-release-lean     - Compile portable lean pair_basis + Go feeder only (fat LTO) and check RPATH"
+	@echo "  make build-release-lean     - Compile portable lean zero-Lighter pair_basis + Go feeder only (fat LTO) and check ELF"
 	@echo "  make build-feeder   - Compile Go feeder only"
 	@echo "  make trade          - Check the trading profile offline"
 	@echo "  make trade MODE=shadow - Run zero-credential read-only SHM shadow observer"
@@ -187,22 +187,26 @@ build-release-portable: build-feeder
 	@echo "$(GREEN)✅ Portable release binaries ready$(NC)"
 
 build-release-lean: build-feeder
-	@echo "$(BLUE)🔨 Building portable lean pair_basis release binary...$(NC)"
+	@echo "$(BLUE)🔨 Building portable lean zero-Lighter pair_basis release binary...$(NC)"
 	ALEPH_PORTABLE_RELEASE=1 \
 	ALEPH_BUILD_GIT_COMMIT="$${ALEPH_BUILD_GIT_COMMIT:-$$(git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)}" \
 	CARGO_PROFILE_RELEASE_LTO=fat \
 	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-	cargo build --locked --release --bin pair_basis
+	cargo build --locked --release --no-default-features --bin pair_basis
 	@if command -v readelf >/dev/null 2>&1; then \
 		dyn_info="$$(readelf -d "$(BIN_DIR)/pair_basis" 2>/dev/null || true)"; \
 		if echo "$$dyn_info" | grep -qE '/Users/|/home/|/tmp/|/__w/'; then \
 			echo "Non-portable DT_RPATH/DT_RUNPATH detected in $(BIN_DIR)/pair_basis" >&2; \
 			exit 1; \
 		fi; \
+		if echo "$$dyn_info" | grep -Fq 'lighter-signer-linux-amd64.so'; then \
+			echo "Lean zero-Lighter pair_basis unexpectedly links lighter-signer-linux-amd64.so" >&2; \
+			exit 1; \
+		fi; \
 	else \
-		echo "readelf not found; skipping Linux DT_RPATH/DT_RUNPATH check"; \
+		echo "readelf not found; skipping Linux DT_RPATH/DT_RUNPATH/DT_NEEDED check"; \
 	fi
-	@echo "$(GREEN)✅ Portable lean pair_basis binary ready$(NC)"
+	@echo "$(GREEN)✅ Portable lean zero-Lighter pair_basis binary ready$(NC)"
 
 # Exchange Targets
 ifeq ($(STRATEGY),lighter_inventory_mm)

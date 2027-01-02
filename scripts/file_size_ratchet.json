@@ -29,7 +29,6 @@
     "src/exchanges/arcus/private_ws.rs": 2,
     "src/exchanges/bulk.rs": 1,
     "src/exchanges/hyperliquid/ws_codec.rs": 1,
-    "src/exchanges/lighter/ffi.rs": 1,
     "src/exchanges/lighter/private_ws.rs": 2,
     "src/exchanges/lighter/public_trades_ws.rs": 1,
     "src/exchanges/lighter/ws_session.rs": 1,

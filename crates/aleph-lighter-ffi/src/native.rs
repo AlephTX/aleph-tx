@@ -1,13 +1,14 @@
-//! Lighter Go Signer FFI Bindings
+//! Lighter Go Signer FFI Bindings (Linux x86-64).
 //!
 //! This module provides Rust bindings to the lighter-go CGO signer library.
 //! The library handles Poseidon2 + Schnorr signing for Lighter DEX transactions.
 //!
-//! Architecture: Rust → FFI → Go CGO → Poseidon2/Schnorr → Signed TX
+//! Architecture: Rust -> FFI -> Go CGO -> Poseidon2/Schnorr -> Signed TX
 
-use k256::elliptic_curve::zeroize::Zeroizing;
+use crate::{SignedTransaction, nul_terminated_secret_bytes, valid_market_id};
 use std::ffi::{CStr, CString, c_void};
 use std::os::raw::{c_char, c_int, c_longlong};
+use zeroize::Zeroizing;
 
 /// C struct for signed transaction response
 #[repr(C)]
@@ -107,13 +108,6 @@ unsafe extern "C" {
     pub fn Free(ptr: *mut c_void);
 }
 
-/// Safe wrapper for SignedTxResponse
-pub struct SignedTransaction {
-    pub tx_type: u8,
-    pub tx_info: String,
-    pub tx_hash: String,
-}
-
 impl SignedTxResponse {
     /// Convert C response to safe Rust struct
     ///
@@ -161,38 +155,18 @@ impl SignedTxResponse {
     }
 }
 
-/// Lighter signer client
+/// Lighter signer client.
 ///
-/// Safety: LighterSigner only holds integer indices. The underlying Go signer
+/// Safety: `LighterSigner` only holds integer indices. The underlying Go signer
 /// state is managed by the Go runtime (global, thread-safe). FFI calls are
-/// stateless lookups by (api_key_index, account_index).
+/// stateless lookups by `(api_key_index, account_index)`.
 pub struct LighterSigner {
     api_key_index: i64,
     account_index: i64,
-    #[cfg(test)]
-    mock_only: bool,
 }
 
 impl LighterSigner {
-    #[cfg(test)]
-    pub(crate) fn offline_for_test() -> Self {
-        Self {
-            api_key_index: 0,
-            account_index: 0,
-            mock_only: false,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mock_for_test(api_key_index: i64, account_index: i64) -> Self {
-        Self {
-            api_key_index,
-            account_index,
-            mock_only: true,
-        }
-    }
-
-    /// Create a new signer instance
+    /// Create a new signer instance.
     pub fn new(
         base_url: &str,
         private_key: &str,
@@ -206,7 +180,7 @@ impl LighterSigner {
         let url_cstr =
             CString::new(base_url).map_err(|_| "Invalid Lighter base URL".to_string())?;
         let key_bytes: Zeroizing<Vec<u8>> =
-            super::super::nul_terminated_secret_bytes(private_key).map_err(str::to_string)?;
+            nul_terminated_secret_bytes(private_key).map_err(str::to_string)?;
 
         // SAFETY: `url_cstr` and `key_bytes` are NUL-terminated for the duration of the FFI call,
         // and any non-null error pointer returned by `CreateClient` is an owned C string freed via `Free`.
@@ -230,12 +204,10 @@ impl LighterSigner {
         Ok(Self {
             api_key_index,
             account_index,
-            #[cfg(test)]
-            mock_only: false,
         })
     }
 
-    /// Sign a create order transaction
+    /// Sign a create order transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_create_order(
         &self,
@@ -252,39 +224,13 @@ impl LighterSigner {
         nonce: i64,
     ) -> Result<SignedTransaction, String> {
         let market_index = market_index.into();
-        if !super::super::valid_market_id(market_index) {
+        if !valid_market_id(market_index) {
             return Err("Invalid Lighter market ID".into());
         }
         let price_c = c_int::try_from(price)
             .map_err(|_| "Lighter order price exceeds C int range (i32::MAX)".to_string())?;
         let trigger_price_c = c_int::try_from(trigger_price)
             .map_err(|_| "Lighter trigger price exceeds C int range (i32::MAX)".to_string())?;
-        #[cfg(test)]
-        if self.mock_only {
-            let tx_info = serde_json::json!({
-                "AccountIndex": self.account_index,
-                "ApiKeyIndex": self.api_key_index,
-                "MarketIndex": market_index,
-                "ClientOrderIndex": client_order_index,
-                "BaseAmount": base_amount,
-                "Price": price,
-                "IsAsk": u8::from(is_ask),
-                "Type": order_type,
-                "TimeInForce": time_in_force,
-                "ReduceOnly": u8::from(reduce_only),
-                "OrderExpiry": order_expiry,
-                "Nonce": nonce,
-            })
-            .to_string();
-            return Ok(SignedTransaction {
-                tx_type: 14,
-                tx_info,
-                tx_hash: format!(
-                    "mock-create-{}-{nonce}-{client_order_index}",
-                    self.api_key_index
-                ),
-            });
-        }
         // SAFETY: argument widths and order match the v1.0.13 release header.
         unsafe {
             let response = SignCreateOrder(
@@ -313,7 +259,7 @@ impl LighterSigner {
         }
     }
 
-    /// Sign a cancel order transaction
+    /// Sign a cancel order transaction.
     pub fn sign_cancel_order(
         &self,
         market_index: impl Into<i64>,
@@ -321,24 +267,8 @@ impl LighterSigner {
         nonce: i64,
     ) -> Result<SignedTransaction, String> {
         let market_index = market_index.into();
-        if !super::super::valid_market_id(market_index) {
+        if !valid_market_id(market_index) {
             return Err("Invalid Lighter market ID".into());
-        }
-        #[cfg(test)]
-        if self.mock_only {
-            let tx_info = serde_json::json!({
-                "AccountIndex": self.account_index,
-                "ApiKeyIndex": self.api_key_index,
-                "MarketIndex": market_index,
-                "Index": order_index,
-                "Nonce": nonce,
-            })
-            .to_string();
-            return Ok(SignedTransaction {
-                tx_type: 15,
-                tx_info,
-                tx_hash: format!("mock-cancel-{}-{nonce}-{order_index}", self.api_key_index),
-            });
         }
         // SAFETY: argument widths and order match the v1.0.13 release header.
         unsafe {
@@ -355,15 +285,8 @@ impl LighterSigner {
         }
     }
 
-    /// Create authentication token for WebSocket
+    /// Create authentication token for WebSocket.
     pub fn create_auth_token(&self, deadline_secs: i64) -> Result<String, String> {
-        #[cfg(test)]
-        if self.mock_only {
-            return Ok(format!(
-                "{deadline_secs}:{}:{}:mock",
-                self.account_index, self.api_key_index
-            ));
-        }
         // SAFETY: argument types match the v1.0.13 header, and any non-null `err`/`str` pointers
         // returned by `CreateAuthToken` are owned C strings freed via `Free`.
         unsafe {
@@ -401,7 +324,10 @@ mod tests {
 
     #[test]
     fn uninitialized_native_client_fails_without_signing() {
-        let signer = LighterSigner::offline_for_test();
+        let signer = LighterSigner {
+            api_key_index: 0,
+            account_index: 0,
+        };
         // No CreateClient, credentials or HTTP: getClient must return an error.
         assert!(signer.sign_cancel_order(0, 1, 0).is_err());
     }
@@ -409,8 +335,6 @@ mod tests {
     #[test]
     #[ignore = "requires explicit credentials and network access"]
     fn test_signer_creation() {
-        // This test requires valid credentials
-        // Skip in CI/CD
         if std::env::var("API_KEY_PRIVATE_KEY").is_err() {
             return;
         }
@@ -436,7 +360,6 @@ mod tests {
         assert!(signer.is_ok());
     }
 
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn native_signer_v1_0_13_concurrent_create_cancel_and_auth_stress() {
         use std::collections::HashSet;
@@ -596,7 +519,6 @@ mod tests {
         let uninit = LighterSigner {
             api_key_index: 251,
             account_index: 999_998,
-            mock_only: false,
         };
         for err in [
             uninit

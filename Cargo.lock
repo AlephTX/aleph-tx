@@ -36,6 +36,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aleph-lighter-ffi"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde_json",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "aleph-shm"
 version = "0.1.0"
 dependencies = [
@@ -54,6 +64,7 @@ dependencies = [
  "aleph-abi",
  "aleph-domain",
  "aleph-exec",
+ "aleph-lighter-ffi",
  "aleph-shm",
  "anyhow",
  "async-trait",

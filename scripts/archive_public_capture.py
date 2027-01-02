@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Partition a sealed public capture and reproduce its original event stream."""
 import argparse
-from contextlib import ExitStack, contextmanager
-from datetime import datetime, timezone
 import errno
 import fcntl
 import gzip
-from hashlib import file_digest, sha256
-from heapq import merge
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory, mkdtemp
 import threading
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
+from hashlib import file_digest, sha256
+from heapq import merge
+from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 
 HOUR_MS = 3_600_000
 MAX_ROW = 2 * 1024 * 1024
@@ -61,12 +61,14 @@ def open_capture(path):
     elif path.suffix == '.zst':
         with subprocess.Popen(['zstd', '-qdc', '--', str(path)], stdout=subprocess.PIPE) as process:
             try:
+                assert process.stdout is not None
                 yield process.stdout
             except BaseException:
                 process.terminate()
                 raise
             finally:
-                process.stdout.close()
+                if process.stdout is not None:
+                    process.stdout.close()
             if process.wait() != 0:
                 raise ValueError('invalid compressed capture')
     else:
@@ -211,7 +213,7 @@ def ingest(source, root):
                         hour = bucket
                     key = venue, domain, channel
                     if key not in writers:
-                        stamp = datetime.fromtimestamp(hour * 3600, timezone.utc).strftime('%Y-%m-%d/%H')
+                        stamp = datetime.fromtimestamp(bucket * 3600, timezone.utc).strftime('%Y-%m-%d/%H')
                         name = f'{venue}/{domain}/{channel}/{stamp}.ndjson.gz'
                         path = staging / name
                         path.parent.mkdir(parents=True, exist_ok=True)
@@ -300,7 +302,9 @@ def records(root, *, source=None):
                 if source is None:
                     payload_hash.update(raw)
                 yield raw
-    if source is None and (sequence + 1 != manifest['records'] or payload_hash.hexdigest() != manifest['stream_sha256']):
+    if source is None and (
+        sequence + 1 != manifest['records'] or payload_hash.hexdigest() != manifest['stream_sha256']
+    ):
         raise ValueError('capture stream hash mismatch')
 
 
@@ -504,7 +508,15 @@ def main():
     os.umask(0o077)
     if args.command == 'ingest':
         result = ingest(args.sealed_capture, args.archive)
-        print(json.dumps({'records': result['records'], 'shards': len(result['shards']), 'stream_sha256': result['stream_sha256']}))
+        print(
+            json.dumps(
+                {
+                    'records': result['records'],
+                    'shards': len(result['shards']),
+                    'stream_sha256': result['stream_sha256'],
+                }
+            )
+        )
     elif args.command == 'prepare-stream':
         result = prepare_verified_stream(args.archive, raw_capture=args.raw_capture)
         print(json.dumps(result))

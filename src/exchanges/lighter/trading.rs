@@ -4138,7 +4138,7 @@ mod tests {
         server.abort();
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(feature = "venue-lighter", target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn native_signer_preserves_mainnet_robinhood_and_testnet_market_ids_offline() {
         for (chain, account, key_idx, markets) in [

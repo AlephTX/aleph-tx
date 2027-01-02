@@ -15,19 +15,20 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-from datetime import datetime, time as dt_time, timedelta, timezone
-from decimal import Decimal, InvalidOperation
-from fractions import Fraction
 import hashlib
-from types import ModuleType
 import json
 import math
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from datetime import time as dt_time
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from pathlib import Path
+from types import ModuleType
+from typing import Any, TypeGuard
 from zoneinfo import ZoneInfo
 
 REQUIRED_TAKER_LATS = (100, 250, 500)
@@ -78,15 +79,15 @@ def _contract_matches(value: Any) -> bool:
     return json.dumps(value, sort_keys=True) == json.dumps(ANT_STRATEGY_CONTRACT, sort_keys=True)
 
 
-def _is_valid_ms(value: Any) -> bool:
+def _is_valid_ms(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _is_pos_int(value: Any) -> bool:
+def _is_pos_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _is_sha256(value: Any) -> bool:
+def _is_sha256(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and SHA256_RE.fullmatch(value) is not None
 
 
@@ -147,7 +148,10 @@ def _engine_hashes_match(
 ) -> bool:
     if not isinstance(expected_engines, dict) or not isinstance(verified_engine_digests, dict):
         return False
-    if set(expected_engines) != set(FROZEN_ANT_ENGINE_FILES) or set(verified_engine_digests) != set(FROZEN_ANT_ENGINE_FILES):
+    if (
+        set(expected_engines) != set(FROZEN_ANT_ENGINE_FILES)
+        or set(verified_engine_digests) != set(FROZEN_ANT_ENGINE_FILES)
+    ):
         return False
     for rel_path in FROZEN_ANT_ENGINE_FILES:
         exp = expected_engines.get(rel_path)
@@ -157,7 +161,7 @@ def _engine_hashes_match(
     return True
 
 
-def _book_stream_ok(stream: Any, start_ms: int, end_ms: int, max_gap_ms: int) -> bool:
+def _book_stream_ok(stream: Any, start_ms: int, end_ms: int, max_gap_ms: int) -> TypeGuard[dict[str, Any]]:
     if not isinstance(stream, dict):
         return False
     events = stream.get("events")
@@ -208,7 +212,10 @@ def _verify_dual_source_continuity(
     arc_stream = continuity.get("arcus_book")
     xyz_stream = continuity.get("xyz_book")
     fund_stream = continuity.get("xyz_funding")
-    if not (_book_stream_ok(arc_stream, start_ms, end_ms, max_gap_ms) and _book_stream_ok(xyz_stream, start_ms, end_ms, max_gap_ms)):
+    if not (
+        _book_stream_ok(arc_stream, start_ms, end_ms, max_gap_ms)
+        and _book_stream_ok(xyz_stream, start_ms, end_ms, max_gap_ms)
+    ):
         return False
     if not (
         isinstance(fund_stream, dict)
@@ -226,14 +233,21 @@ def _verify_dual_source_continuity(
             if not isinstance(item, dict):
                 return False
             gap_s = item.get("gap_s")
-            if not isinstance(gap_s, (int, float)) or isinstance(gap_s, bool) or not (0.0 <= float(gap_s) * 1000.0 <= max_gap_ms):
+            if (
+                not isinstance(gap_s, (int, float))
+                or isinstance(gap_s, bool)
+                or not (0.0 <= float(gap_s) * 1000.0 <= max_gap_ms)
+            ):
                 return False
 
     obs_first_ns = window_result.get("first_rx_ns")
     obs_last_ns = window_result.get("last_rx_ns")
     if not (_is_pos_int(obs_first_ns) and _is_pos_int(obs_last_ns) and obs_first_ns <= obs_last_ns):
         return False
-    if (obs_first_ns // NS_PER_MS) > start_ms + CAPTURE_COVERAGE_TOLERANCE_MS or (obs_last_ns // NS_PER_MS) < end_ms - CAPTURE_COVERAGE_TOLERANCE_MS:
+    if (
+        (obs_first_ns // NS_PER_MS) > start_ms + CAPTURE_COVERAGE_TOLERANCE_MS
+        or (obs_last_ns // NS_PER_MS) < end_ms - CAPTURE_COVERAGE_TOLERANCE_MS
+    ):
         return False
 
     if not isinstance(seal_receipt, dict):
@@ -260,10 +274,18 @@ def _verify_dual_source_continuity(
 
 
 def _openssl_witness_bounds_ms(reply_text: str) -> tuple[int, int] | None:
-    status_lines = [line.split("Status:", 1)[1].strip() for line in reply_text.splitlines() if line.startswith("Status:")]
+    status_lines = [
+        line.split("Status:", 1)[1].strip()
+        for line in reply_text.splitlines()
+        if line.startswith("Status:")
+    ]
     if len(status_lines) != 1 or not status_lines[0].startswith("Granted"):
         return None
-    ts_lines = [line.split("Time stamp:", 1)[1].strip() for line in reply_text.splitlines() if line.startswith("Time stamp:")]
+    ts_lines = [
+        line.split("Time stamp:", 1)[1].strip()
+        for line in reply_text.splitlines()
+        if line.startswith("Time stamp:")
+    ]
     if len(ts_lines) != 1:
         return None
     match = _OPENSSL_TS_RE.fullmatch(ts_lines[0])
@@ -293,8 +315,10 @@ def _openssl_witness_bounds_ms(reply_text: str) -> tuple[int, int] | None:
     if match is None or all(part == "unspecified" for part in match.groups()):
         return None
     sec, ms, us = (0 if part == "unspecified" else int(part, 16) for part in match.groups())
-    if any(value > 999 or (value == 0 and part != "unspecified")
-           for value, part in zip((ms, us), match.groups()[1:])):
+    if any(
+        value > 999 or (value == 0 and part != "unspecified")
+        for value, part in zip((ms, us), match.groups()[1:], strict=True)
+    ):
         return None
     frac = frac_s or ""
     frac_us = int(frac[:6].ljust(6, "0"))
@@ -439,48 +463,48 @@ def verify_rth_ant_provenance(
     frozen_at_ms = prereg_manifest.get("frozen_at_ms")
     start_ms = prereg_manifest.get("decision_start_ms")
     end_ms = prereg_manifest.get("decision_end_ms")
-    valid_times = _is_valid_ms(frozen_at_ms) and _is_valid_ms(start_ms) and _is_valid_ms(end_ms)
     sealed_at_ms = seal_receipt.get("sealed_at_ms") if seal_supplied_ok else None
-    sealed_after_end_ok = bool(valid_times and _is_valid_ms(sealed_at_ms) and sealed_at_ms >= end_ms)
-
-    pre_reg_ok = bool(valid_times and frozen_at_ms <= start_ms < end_ms)
-    expected_bounds = (start_ms * NS_PER_MS, end_ms * NS_PER_MS) if valid_times else None
     actual_bounds = window_result.get("decision_bounds_ns")
-    bounds_matched = bool(
-        expected_bounds is not None
-        and (actual_bounds == list(expected_bounds) or actual_bounds == expected_bounds)
-    )
-    span_ok = bool(valid_times and (end_ms - start_ms) == TEN_HOURS_MS and bounds_matched)
-
     witnessed = int(window_result.get("funding_hours_witnessed", 0))
     missing = int(window_result.get("funding_hours_missing_witness", -1))
-    min_req_hours = max(MIN_WITNESSED_HOURS_10H, _expected_interior_utc_hours(start_ms, end_ms) if valid_times else MIN_WITNESSED_HOURS_10H)
-    funding_cov_ok = bool(valid_times and missing == 0 and witnessed >= min_req_hours)
-
     expected_date = prereg_manifest.get("expected_rth_date_et")
-    rth_dates = (
-        _covered_us_rth_dates(
+    session_decl = prereg_manifest.get("market_session")
+
+    valid_start_ms: int | None = None
+    if _is_valid_ms(frozen_at_ms) and _is_valid_ms(start_ms) and _is_valid_ms(end_ms):
+        valid_start_ms = start_ms
+        sealed_after_end_ok = bool(_is_valid_ms(sealed_at_ms) and sealed_at_ms >= end_ms)
+        pre_reg_ok = bool(frozen_at_ms <= start_ms < end_ms)
+        expected_bounds = (start_ms * NS_PER_MS, end_ms * NS_PER_MS)
+        bounds_matched = actual_bounds == list(expected_bounds) or actual_bounds == expected_bounds
+        span_ok = bool((end_ms - start_ms) == TEN_HOURS_MS and bounds_matched)
+        min_req_hours = max(MIN_WITNESSED_HOURS_10H, _expected_interior_utc_hours(start_ms, end_ms))
+        funding_cov_ok = bool(missing == 0 and witnessed >= min_req_hours)
+        rth_dates = _covered_us_rth_dates(
             start_ms,
             end_ms,
             require_monday=True,
             expected_rth_date_et=expected_date if isinstance(expected_date, str) else None,
         )
-        if valid_times
-        else []
-    )
-    session_decl = prereg_manifest.get("market_session")
-    session_ok = expected_date in rth_dates and session_decl == "us_equities_rth" and prereg_manifest.get("require_monday") is True
-
-    continuity_ok = (
-        _verify_dual_source_continuity(
+        continuity_ok = _verify_dual_source_continuity(
             prereg_manifest,
             window_result=window_result,
             seal_receipt=seal_receipt,
             start_ms=start_ms,
             end_ms=end_ms,
         )
-        if valid_times
-        else False
+    else:
+        sealed_after_end_ok = False
+        pre_reg_ok = False
+        span_ok = False
+        funding_cov_ok = False
+        rth_dates = []
+        continuity_ok = False
+
+    session_ok = (
+        expected_date in rth_dates
+        and session_decl == "us_equities_rth"
+        and prereg_manifest.get("require_monday") is True
     )
 
     checks = {
@@ -498,18 +522,20 @@ def verify_rth_ant_provenance(
         "sealed_segment_hashes_verified": bool(
             seal_supplied_ok and _segment_hashes_match(seal_receipt.get("segment_sha256"), verified_segment_digests)
         ),
-        "frozen_engine_hashes_verified": _engine_hashes_match(prereg_manifest.get("frozen_engine_sha256"), verified_engine_digests),
+        "frozen_engine_hashes_verified": _engine_hashes_match(
+            prereg_manifest.get("frozen_engine_sha256"), verified_engine_digests
+        ),
     }
     structural_checks_passed = all(checks.values())
     if external_witness is None:
         witness_ok, witness_time_ms, witness_detail = False, None, "external_witness_not_supplied"
-    elif not (valid_times and _is_sha256(verified_prereg_sha256)):
+    elif valid_start_ms is None or not _is_sha256(verified_prereg_sha256):
         witness_ok, witness_time_ms, witness_detail = False, None, "missing_prereg_sha256_or_decision_start_ms"
     else:
         witness_ok, witness_time_ms, witness_detail = verify_rfc3161_witness(
             external_witness,
             expected_prereg_sha256=verified_prereg_sha256,
-            decision_start_ms=start_ms,
+            decision_start_ms=valid_start_ms,
             trusted_ca_path=trusted_tsa_ca_path,
         )
     checks["independent_preregistration_witness_verified"] = witness_ok
@@ -668,7 +694,8 @@ def _summarize_rwa_arm(summary: dict[str, Any], arm_name: str, *, exclude_nvda: 
         actual_full = frozenset(markets.keys())
         if actual_full != EXPECTED_RWA_FULL_MARKETS:
             raise ValueError(
-                f"W15 RWA full_6markets set mismatch: expected {sorted(EXPECTED_RWA_FULL_MARKETS)}, got {sorted(actual_full)}"
+                "W15 RWA full_6markets set mismatch: "
+                f"expected {sorted(EXPECTED_RWA_FULL_MARKETS)}, got {sorted(actual_full)}"
             )
         arm = (summary.get("aggregate_6markets") or {}).get(arm_name)
         if not arm:
@@ -686,7 +713,8 @@ def _summarize_rwa_arm(summary: dict[str, Any], arm_name: str, *, exclude_nvda: 
     actual_ex_nvda = frozenset(sym for sym in markets if sym != "NVDA")
     if actual_ex_nvda != EXPECTED_RWA_EX_NVDA_MARKETS:
         raise ValueError(
-            f"W15 RWA ex-NVDA market set mismatch: expected {sorted(EXPECTED_RWA_EX_NVDA_MARKETS)}, got {sorted(actual_ex_nvda)}"
+            "W15 RWA ex-NVDA market set mismatch: "
+            f"expected {sorted(EXPECTED_RWA_EX_NVDA_MARKETS)}, got {sorted(actual_ex_nvda)}"
         )
 
     core_vol = 0.0
@@ -792,7 +820,11 @@ def evaluate_w15_rwa_gate(
         for row, inputs in ((full, [summary["aggregate_6markets"][arm_name]]), (ex_nvda, market_arms)):
             evidence = _rwa_cost_evidence(inputs, max_cost_per_million)
             row["cost_evidence"] = evidence
-            row["pass_cost_le_threshold"] = evidence == "within_threshold" and row["terminal_flat_all"] and not row["drawdown_58_breached"]
+            row["pass_cost_le_threshold"] = (
+                evidence == "within_threshold"
+                and row["terminal_flat_all"]
+                and not row["drawdown_58_breached"]
+            )
         ex_nvda["core_maker_usd"] = round(ex_nvda["core_maker_usd"], 2)
         ex_nvda["dual_usd"] = round(ex_nvda["dual_usd"], 2)
         ex_nvda["terminal_liq_cash_usd"] = round(ex_nvda["terminal_liq_cash_usd"], 4)
@@ -867,8 +899,9 @@ def _verify_w15_rwa_formal_receipt(
     )
 
     frozen_map = receipt.get("frozen_method_sha256")
-    method_ok = isinstance(frozen_map, dict) and set(frozen_map.keys()) == set(FROZEN_RWA_METHOD_FILES)
-    if method_ok:
+    method_ok = False
+    if isinstance(frozen_map, dict) and set(frozen_map.keys()) == set(FROZEN_RWA_METHOD_FILES):
+        method_ok = True
         for rel_path in FROZEN_RWA_METHOD_FILES:
             target = (repo_root / rel_path).resolve()
             exp_sha = frozen_map.get(rel_path)
@@ -1048,7 +1081,13 @@ def _collect_segment_hashes(capture_dirs: list[Path], seal_receipt: dict[str, An
     return digests
 
 
-def _run_pinned_replay(source: bytes, path: Path, captures: list[Path], contract: dict, bounds: tuple[int, int] | None) -> dict:
+def _run_pinned_replay(
+    source: bytes,
+    path: Path,
+    captures: list[Path],
+    contract: dict[str, Any],
+    bounds: tuple[int, int] | None,
+) -> dict[str, Any]:
     # Compile exactly the bytes fingerprinted by the caller. Dataclasses need
     # a module registration while their types are built.
     name = "_ant_rth_" + hashlib.sha256(source).hexdigest()
@@ -1263,10 +1302,13 @@ def run_rth_ant_cli(
     except FileNotFoundError:
         source = None
     eng_digests = {engine_key: hashlib.sha256(source).hexdigest()} if source is not None else {}
-    qualified_engine = _contract_matches(declared) and _engine_hashes_match((manifest or {}).get("frozen_engine_sha256"), eng_digests)
+    qualified_engine = _contract_matches(declared) and _engine_hashes_match(
+        (manifest or {}).get("frozen_engine_sha256"), eng_digests
+    )
     raw = {}
     if source is not None and (role == "selection_dev_dryrun" or qualified_engine):
-        raw = _run_pinned_replay(source, path, capture_dirs, declared if qualified_engine else ANT_STRATEGY_CONTRACT, decision_bounds_ns)
+        replay_contract = declared if (qualified_engine and isinstance(declared, dict)) else ANT_STRATEGY_CONTRACT
+        raw = _run_pinned_replay(source, path, capture_dirs, replay_contract, decision_bounds_ns)
     seg_digests = _collect_segment_hashes(capture_dirs, seal_receipt)
     report = evaluate_rth_ant_gate(
         raw,
@@ -1300,10 +1342,30 @@ def main() -> int:
     p_ant = sub.add_parser("rth-ant", help="Run frozen EXP-ARB-A2 ANT gate on sealed captures")
     p_ant.add_argument("--capture-dirs", nargs="+", type=Path, required=True)
     p_ant.add_argument("--role", choices=("monday_rth_oos", "selection_dev_dryrun"), required=True)
-    p_ant.add_argument("--prereg-manifest", type=Path, default=None, help="Pre-capture frozen plan JSON (required for monday_rth_oos GO)")
-    p_ant.add_argument("--seal-receipt", type=Path, default=None, help="Post-capture seal receipt JSON referencing prereg SHA-256")
-    p_ant.add_argument("--external-witness", type=Path, default=None, help="External RFC 3161 TSA preregistration witness JSON")
-    p_ant.add_argument("--trusted-tsa-ca", type=Path, default=None, help="Explicit trusted TSA CA PEM file (never embedded)")
+    p_ant.add_argument(
+        "--prereg-manifest",
+        type=Path,
+        default=None,
+        help="Pre-capture frozen plan JSON (required for monday_rth_oos GO)",
+    )
+    p_ant.add_argument(
+        "--seal-receipt",
+        type=Path,
+        default=None,
+        help="Post-capture seal receipt JSON referencing prereg SHA-256",
+    )
+    p_ant.add_argument(
+        "--external-witness",
+        type=Path,
+        default=None,
+        help="External RFC 3161 TSA preregistration witness JSON",
+    )
+    p_ant.add_argument(
+        "--trusted-tsa-ca",
+        type=Path,
+        default=None,
+        help="Explicit trusted TSA CA PEM file (never embedded)",
+    )
     p_ant.add_argument(
         "--require-witness-preflight",
         action="store_true",
@@ -1316,7 +1378,12 @@ def main() -> int:
         help="Verify external RFC 3161 TSA preregistration witness before dataset reads",
     )
     p_pre.add_argument("--prereg-manifest", type=Path, required=True, help="Pre-capture frozen plan JSON")
-    p_pre.add_argument("--external-witness", type=Path, default=None, help="External RFC 3161 TSA preregistration witness JSON")
+    p_pre.add_argument(
+        "--external-witness",
+        type=Path,
+        default=None,
+        help="External RFC 3161 TSA preregistration witness JSON",
+    )
     p_pre.add_argument("--trusted-tsa-ca", type=Path, default=None, help="Explicit trusted TSA CA PEM file")
     p_pre.add_argument("--output", type=Path, default=None)
 
@@ -1324,7 +1391,12 @@ def main() -> int:
     p_rwa.add_argument("--role", choices=("formal", "diagnostic"), default="formal")
     p_rwa.add_argument("--rwa-summary-json", type=Path, required=True)
     p_rwa.add_argument("--max-cost-per-million", type=float, default=20.0)
-    p_rwa.add_argument("--seal-receipt", type=Path, default=None, help="Post-capture seal receipt JSON verifying sealed RWA input segments")
+    p_rwa.add_argument(
+        "--seal-receipt",
+        type=Path,
+        default=None,
+        help="Post-capture seal receipt JSON verifying sealed RWA input segments",
+    )
     p_rwa.add_argument("--output", type=Path, required=True)
 
     p_w17 = sub.add_parser("w17-crash-pause-verify", help="Verify frozen W17+ artifact SHA-256")

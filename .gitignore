@@ -1,16 +1,13 @@
 # Build outputs
 /target/
 **/*.rs.bk
-feeder/feeder
 feeder/feeder-app
 feeder/perp-capture
-feeder/lighter_feeder
-feeder/simple_mm
-feeder/market_maker
 
-# IDE
+# IDE and local editor tools
 .idea/
 .vscode/
+.trae/
 *.swp
 *.swo
 
@@ -66,6 +63,8 @@ skills-lock.json
 # Temporary review/prompt files
 claude_prompt.md
 deep_review_*.md
+review_*/
+.screenshots/
 .gstack/
 AGENT_HANDOFF.md
 AGENT_HANDOFF.md.lock
@@ -73,6 +72,10 @@ AGENT_HANDOFF.md.lock
 
 # Python
 __pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+uv.lock
 
 # Local-only live calibration records (may contain account/fill details; never commit)
 docs/*CALIBRATION*.md

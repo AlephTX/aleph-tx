@@ -423,7 +423,11 @@ pub async fn run_canary_preflight(config_path: &Path, env_path: &Path) -> Result
     report.push("rh_flat", true, "standard & flat");
     tracing::info!("{}", report.summary_line());
 
-    let signer_ready = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let signer_ready = cfg!(all(
+        feature = "venue-lighter",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ));
     let fee_tier = arc_stats_res
         .as_ref()
         .and_then(|s| s.trading_fee_tier.as_ref());

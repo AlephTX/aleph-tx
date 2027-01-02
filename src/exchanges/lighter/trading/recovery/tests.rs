@@ -310,7 +310,7 @@ async fn reconcile_non_flat_confirms_nonzero_position_without_flattening() {
     assert_eq!(served.load(std::sync::atomic::Ordering::Acquire), 2);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "venue-lighter", target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 async fn signed_maker_partial_fill_can_be_canceled_and_closed_without_the_feeder() {
     use serde_json::{Value, json};

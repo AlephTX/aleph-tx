@@ -406,8 +406,12 @@ fn read_env(path: &Path) -> Result<HashMap<String, Zeroizing<String>>> {
 
 pub(super) fn require_platform() -> Result<()> {
     ensure!(
-        cfg!(all(target_os = "linux", target_arch = "x86_64")),
-        "Live trading requires Linux x86-64 with the bundled Lighter signer"
+        cfg!(all(
+            feature = "venue-lighter",
+            target_os = "linux",
+            target_arch = "x86_64"
+        )),
+        "Live trading requires the venue-lighter feature and Linux x86-64 with the bundled Lighter signer"
     );
     Ok(())
 }

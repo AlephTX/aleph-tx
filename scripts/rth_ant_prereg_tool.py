@@ -15,14 +15,15 @@ from __future__ import annotations
 
 import argparse
 import base64
-from datetime import date, datetime, time as dt_time
 import gzip
 import hashlib
 import json
-from pathlib import Path
 import subprocess
 import sys
 import time
+from datetime import date, datetime
+from datetime import time as dt_time
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -93,7 +94,10 @@ def create_prereg_manifest(
 
     target_date = date.fromisoformat(rth_date_str)
     if not allow_non_monday and target_date.weekday() != 0:
-        raise ValueError(f"{rth_date_str} is weekday {target_date.weekday()}, expected Monday (pass --allow-non-monday to override)")
+        raise ValueError(
+            f"{rth_date_str} is weekday {target_date.weekday()}, expected Monday "
+            "(pass --allow-non-monday to override)"
+        )
 
     start_time = _parse_hhmm(window_start_et)
     start_dt = datetime.combine(target_date, start_time, tzinfo=ET_TZ)
@@ -102,7 +106,8 @@ def create_prereg_manifest(
     frozen_at_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     if frozen_at_ms > decision_start_ms:
         raise ValueError(
-            f"preregistration frozen_at_ms={frozen_at_ms} exceeds decision_start_ms={decision_start_ms}; cannot pre-register after start"
+            f"preregistration frozen_at_ms={frozen_at_ms} exceeds decision_start_ms={decision_start_ms}; "
+            "cannot pre-register after start"
         )
 
     covered = _covered_us_rth_dates(
@@ -113,7 +118,8 @@ def create_prereg_manifest(
     )
     if covered != [target_date.isoformat()]:
         raise ValueError(
-            f"10h window starting {window_start_et} ET does not cover full US equities RTH 09:30-16:00 ET on {target_date.isoformat()}"
+            f"10h window starting {window_start_et} ET does not cover full US equities RTH "
+            f"09:30-16:00 ET on {target_date.isoformat()}"
         )
 
     engine_hashes: dict[str, str] = {}
@@ -146,7 +152,9 @@ def create_prereg_manifest(
         "frozen_at_ms": frozen_at_ms,
         "decision_start_ms": decision_start_ms,
         "decision_end_ms": decision_end_ms,
-        "decision_start_utc": datetime.fromtimestamp(decision_start_ms / 1000.0, tz=datetime.now().astimezone().tzinfo).astimezone(ZoneInfo("UTC")).isoformat(),
+        "decision_start_utc": datetime.fromtimestamp(
+            decision_start_ms / 1000.0, tz=ZoneInfo("UTC")
+        ).isoformat(),
         "decision_end_utc": datetime.fromtimestamp(decision_end_ms / 1000.0, tz=ZoneInfo("UTC")).isoformat(),
     }
 
@@ -374,7 +382,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pre = sub.add_parser("prereg", help="Create pre-capture RTH preregistration manifest")
     p_pre.add_argument("--rth-date", required=True, help="Target ET session date (YYYY-MM-DD)")
-    p_pre.add_argument("--window-start-et", default="07:00", help="10h decision window start in ET (default 07:00 -> 17:00 ET)")
+    p_pre.add_argument(
+        "--window-start-et",
+        default="07:00",
+        help="10h decision window start in ET (default 07:00 -> 17:00 ET)",
+    )
     p_pre.add_argument("--output", type=Path, required=True)
     p_pre.add_argument("--allow-non-monday", action="store_true")
     p_pre.add_argument("--force", action="store_true")

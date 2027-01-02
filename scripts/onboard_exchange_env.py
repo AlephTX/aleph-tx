@@ -9,14 +9,14 @@ Never prints or logs secret values. Emits strictly scoped runtime env files
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import grp
 import json
 import os
-from pathlib import Path
 import pwd
 import re
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -357,7 +357,9 @@ def _known_keys_for_spec(spec: VenueSpec, env: dict[str, str]) -> list[str]:
     return [k for k in ordered if not (k in seen or seen.add(k))]
 
 
-def audit_env_dict(env: dict[str, str], duplicates: list[str] | None = None, *, env_path: str = "<memory>") -> dict[str, Any]:
+def audit_env_dict(
+    env: dict[str, str], duplicates: list[str] | None = None, *, env_path: str = "<memory>"
+) -> dict[str, Any]:
     """Audit all venue sections without returning any secret values."""
     dup_set = set(duplicates or ())
     venues_report: dict[str, dict[str, Any]] = {}
@@ -607,10 +609,22 @@ def main(argv: list[str] | None = None) -> int:
     p_split = sub.add_parser("split", help="Emit isolated runtime env files from unified env")
     p_split.add_argument("--env", type=Path, required=True)
     p_split.add_argument("--out-dir", type=Path, required=True)
-    p_split.add_argument("--trading-mode", default=None, help="Octal mode for trading env files (default 0600, or 0640 with --group / /etc/aleph-tx)")
+    p_split.add_argument(
+        "--trading-mode",
+        default=None,
+        help="Octal mode for trading env files (default 0600, or 0640 with --group / /etc/aleph-tx)",
+    )
     p_split.add_argument("--owner", default=None, help="Optional owner user or uid for trading env files")
-    p_split.add_argument("--group", default=None, help="Optional group name or gid for trading env files (e.g. aleph-tx-trader)")
-    p_split.add_argument("--dir-mode", default=None, help="Optional octal mode to apply to --out-dir (default preserves existing dirs)")
+    p_split.add_argument(
+        "--group",
+        default=None,
+        help="Optional group name or gid for trading env files (e.g. aleph-tx-trader)",
+    )
+    p_split.add_argument(
+        "--dir-mode",
+        default=None,
+        help="Optional octal mode to apply to --out-dir (default preserves existing dirs)",
+    )
 
     args = parser.parse_args(argv)
     if not args.env.is_file():

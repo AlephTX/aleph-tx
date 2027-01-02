@@ -12,14 +12,13 @@ existing catalog. Identical bytes retain path aliases but count only once.
 """
 
 import argparse
-from collections import Counter
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import re
 import stat
-
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
 
 CAMPAIGN_PREFIXES = ("2026-", "extended-lighter-", "extended-index-smoke-", "robinhood-",
                      "hyperliquid-public-", "public-venues-", "binance-reference-")
@@ -85,7 +84,10 @@ def _digest_unchanged(path):
             digest.update(chunk)
         after = os.fstat(stream.fileno())
     current = path.lstat()
-    signature = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+    def signature(s: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
     if signature(before) != signature(after) or signature(after) != signature(current):
         raise ValueError("archive changed while hashing")
     return digest.hexdigest(), after.st_size
@@ -141,7 +143,9 @@ def inventory_public_sources(root):
             if child.is_symlink():
                 skipped["symlink"] += 1
             elif child.is_dir():
-                if child.name not in {"raw", "segments", "metadata"} and not re.fullmatch(r"metadata-\d{3}", child.name):
+                if child.name not in {"raw", "segments", "metadata"} and not re.fullmatch(
+                    r"metadata-\d{3}", child.name
+                ):
                     skip_directory(child, "excluded_campaign_directory")
                     continue
                 for path in sorted(child.iterdir()):
@@ -162,7 +166,9 @@ def inventory_public_sources(root):
         location = {"relative_path": str(path.relative_to(root)), **hint}
         if digest in by_digest:
             by_digest[digest]["aliases"].append(location)
-            by_digest[digest]["artifact_types"] = sorted(set(by_digest[digest]["artifact_types"]) | {hint["artifact_type"]})
+            by_digest[digest]["artifact_types"] = sorted(
+                set(by_digest[digest]["artifact_types"]) | {hint["artifact_type"]}
+            )
             if by_digest[digest]["source_family_hint"] != location["source_family_hint"]:
                 by_digest[digest]["source_family_hint"] = "mixed_or_unknown"
         else:
@@ -175,8 +181,11 @@ def inventory_public_sources(root):
     archives = [a for a in artifacts if "market_data_archive" in a["artifact_types"]]
     metadata = [a for a in artifacts if "public_metadata" in a["artifact_types"]]
     locations = [location for a in artifacts for location in [a, *a["aliases"]]]
-    report = {"schema_version": 2, "scope": "allowlisted public archives and market/fee snapshots; not a coverage or fee eligibility certificate",
-              "campaigns": campaigns, "artifacts": artifacts,
+    report = {
+        "schema_version": 2,
+        "scope": "allowlisted public archives and market/fee snapshots; not a coverage or fee eligibility certificate",
+        "campaigns": campaigns,
+        "artifacts": artifacts,
               "unique_artifacts": len(artifacts), "unique_archives": len(archives), "unique_metadata": len(metadata),
               "archive_path_count": sum(a["artifact_type"] == "market_data_archive" for a in locations),
               "metadata_path_count": sum(a["artifact_type"] == "public_metadata" for a in locations),

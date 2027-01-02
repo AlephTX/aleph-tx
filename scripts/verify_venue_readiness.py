@@ -10,11 +10,11 @@ requests when `--live` is explicitly enabled.
 from __future__ import annotations
 
 import argparse
-from decimal import Decimal, InvalidOperation
 import json
-from pathlib import Path
 import re
 import sys
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError
 from urllib.parse import urlencode
