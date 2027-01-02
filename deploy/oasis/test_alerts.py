@@ -1541,14 +1541,26 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
                     "state": "ready",
                     "as_of": as_of,
                     "positions": [
-                        {"symbol": "xyz:WDC", "size": "-0.1", "entry": "100.0", "unrealized_pnl": "0", "liquidation": "102.0"}
+                        {
+                            "symbol": "xyz:WDC",
+                            "size": "-0.1",
+                            "entry": "100.0",
+                            "unrealized_pnl": "0",
+                            "liquidation": "102.0",
+                        }
                     ],
                 },
                 "Arcus": {
                     "state": "ready",
                     "as_of": as_of,
                     "positions": [
-                        {"symbol": "WDC-USD", "size": "0.1", "entry": "100.0", "unrealized_pnl": "0", "liquidation": None}
+                        {
+                            "symbol": "WDC-USD",
+                            "size": "0.1",
+                            "entry": "100.0",
+                            "unrealized_pnl": "0",
+                            "liquidation": None,
+                        }
                     ],
                 },
             },
@@ -1567,14 +1579,26 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
                     "state": "ready",
                     "as_of": as_of,
                     "positions": [
-                        {"symbol": "xyz:WDC", "size": "-0.1", "entry": "300.0", "unrealized_pnl": "0", "liquidation": "106.0"}
+                        {
+                            "symbol": "xyz:WDC",
+                            "size": "-0.1",
+                            "entry": "300.0",
+                            "unrealized_pnl": "0",
+                            "liquidation": "106.0",
+                        }
                     ],
                 },
                 "Arcus": {
                     "state": "ready",
                     "as_of": as_of,
                     "positions": [
-                        {"symbol": "WDC-USD", "size": "0.1", "entry": "300.0", "unrealized_pnl": "0", "liquidation": None}
+                        {
+                            "symbol": "WDC-USD",
+                            "size": "0.1",
+                            "entry": "300.0",
+                            "unrealized_pnl": "0",
+                            "liquidation": None,
+                        }
                     ],
                 },
             },
@@ -1591,16 +1615,44 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
                     "state": "ready",
                     "as_of": as_of,
                     "positions": [
-                        {"symbol": "xyz:NVDA", "size": "0.2", "entry": "50.0", "mark": "100.0", "unrealized_pnl": "0", "liquidation": "88.0"},
-                        {"symbol": "xyz:MU", "size": "0.2", "entry": "100.0", "mark": "100.0", "unrealized_pnl": "0", "liquidation": "60.0"},
+                        {
+                            "symbol": "xyz:NVDA",
+                            "size": "0.2",
+                            "entry": "50.0",
+                            "mark": "100.0",
+                            "unrealized_pnl": "0",
+                            "liquidation": "88.0",
+                        },
+                        {
+                            "symbol": "xyz:MU",
+                            "size": "0.2",
+                            "entry": "100.0",
+                            "mark": "100.0",
+                            "unrealized_pnl": "0",
+                            "liquidation": "60.0",
+                        },
                     ],
                 },
                 "Entropy": {
                     "state": "ready",
                     "as_of": as_of,
                     "positions": [
-                        {"symbol": "io:NVDA", "size": "-0.2", "entry": "50.0", "mark": "100.0", "unrealized_pnl": "0", "liquidation": None},
-                        {"symbol": "io:MU", "size": "-0.2", "entry": "100.0", "mark": "100.0", "unrealized_pnl": "0", "liquidation": None},
+                        {
+                            "symbol": "io:NVDA",
+                            "size": "-0.2",
+                            "entry": "50.0",
+                            "mark": "100.0",
+                            "unrealized_pnl": "0",
+                            "liquidation": None,
+                        },
+                        {
+                            "symbol": "io:MU",
+                            "size": "-0.2",
+                            "entry": "100.0",
+                            "mark": "100.0",
+                            "unrealized_pnl": "0",
+                            "liquidation": None,
+                        },
                     ],
                 },
             },
