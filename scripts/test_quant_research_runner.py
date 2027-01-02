@@ -19,6 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from _research_test_fixtures import healthy_metrics  # noqa: E402
+from _test_tmp import non_sealed_tempdir  # noqa: E402
 from quant_breaker_suite import BreakerThresholds, run_breaker_suite  # noqa: E402
 from quant_research_runner import (  # noqa: E402
     RunnerGateBlockedError,
@@ -40,7 +41,7 @@ def _exec_safe_tempdir() -> TemporaryDirectory[str]:
 
 class QuantResearchRunnerTest(unittest.TestCase):
     def test_write_inventory_refusal_never_publishes_candidate(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             source, out, inv = root / "input", root / "out", root / "write"
             source.write_text(json.dumps(healthy_metrics(with_duration=True)))
@@ -72,7 +73,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(previous, {p.name: p.read_bytes() for p in out.iterdir()})
 
     def test_interrupted_publication_restores_previous_reports_and_allows_retry(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             source, out, inv = root / "input", root / "out", root / "inventory"
 
@@ -101,7 +102,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(Path(entry["path"]).read_bytes()).hexdigest(), entry["sha256"])
 
     def test_input_hash_uses_the_parsed_utf8_bytes_only(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             source = root / "metrics.json"
             output = root / "out"
@@ -141,7 +142,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
                     run()
 
     def test_closed_loop_replays_checked_snapshot_and_preserves_path_precedence(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             parent, cwd = root / "suite", root / "cwd"
             parent.mkdir()
@@ -187,7 +188,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
                 parent.chmod(0o755)
 
     def test_diagnostic_and_admission_have_distinct_reasons(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             source, out = root / "input", root / "out"
             payload = healthy_metrics(with_duration=True)
@@ -208,7 +209,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
                 self.assertIn("ADMISSION_READY", display)
 
     def test_capacity_and_coverage_control_candidate_status(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             inp = root / "fixture.json"
             payload = healthy_metrics(with_funding=False)
@@ -286,7 +287,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertIn("REJECTED_INCOMPLETE_COVERAGE", html)
 
     def test_unrun_parameter_arm_and_unaudited_arm_have_distinct_inventory_status(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             path = Path(tmp)
             inputs = path / "metrics.json"
             inventory = path / "inventory.ndjson"
@@ -325,7 +326,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(evaluate(healthy_metrics(with_duration=True))["recommended_status"], "CANDIDATE")
 
     def test_blocks_sealed_w41_path_unless_override_set(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             sealed = root / "10_bronze_raw" / "tokyo-crypto-w41.ndjson.gz"
             sealed.parent.mkdir(parents=True, exist_ok=True)
@@ -341,7 +342,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertFalse((root / "out").exists())
 
     def test_blocks_dead_hypothesis_before_artifact_creation(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             inp = root / "report.json"
             inp.write_text(json.dumps(healthy_metrics()), encoding="utf-8")
@@ -364,7 +365,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertFalse((root / "out").exists())
 
     def test_healthy_run_writes_artifacts_and_hashes(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             inp = root / "healthy.json"
             inv = root / "inventory.ndjson"
@@ -395,7 +396,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(json.loads(lines[0])["status"], "CANDIDATE")
 
     def test_killed_run_records_dead_status_and_blocks_repeat_without_reopen(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             inp = root / "killed.json"
             inv = root / "inventory.ndjson"
@@ -504,7 +505,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertEqual(ts_obj.get("input_sha256"), manifest["artifacts"]["input"]["sha256"])
 
     def test_split_role_default_inventory_recording_and_mcum_passthrough(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             inp = root / "healthy.json"
             payload = healthy_metrics()
@@ -593,7 +594,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertFalse(mock_diag_inv.exists())
 
     def test_runner_enforces_selection_dev_over_holdout_and_rejects_sub_10h_candidate(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             dual_path = root / "dual.json"
             dual_path.write_text(
@@ -662,7 +663,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertNotEqual(m_short["recommended_status"], "CANDIDATE")
 
     def test_strict_rejects_missing_duration_and_missing_evidence_maps_to_incomplete(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             p_missing_cov = root / "no_dur.json"
             p_missing_cov.write_text(json.dumps(healthy_metrics()), encoding="utf-8")
@@ -790,7 +791,7 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertNotIn("incomplete_10h_coverage", m_unverified["kill_reason"])
 
     def test_purged_cv_none_purged_kfold_and_cpcv_with_embargo_and_pbo(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with non_sealed_tempdir() as tmp:
             root = Path(tmp)
             inv = root / "inv.ndjson"
             payload = healthy_metrics(with_duration=True)

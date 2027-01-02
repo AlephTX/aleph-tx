@@ -5,20 +5,20 @@ import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import quant_research_runner as runner
 from _research_test_fixtures import _audited_funding, attach_tape_binding, healthy_metrics
+from _test_tmp import non_sealed_tempdir
 from quant_breaker_suite import BreakerThresholds
 from quant_trial_ledger import TrialLedgerError, audit_budget
 
 
 class TrialAccountingTests(unittest.TestCase):
     def setUp(self):
-        root = TemporaryDirectory()
+        root = non_sealed_tempdir()
         self.addCleanup(root.cleanup)
         self.root = Path(root.name)
         self.inv = self.root / "inventory.ndjson"

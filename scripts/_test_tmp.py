@@ -4,8 +4,27 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+_TEMPDIR_SEALED_COLLISION_RE = re.compile(
+    r"(?:^|(?<![A-Za-z0-9])|(?<=[a-z])(?=[A-Z]))(?i:w|window[_-]?|win[_-]?)0*4[123](?![0-9])",
+)
+
+
+def non_sealed_tempdir(
+    *,
+    prefix: str | None = None,
+    dir: Path | str | None = None,
+) -> TemporaryDirectory[str]:
+    """Return a TemporaryDirectory whose random basename never collides with sealed W41-W43 guards."""
+    for _ in range(16):
+        tmp = TemporaryDirectory(prefix=prefix, dir=dir)
+        if not _TEMPDIR_SEALED_COLLISION_RE.search(Path(tmp.name).name):
+            return tmp
+        tmp.cleanup()
+    raise RuntimeError("failed to allocate temporary directory free of sealed W41-W43 token")
 
 
 def _dir_allows_exec(path: Path) -> bool:
@@ -29,7 +48,7 @@ def exec_safe_tempdir(base_dir: Path | None = None) -> TemporaryDirectory[str]:
     try:
         local_cache.mkdir(parents=True, exist_ok=True)
         if _dir_allows_exec(local_cache):
-            return TemporaryDirectory(dir=local_cache)
+            return non_sealed_tempdir(dir=local_cache)
     except OSError:
         pass
-    return TemporaryDirectory()
+    return non_sealed_tempdir()

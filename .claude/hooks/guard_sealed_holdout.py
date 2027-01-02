@@ -23,8 +23,7 @@ ENV_ALLOW_VAR = "ALEPH_ALLOW_SEALED_EVAL"
 BLOCK_EXIT_CODE = 2
 
 _SEALED_WINDOW_RE = re.compile(
-    r"(?:^|(?<![a-z0-9])|(?<=[a-z])(?=[A-Z]))(?:w|window[_-]?|win[_-]?)0*4[123](?![0-9])",
-    re.IGNORECASE,
+    r"(?:^|(?<![A-Za-z0-9])|(?<=[a-z])(?=[A-Z]))(?i:w|window[_-]?|win[_-]?)0*4[123](?![0-9])",
 )
 _EXPLICIT_NON_SEALED_WINDOW_RE = re.compile(
     r"(?<![a-z0-9])w0*(?:[1-9]|[123][0-9]|40|4[4-9]|[5-9][0-9])(?![a-z0-9])",

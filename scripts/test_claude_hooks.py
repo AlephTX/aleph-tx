@@ -137,6 +137,45 @@ class GuardSealedHoldoutBypassTests(unittest.TestCase):
             allowed, _ = HOLDOUT_HOOK.evaluate_hook_payload(payload, env={})
             self.assertFalse(allowed, f"expected sealed alias blocked: {payload}")
 
+    def test_camel_case_boundary_does_not_false_match_lowercase_tempdirs_or_words(self) -> None:
+        allowed_payloads = [
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/tmp3jw42czz/first.json"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/new41.json"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/raw43.json"}},
+        ]
+        for payload in allowed_payloads:
+            allowed, reason = HOLDOUT_HOOK.evaluate_hook_payload(payload, env={})
+            self.assertTrue(allowed, f"unexpected sealed false positive ({reason}): {payload}")
+
+        blocked_payloads = [
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/fooW42.json"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/barWin_041.parquet"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/tmp_w42abc/first.json"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/export-w41/data.json"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "W43.json"}},
+        ]
+        for payload in blocked_payloads:
+            allowed, _ = HOLDOUT_HOOK.evaluate_hook_payload(payload, env={})
+            self.assertFalse(allowed, f"expected sealed path blocked: {payload}")
+
+    def test_non_sealed_tempdir_retries_past_underscored_holdout_collision(self) -> None:
+        import _test_tmp
+
+        cleaned: list[str] = []
+
+        class _FakeTmp:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def cleanup(self) -> None:
+                cleaned.append(self.name)
+
+        seq = iter([_FakeTmp("/tmp/tmp_w42abc"), _FakeTmp("/tmp/tmp_clean123")])
+        with mock.patch.object(_test_tmp, "TemporaryDirectory", side_effect=lambda **_kw: next(seq)):
+            chosen = _test_tmp.non_sealed_tempdir()
+        self.assertEqual(chosen.name, "/tmp/tmp_clean123")
+        self.assertEqual(cleaned, ["/tmp/tmp_w42abc"])
+
 
 class GuardSecretsAndLiveTests(unittest.TestCase):
     def test_blocks_env_reads_live_commands_and_unsafe_git_add(self) -> None:
