@@ -558,7 +558,7 @@ def split_env_file(
     if venues["lighter_core"]["status"] == "ready":
         lines = [f"# Scoped runtime env for aleph-tx-live.service (mode {mode_tag})."]
         emitted_keys = []
-        allowed = list(LIGHTER_CORE_FEEDER_ENV) + list(LIGHTER_EXTRA_LANE_ENV)
+        allowed: list[str] = list(LIGHTER_CORE_FEEDER_ENV) + list(LIGHTER_EXTRA_LANE_ENV)
         if venues["hyperliquid"]["status"] == "ready":
             allowed.extend(LIGHTER_HEDGE_ENV)
         for k in allowed:

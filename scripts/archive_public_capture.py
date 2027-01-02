@@ -10,12 +10,14 @@ import re
 import shutil
 import subprocess
 import threading
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 from heapq import merge
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
+from typing import Any
 
 HOUR_MS = 3_600_000
 MAX_ROW = 2 * 1024 * 1024
@@ -105,9 +107,9 @@ def route(row):
     return venue, domain, source
 
 
-def rows(stream):
+def rows(stream: Any) -> Iterator[bytes]:
     while raw := stream.readline(MAX_ROW + 1):
-        if len(raw) > MAX_ROW or not raw.endswith(b'\n'):
+        if not isinstance(raw, bytes) or len(raw) > MAX_ROW or not raw.endswith(b'\n'):
             raise ValueError('invalid capture line size or delimiter')
         yield raw
 

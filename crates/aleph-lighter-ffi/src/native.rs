@@ -523,12 +523,10 @@ mod tests {
         for err in [
             uninit
                 .sign_create_order(0i64, 1, 100, 200_000, false, 0, 0, false, 0, 0, 1)
-                .err()
-                .expect("uninitialized create must fail"),
+                .expect_err("uninitialized create must fail"),
             uninit
                 .sign_cancel_order(0i64, 1, 1)
-                .err()
-                .expect("uninitialized cancel must fail"),
+                .expect_err("uninitialized cancel must fail"),
             uninit
                 .create_auth_token(base_deadline)
                 .expect_err("uninitialized auth token must fail"),
