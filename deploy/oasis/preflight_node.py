@@ -1947,6 +1947,31 @@ def check_cross_runner_stp(
     return violations
 
 
+_RWA_PAIR_BASIS_VENUES = frozenset({
+    "trade_xyz",
+    "tradexyz",
+    "xyz",
+    "hyperliquid:xyz",
+    "arcus",
+    "entropy",
+    "io",
+    "hyperliquid:io",
+    "lighter_robinhood",
+    "lighter_rh",
+    "lighter:robinhood",
+})
+
+
+def _leg_is_rwa(venue: Any, asset_class: Any) -> bool:
+    ac = str(asset_class or "").strip().lower()
+    if ac == "crypto":
+        return False
+    if ac == "equity":
+        return True
+    v = str(venue or "").strip().lower()
+    return v in _RWA_PAIR_BASIS_VENUES
+
+
 def check_advisory_warnings(
     etc_dir: Path,
     target_tomls: list[Path],
@@ -1968,7 +1993,82 @@ def check_advisory_warnings(
 
     for toml_path in target_tomls:
         cfg = cfgs[toml_path]
-        if str(cfg.get("hl_dex") or "").lower() in ("xyz", "arcus") and not bool(
+        base_tbl = _as_dict(cfg, "base")
+        raw_pairs = cfg.get("pairs")
+        raw_symbols = cfg.get("symbols")
+        top_pri = _as_dict(cfg, "primary")
+        top_hdg = _as_dict(cfg, "hedge")
+
+        if base_tbl and isinstance(raw_pairs, list) and raw_pairs:
+            # Multi-symbol `pair_basis_portfolio.toml` (`[base]` + `[[pairs]]`).
+            base_pri = _as_dict(base_tbl, "primary")
+            base_hdg = _as_dict(base_tbl, "hedge")
+            base_sb_enabled = bool(_get_nested(base_tbl, ("session_bands", "enabled")))
+            disabled_pairs: list[str] = []
+            for idx, slot in enumerate(raw_pairs):
+                if not isinstance(slot, dict):
+                    continue
+                p_venue = (
+                    slot.get("primary_venue")
+                    or _get_nested(slot, ("primary", "venue"))
+                    or base_pri.get("venue")
+                )
+                h_venue = (
+                    slot.get("hedge_venue")
+                    or _get_nested(slot, ("hedge", "venue"))
+                    or base_hdg.get("venue")
+                )
+                p_ac = (
+                    slot.get("primary_asset_class")
+                    or _get_nested(slot, ("primary", "asset_class"))
+                    or slot.get("asset_class")
+                    or base_pri.get("asset_class")
+                )
+                h_ac = (
+                    slot.get("hedge_asset_class")
+                    or _get_nested(slot, ("hedge", "asset_class"))
+                    or slot.get("asset_class")
+                    or base_hdg.get("asset_class")
+                )
+                if not (_leg_is_rwa(p_venue, p_ac) or _leg_is_rwa(h_venue, h_ac)):
+                    continue
+                if isinstance(slot.get("session_bands"), dict):
+                    slot_sb_enabled = bool(slot["session_bands"].get("enabled"))
+                else:
+                    slot_sb_enabled = base_sb_enabled
+                if not slot_sb_enabled:
+                    pair_label = str(slot.get("pair_id") or f"slot_{idx}")
+                    disabled_pairs.append(pair_label)
+            if disabled_pairs:
+                warnings.append({
+                    "check": "session_bands",
+                    "code": "session_bands_disabled_for_rwa",
+                    "file": toml_path.name,
+                    "disabled_pair_ids": disabled_pairs,
+                    "disabled_count": len(disabled_pairs),
+                })
+        elif base_tbl and isinstance(raw_symbols, list) and raw_symbols:
+            # Legacy multi-symbol `arcus_xyz_portfolio` TOML (`[base]` + `[[symbols]]`).
+            if str(base_tbl.get("hl_dex") or "").lower() in ("xyz", "arcus") and not bool(
+                _get_nested(base_tbl, ("session_bands", "enabled"))
+            ):
+                warnings.append({
+                    "check": "session_bands",
+                    "code": "session_bands_disabled_for_rwa",
+                    "file": toml_path.name,
+                })
+        elif top_pri and top_hdg:
+            # Single-pair `pair_basis.toml` (`[primary]` + `[hedge]`).
+            if (
+                _leg_is_rwa(top_pri.get("venue"), top_pri.get("asset_class"))
+                or _leg_is_rwa(top_hdg.get("venue"), top_hdg.get("asset_class"))
+            ) and not bool(_get_nested(cfg, ("session_bands", "enabled"))):
+                warnings.append({
+                    "check": "session_bands",
+                    "code": "session_bands_disabled_for_rwa",
+                    "file": toml_path.name,
+                })
+        elif str(cfg.get("hl_dex") or "").lower() in ("xyz", "arcus") and not bool(
             _get_nested(cfg, ("session_bands", "enabled"))
         ):
             warnings.append({

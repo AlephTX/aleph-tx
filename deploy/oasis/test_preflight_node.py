@@ -1906,6 +1906,104 @@ ExecStart=/opt/aleph-tx/current/bin/pair_basis --portfolio-canary /etc/aleph-tx/
             self.assertEqual(parsed_override["cpu_affinity"], ["1"])
             self.assertEqual(preflight_node.check_cpu_affinity(parsed_override, cpu_count=2), [])
 
+    def test_session_bands_advisory_validates_pair_basis_portfolio_and_single_tomls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc = Path(td)
+            (etc / "monitor.env").write_text("ALEPH_MONITOR_ALERT_WEBHOOK=https://hooks.example.invalid/x\n",
+                                             encoding="utf-8")
+            pb_port = etc / "pair_basis_portfolio.toml"
+            cfg_no_sb = {
+                "portfolio_id": "multivenue_34sym",
+                "base": {
+                    "primary": {"venue": "trade_xyz", "market": "xyz:MU", "asset_class": "equity"},
+                    "hedge": {"venue": "entropy", "market": "io:MU", "asset_class": "equity"},
+                },
+                "pairs": [
+                    {"pair_id": "xyz_io_mu", "primary_market": "xyz:MU", "hedge_market": "io:MU"},
+                    {"pair_id": "arcus_xyz_wdc", "primary_venue": "arcus", "primary_market": "WDC-USD",
+                     "hedge_venue": "trade_xyz", "hedge_market": "xyz:WDC"},
+                ],
+            }
+            warns = preflight_node.check_advisory_warnings(etc, [pb_port], {pb_port: cfg_no_sb})
+            self.assertEqual(len(warns), 1)
+            self.assertEqual(warns[0]["code"], "session_bands_disabled_for_rwa")
+            self.assertEqual(warns[0]["file"], "pair_basis_portfolio.toml")
+            self.assertEqual(warns[0]["disabled_pair_ids"], ["xyz_io_mu", "arcus_xyz_wdc"])
+
+            # Enabling [base.session_bands] clears all RWA slots.
+            cfg_enabled = {
+                **cfg_no_sb,
+                "base": {**cfg_no_sb["base"], "session_bands": {"enabled": True}},
+            }
+            self.assertEqual(preflight_node.check_advisory_warnings(etc, [pb_port], {pb_port: cfg_enabled}), [])
+
+            # Per-slot override disabling session_bands flags only that offending pair_id.
+            cfg_slot_disabled = {
+                **cfg_enabled,
+                "pairs": [
+                    {"pair_id": "xyz_io_mu", "primary_market": "xyz:MU", "hedge_market": "io:MU"},
+                    {"pair_id": "arcus_xyz_wdc", "primary_venue": "arcus", "primary_market": "WDC-USD",
+                     "hedge_venue": "trade_xyz", "hedge_market": "xyz:WDC",
+                     "session_bands": {"enabled": False}},
+                ],
+            }
+            slot_warns = preflight_node.check_advisory_warnings(etc, [pb_port], {pb_port: cfg_slot_disabled})
+            self.assertEqual(len(slot_warns), 1)
+            self.assertEqual(slot_warns[0]["disabled_pair_ids"], ["arcus_xyz_wdc"])
+
+            # Pure 24/7 crypto portfolio does not trigger RWA session_bands warning.
+            cfg_crypto = {
+                "portfolio_id": "crypto_port",
+                "base": {
+                    "primary": {"venue": "hyperliquid", "market": "BTC", "asset_class": "crypto"},
+                    "hedge": {"venue": "bulk", "market": "BTC-USD", "asset_class": "crypto"},
+                },
+                "pairs": [{"pair_id": "hl_bulk_btc", "primary_market": "BTC", "hedge_market": "BTC-USD"}],
+            }
+            self.assertEqual(preflight_node.check_advisory_warnings(etc, [pb_port], {pb_port: cfg_crypto}), [])
+
+            # Per-slot crypto asset_class overrides on multi-asset venues (arcus/entropy) suppress false warnings,
+            # while a per-slot equity override on a crypto base still flags missing session_bands.
+            cfg_mixed = {
+                "portfolio_id": "mixed_port",
+                "base": {
+                    "primary": {"venue": "arcus", "market": "BTC-USD", "asset_class": "equity"},
+                    "hedge": {"venue": "entropy", "market": "io:BTC", "asset_class": "equity"},
+                },
+                "pairs": [
+                    {
+                        "pair_id": "arcus_io_btc_flat_override",
+                        "primary_asset_class": "crypto",
+                        "hedge_asset_class": "crypto",
+                    },
+                    {
+                        "pair_id": "arcus_io_eth_nested_override",
+                        "primary": {"venue": "arcus", "asset_class": "crypto"},
+                        "hedge": {"venue": "entropy", "asset_class": "crypto"},
+                    },
+                    {
+                        "pair_id": "arcus_io_nvda_rwa",
+                        "primary": {"venue": "arcus", "asset_class": "equity"},
+                        "hedge": {"venue": "entropy", "asset_class": "equity"},
+                    },
+                ],
+            }
+            mixed_warns = preflight_node.check_advisory_warnings(etc, [pb_port], {pb_port: cfg_mixed})
+            self.assertEqual(len(mixed_warns), 1)
+            self.assertEqual(mixed_warns[0]["disabled_pair_ids"], ["arcus_io_nvda_rwa"])
+
+            # Single-pair RWA pair_basis.toml also checked.
+            single_pb = etc / "pair_basis_single.toml"
+            cfg_single = {
+                "pair_id": "xyz_io_nvda",
+                "primary": {"venue": "trade_xyz", "market": "xyz:NVDA", "asset_class": "equity"},
+                "hedge": {"venue": "entropy", "market": "io:NVDA", "asset_class": "equity"},
+            }
+            single_warns = preflight_node.check_advisory_warnings(etc, [single_pb], {single_pb: cfg_single})
+            self.assertEqual([w["code"] for w in single_warns], ["session_bands_disabled_for_rwa"])
+            cfg_single_ok = {**cfg_single, "session_bands": {"enabled": True}}
+            self.assertEqual(preflight_node.check_advisory_warnings(etc, [single_pb], {single_pb: cfg_single_ok}), [])
+
 
 if __name__ == "__main__":
     unittest.main()

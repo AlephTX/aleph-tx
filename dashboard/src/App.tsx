@@ -274,11 +274,13 @@ export default function App() {
             <p className="px-1 text-xs text-muted">
               {source === 'hedge_fills'
                 ? '主腿成交账本缺失，组合盈亏与总成交额未知。执行页仅列出已记录的对冲成交。'
-                : source === 'snapshots' || (source === 'basis_fills' && !partialCoverage)
-                  ? '仅有账户或策略快照，交易盈亏与成交额未知。'
-                  : source === 'basis_fills'
-                    ? '两腿成交账本覆盖不完整，交易盈亏与总成交额未知。执行页可查看逐笔证据。'
-                    : '交易盈亏按会话内的成交、手续费和返佣计算，尚未计入资金费。浮动盈亏使用最近的有效标记价。'}
+                : source === 'pair_basis_cycles'
+                  ? '周期成交盈亏与成交额来自结构化 pair_basis_cycle 记录（双腿估算现金口径，不含未平仓浮动盈亏与资金费）。'
+                  : source === 'snapshots' || (source === 'basis_fills' && !partialCoverage)
+                    ? '仅有账户或策略快照，交易盈亏与成交额未知。'
+                    : source === 'basis_fills'
+                      ? '两腿成交账本覆盖不完整，交易盈亏与总成交额未知。执行页可查看逐笔证据。'
+                      : '交易盈亏按会话内的成交、手续费和返佣计算，尚未计入资金费。浮动盈亏使用最近的有效标记价。'}
             </p>
           )}
 
@@ -324,11 +326,16 @@ export default function App() {
               </Card>
             ) : (
               <div className="space-y-3 pt-1">
-                <div className={source === 'orders' ? 'grid gap-3 lg:grid-cols-3' : 'grid gap-3 lg:grid-cols-2'}>
+                <div className={source === 'orders' || source === 'pair_basis_cycles' ? 'grid gap-3 lg:grid-cols-3' : 'grid gap-3 lg:grid-cols-2'}>
                   <DailyLossGuardCard summary={current} />
                   {source === 'orders' ? (
                     <>
                       <MarkoutQualityCard summary={current} />
+                      <SessionEfficiencyCard summary={current} />
+                    </>
+                  ) : source === 'pair_basis_cycles' ? (
+                    <>
+                      <BasisActivityCard summary={current} />
                       <SessionEfficiencyCard summary={current} />
                     </>
                   ) : session.basis_fill_coverage ? (

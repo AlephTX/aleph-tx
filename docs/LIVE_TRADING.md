@@ -1263,6 +1263,78 @@ window with a valid client ID on every row and no match can supply
 the same IOC and ID restrictions to `unknownOid`. An inconclusive lookup
 cannot be signed off through manual attestation.
 
+### M51 `lean_pair_basis` operator runbook
+
+The `lean_pair_basis` release profile builds the zero-Lighter multi-venue
+`pair_basis_portfolio` binary (`TradeXYZ <-> Entropy` and
+`Arcus <-> TradeXYZ`) without compiling `legacy-routes` or linking
+`lighter-signer-linux-amd64.so`.
+
+#### Build, validation and canary bring-up
+
+```sh
+# Offline zero-Lighter lean build and unit verification
+cargo build --release --locked --no-default-features --bin pair_basis
+cargo test --locked --no-default-features --lib pair_basis
+
+# Route config validation and live account/quantization preflight
+pair_basis --portfolio-check /etc/aleph-tx/pair_basis_portfolio.toml
+pair_basis --portfolio-preflight /etc/aleph-tx/pair_basis_portfolio.toml \
+  --env-optional /etc/aleph-tx/arcus_xyz_basis.env \
+  --env-optional /etc/aleph-tx/pair_basis_portfolio.env
+
+# Host preflight (validates RWA session_bands on pair_basis_portfolio.toml too)
+python3 -S deploy/oasis/preflight_node.py --check
+```
+
+`pair_basis_portfolio` requires `[base.session_bands]` (`enabled = true`) or
+per-slot `session_bands` on RWA equity pairs; `preflight_node.py` emits
+`session_bands_disabled_for_rwa` listing any uncovered `pair_id`s.
+
+#### Interpreting 3-state `HaltState`
+
+Every `pair_basis_portfolio` snapshot emits an explicit monotonic `halt_state`
+alongside legacy `defense_regime`:
+
+| `halt_state` | Legacy `defense_regime` | Monitor alert | Meaning and operator action |
+| --- | --- | --- | --- |
+| `running` | `normal` | None | Normal two-venue trading and scheduled reconciliation. |
+| `risk_flatten_allowed` | `halt` | `pair_basis_halt_risk_flatten` (`warning`) | Deterministic risk halt (e.g. UTC daily-loss guard, ADL risk breaker, consecutive step-error limit). New entries are blocked; proof-checked graceful shutdown flattening remains allowed. Inspect daily-loss / risk logs before restarting. |
+| `uncertain_fail_closed` | `halt` | `pair_basis_halt_uncertain` (`critical`) | Uncertain dispatch outcome, unverified order receipt, or reconcile exhaustion. Automatic shutdown flattening is **blocked** fail-closed. Preserve journal and telemetry evidence, verify both venues independently, and use explicit operator `--portfolio-flatten-once` (and `--reconcile-journal` only when authorized) before restarting. |
+
+#### USD residual, cycle PnL and alert telemetry endpoints
+
+- **USD unhedged residual (`unhedged_residual_usd`, `worst_residual_pair_id`):**
+  Portfolio snapshots sum per-pair `|inv_primary + inv_hedge| * mid_usd` rather
+  than relying on mixed-unit base share counts across heterogeneous equities. If
+  any unhedged slot lacks a valid finite reference mid, `unhedged_residual_usd`
+  is omitted (`null` in SQLite) fail-closed while `worst_residual_pair_id` and
+  legacy `confirmed_position` still identify the offending pair so alerting
+  never masks an unpriced residual as `$0`.
+- **Operational diagnostics:** Snapshots also record cumulative
+  `residual_progress_resets`, worst-slot `arrival_rtt_ms`, and
+  `step_size_drift_count` / `step_size_drift_warning` whenever live exchange
+  `authoritative_step_size` diverges from the configured TOML `step_size`.
+- **Structured cycle telemetry (`pair_basis_cycle`):** Every completed paired
+  execution emits an additive `type = "pair_basis_cycle"` JSONL record
+  (`pair_id`, `direction`, `qty`, `realized_edge_bps`, `net_edge_bps`,
+  `est_net_cash_usd`, `first_avg_px`, `second_avg_px`, `exec_ms`,
+  `orphan_unwound`) ingested into SQLite `pair_basis_cycles`. Legacy
+  snapshot-only databases continue to fall back cleanly to `execution_source =
+  "snapshots"` with unknown PnL.
+- **Monitor endpoints (`deploy/oasis/monitor.py`):**
+  - `GET /api/summary[?session=...]`: Returns `session.execution_source =
+    "pair_basis_cycles"`, realized cycle PnL/volume/edge aggregates
+    (`session.pair_basis_cycles`), `windows`, and M51 snapshot fields.
+  - `GET /api/pair_basis_cycles[?session=...&limit=...&before=...]`: Returns
+    newest-first completed cycle rows.
+  - `GET /api/pnl?bucket=...[&session=...]`: Buckets cycle realized net cash
+    PnL alongside portfolio equity curves.
+  - `GET /api/alerts`: Returns active alerts, `heartbeat`, and redacted
+    `webhook_health` (`state`, `last_attempt_ms`, `last_success_ms`,
+    `last_failure_ms`, `consecutive_failures`, `last_error` without secret URL
+    paths or tokens).
+
 ## Shared execution behavior across runners
 
 The basis and turnover runners reuse the shared execution core with

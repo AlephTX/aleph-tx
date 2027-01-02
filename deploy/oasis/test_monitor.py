@@ -1978,6 +1978,55 @@ class Wave3MonitorUpgradeTest(unittest.TestCase):
         self.assertEqual(as_dict["ALEPH_MONITOR_DISK_WARN_FREE_GIB"], "8")
         self.assertNotIn("ARCUS_PRIVATE_KEY", as_dict)
 
+    def test_alerts_api_exposes_webhook_health_and_pair_basis_cycles_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tel_dir = Path(td)
+            (tel_dir / "pb1.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in (
+                    {"type": "session", "ts_ms": 1_000, "exchange": "pair_basis_portfolio",
+                     "symbol": "m51", "network": "mainnet"},
+                    {"type": "pair_basis_cycle", "ts_ms": 2_000, "pair_id": "xyz_io_mu",
+                     "direction": "enter_long_primary", "qty": 1.0,
+                     "first_avg_px": 100.0, "second_avg_px": 100.1,
+                     "realized_edge_bps": 10.0, "net_edge_bps": 6.4,
+                     "est_net_cash_usd": 0.064, "exec_ms": 20, "orphan_unwound": 0.0},
+                )) + "\n",
+                encoding="utf-8",
+            )
+            store = TelemetryStore(":memory:", tel_dir)
+            store.ingest()
+            try:
+                alerter = Alerter(
+                    "https://hooks.example.invalid/secret/TOKEN_ABC",
+                    post=lambda _u, _b: (_ for _ in ()).throw(TimeoutError("timed out")),
+                    clock=lambda: 500.0,
+                )
+                alerter.update([{"key": "pair_basis_halt_uncertain", "severity": "critical", "message": "halt"}])
+                fake_srv = mock.Mock()
+                fake_srv.store = store
+                fake_srv.alerter = alerter
+                fake_srv.heartbeat = None
+                handler = object.__new__(monitor.Handler)
+                handler.server = fake_srv
+
+                with mock.patch.object(monitor, "ALERT_WEBHOOK", "https://hooks.example.invalid/secret/TOKEN_ABC"):
+                    alerts_payload = handler.api("/api/alerts", {})
+                assert isinstance(alerts_payload, dict)
+                self.assertTrue(alerts_payload["webhook"])
+                wh = alerts_payload["webhook_health"]
+                self.assertEqual(wh["state"], "error")
+                self.assertEqual(wh["consecutive_failures"], 1)
+                self.assertEqual(wh["last_error"], "TimeoutError")
+                self.assertEqual(wh["target"], "https://hooks.example.invalid")
+                self.assertNotIn("TOKEN_ABC", json.dumps(alerts_payload))
+
+                cycles_payload = handler.api("/api/pair_basis_cycles", {"session": "pb1"})
+                assert isinstance(cycles_payload, dict)
+                self.assertEqual(len(cycles_payload["cycles"]), 1)
+                self.assertEqual(cycles_payload["cycles"][0]["pair_id"], "xyz_io_mu")
+            finally:
+                store.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

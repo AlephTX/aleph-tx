@@ -1104,6 +1104,7 @@ pub struct BasisCoreCounters {
     pub toxicity_blocked_entries: u64,
     pub imminent_funding_exits_emitted: u64,
     pub cap_rotation_exits_emitted: u64,
+    pub residual_progress_resets: u64,
 }
 
 pub(crate) type KalmanLegObs = (u64, Decimal, Decimal);

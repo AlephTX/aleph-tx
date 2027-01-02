@@ -11,6 +11,7 @@ import {
   sessionEfficiency,
   sessionState,
   executionSource,
+  haltStateMeta,
   isShadow,
   isTestnet,
 } from './analytics'
@@ -437,5 +438,89 @@ describe('strategy analytics & guard invariants', () => {
     expect(sessionsHtml).toContain('<th scope="col" class="sortable-col')
     expect(sessionsHtml).not.toContain('aria-sort="none"')
     expect(sessionsHtml).toContain('查看详情')
+  })
+
+  it('computes pair_basis_cycles efficiency, maps 3-state halt_state, and keeps legacy snapshot fallback', () => {
+    const baseSession = cost.session as Session
+    const legacyPair: Session = {
+      ...baseSession,
+      exchange: 'pair_basis_portfolio',
+      execution_source: 'snapshots',
+      pair_basis_cycles: null,
+      volume: null,
+      fills: null,
+      net_pnl: null,
+      total_pnl: null,
+      combined_pnl: null,
+    }
+    const legacyEff = sessionEfficiency(legacyPair)
+    expect(executionSource(legacyPair)).toBe('snapshots')
+    expect(legacyEff?.grossVolume).toBeNull()
+    expect(legacyEff?.realizedCombinedNet).toBeNull()
+    expect(legacyEff?.totalFills).toBeNull()
+
+    const cyclePair: Session = {
+      ...legacyPair,
+      execution_source: undefined,
+      pair_basis_cycles: {
+        count: 4,
+        closed_round_trips: 2,
+        open_pairs: 0,
+        priced_count: 4,
+        incomplete_count: 0,
+        realized_net_cash_usd: 0.42,
+        trade_cash_usd: 0.56,
+        est_fee_usd: 0.14,
+        gross_volume_usd: 800.0,
+        avg_realized_edge_bps: 7.0,
+        avg_net_edge_bps: 5.25,
+        net_bps: 5.25,
+        winning: 2,
+        losing: 0,
+        orphan_unwind_cycles: 0,
+        avg_exec_ms: 28.5,
+      },
+      volume: 800.0,
+      fills: 4,
+      net_pnl: 0.42,
+      total_pnl: 0.42,
+      combined_pnl: 0.42,
+    }
+    expect(executionSource(cyclePair)).toBe('pair_basis_cycles')
+    const cycleEff = sessionEfficiency(cyclePair)
+    expect(cycleEff?.grossVolume).toBeCloseTo(800.0, 6)
+    expect(cycleEff?.totalFills).toBe(4)
+    expect(cycleEff?.realizedCombinedNet).toBeCloseTo(0.42, 6)
+    expect(cycleEff?.markedCombinedPnl).toBeCloseTo(0.42, 6)
+    expect(cycleEff?.combinedRealizedBps).toBeCloseTo(5.25, 6)
+
+    // Open half-cycle with null realized_net_cash_usd keeps realizedCombinedNet null (never falls back to net_pnl).
+    const openCyclePair: Session = {
+      ...cyclePair,
+      pair_basis_cycles: {
+        ...cyclePair.pair_basis_cycles!,
+        count: 1,
+        closed_round_trips: 0,
+        open_pairs: 1,
+        realized_net_cash_usd: null,
+        winning: 0,
+        losing: 0,
+      },
+      net_pnl: null,
+      total_pnl: null,
+      combined_pnl: null,
+    }
+    expect(sessionEfficiency(openCyclePair)?.realizedCombinedNet).toBeNull()
+
+    expect(haltStateMeta('running', 'normal')).toMatchObject({ state: 'running', tone: 'ok' })
+    expect(haltStateMeta('risk_flatten_allowed', 'halt')).toMatchObject({
+      state: 'risk_flatten_allowed',
+      tone: 'warn',
+    })
+    expect(haltStateMeta('uncertain_fail_closed', 'halt')).toMatchObject({
+      state: 'uncertain_fail_closed',
+      tone: 'bad',
+    })
+    expect(haltStateMeta(null, 'halt')).toMatchObject({ state: 'legacy', tone: 'bad' })
   })
 })

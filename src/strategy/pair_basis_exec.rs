@@ -49,12 +49,22 @@ const FX_ENTRY_HOLD_REASON: &str = "cross_stablecoin_fx_blocked";
 /// Deterministic risk halts (`HaltAndFlatten`, daily loss) stop new trading while still permitting
 /// proof-checked graceful shutdown flattening; uncertain or unverified halts stay strictly
 /// fail-closed and require explicit operator `--portfolio-flatten-once`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum HaltState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum HaltState {
     #[default]
     Running,
     RiskFlattenAllowed,
     UncertainFailClosed,
+}
+
+impl HaltState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::RiskFlattenAllowed => "risk_flatten_allowed",
+            Self::UncertainFailClosed => "uncertain_fail_closed",
+        }
+    }
 }
 
 /// Exchange-agnostic paired-venue basis coordinator.
@@ -86,6 +96,8 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) arrival_latency: super::leg2_guard::PairArrivalLatencyTracker,
     pub(super) funding_carry_ranking: FundingCarryRankingConfig,
     pub(super) pending_rotation_exit_override: Option<RotationExitOverride>,
+    step_size_drift_count: u64,
+    step_size_drift_warning: Option<String>,
     pub(super) metrics: PairBasisMetrics,
 }
 
@@ -169,15 +181,35 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         // Sync live exchange sizing metadata from connected VenuePorts so coarse TOML defaults
         // can never strand finer exchange partial fills (e.g. Arcus 1e-7 stepSize) or generate
         // cross-venue precision-mismatch stubs.
-        for (dst, port) in [
-            (&mut cfg.primary, &primary as &dyn VenuePort),
-            (&mut cfg.hedge, &hedge as &dyn VenuePort),
+        let mut step_size_drift_count = 0_u64;
+        let mut step_size_drift_warning: Option<String> = None;
+        let pair_id_label = cfg.pair_id.clone();
+        for (leg_name, dst, port) in [
+            ("primary", &mut cfg.primary, &primary as &dyn VenuePort),
+            ("hedge", &mut cfg.hedge, &hedge as &dyn VenuePort),
         ] {
             let src = port.spec();
             if let Some(auth_step) = port
                 .authoritative_step_size()
                 .filter(|s| *s > Decimal::ZERO)
             {
+                let configured_step = dst.step_size.normalize();
+                let auth_norm = auth_step.normalize();
+                if auth_norm != configured_step {
+                    step_size_drift_count = step_size_drift_count.saturating_add(1);
+                    if step_size_drift_warning.is_none() {
+                        step_size_drift_warning = Some(format!(
+                            "{pair_id_label}:{leg_name} {configured_step}->{auth_norm}"
+                        ));
+                    }
+                    tracing::warn!(
+                        pair_id = %pair_id_label,
+                        leg = leg_name,
+                        configured_step_size = %configured_step,
+                        authoritative_step_size = %auth_norm,
+                        "authoritative_step_size_drift: overriding configured TOML step_size with live venue metadata"
+                    );
+                }
                 dst.step_size = auth_step;
             } else if src.step_size > Decimal::ZERO {
                 dst.step_size = dst.step_size.max(src.step_size);
@@ -241,6 +273,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             arrival_latency: super::leg2_guard::PairArrivalLatencyTracker::default(),
             funding_carry_ranking: Default::default(),
             pending_rotation_exit_override: None,
+            step_size_drift_count,
+            step_size_drift_warning,
             metrics: PairBasisMetrics::with_initial_equity(initial_equity_usd),
         })
     }
@@ -319,6 +353,105 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
     pub fn is_halted(&self) -> bool {
         self.halt_state != HaltState::Running
+    }
+
+    pub fn halt_state(&self) -> HaltState {
+        if self.metrics.uncertain_halts > 0 {
+            HaltState::UncertainFailClosed
+        } else {
+            self.halt_state
+        }
+    }
+
+    pub fn residual_progress_resets(&self) -> u64 {
+        self.core.residual_progress_resets()
+    }
+
+    /// Startup TOML-vs-venue `authoritative_step_size` drift count plus any live runtime
+    /// metadata drift observed after startup.
+    pub fn step_size_drift_count(&self) -> u64 {
+        let mut count = self.step_size_drift_count;
+        if let Some(auth) = self
+            .primary
+            .authoritative_step_size()
+            .filter(|s| *s > Decimal::ZERO)
+            && auth.normalize() != self.cfg.primary.step_size.normalize()
+        {
+            count = count.saturating_add(1);
+        }
+        if let Some(auth) = self
+            .hedge
+            .authoritative_step_size()
+            .filter(|s| *s > Decimal::ZERO)
+            && auth.normalize() != self.cfg.hedge.step_size.normalize()
+        {
+            count = count.saturating_add(1);
+        }
+        count
+    }
+
+    pub fn step_size_drift_warning(&self) -> Option<String> {
+        if let Some(warn) = &self.step_size_drift_warning {
+            return Some(warn.clone());
+        }
+        for (leg_name, cfg_step, port) in [
+            (
+                "primary",
+                self.cfg.primary.step_size,
+                &self.primary as &dyn VenuePort,
+            ),
+            (
+                "hedge",
+                self.cfg.hedge.step_size,
+                &self.hedge as &dyn VenuePort,
+            ),
+        ] {
+            if let Some(auth) = port
+                .authoritative_step_size()
+                .filter(|s| *s > Decimal::ZERO)
+                && auth.normalize() != cfg_step.normalize()
+            {
+                return Some(format!(
+                    "{}:{leg_name} {}->{}",
+                    self.cfg.pair_id,
+                    cfg_step.normalize(),
+                    auth.normalize()
+                ));
+            }
+        }
+        None
+    }
+
+    /// Positive finite USD reference price for valuing unhedged residual exposure.
+    fn residual_reference_price_usd(&self) -> Option<f64> {
+        if self.book_order.last_mid.mid_px.is_finite() && self.book_order.last_mid.mid_px > 0.0 {
+            return Some(self.book_order.last_mid.mid_px);
+        }
+        if let Some(bbo_mid) = self.core.last_bbo_mid_usd() {
+            return Some(bbo_mid);
+        }
+        for (qty, avg_px) in self.metrics.leg_open_pos_cost_usd {
+            if !qty.is_zero() && avg_px.is_finite() && avg_px > 0.0 {
+                return Some(avg_px);
+            }
+        }
+        None
+    }
+
+    /// True USD value of `|inv_primary + inv_hedge|`, returning `Some(0.0)` when flat and
+    /// `None` (never NaN/Inf/panic) if a non-zero residual has no positive finite reference price.
+    pub fn unhedged_residual_usd(&self) -> Option<f64> {
+        let abs_res = (self.core.inv_primary() + self.core.inv_hedge()).abs();
+        if abs_res.is_zero() {
+            return Some(0.0);
+        }
+        let qty = abs_res.to_f64()?;
+        if !qty.is_finite() || qty <= 0.0 {
+            return None;
+        }
+        let px = self.residual_reference_price_usd()?;
+        let usd = qty * px;
+        (usd.is_finite() && usd >= 0.0).then_some(usd)
     }
 
     pub(super) fn halt_risk_flatten_allowed(&mut self) {

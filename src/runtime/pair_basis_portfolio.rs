@@ -60,8 +60,8 @@ use crate::runtime::pegs;
 use crate::runtime::venue_port::VenuePort;
 use crate::runtime::venue_port::live::load_env_files;
 use crate::strategy::pair_basis::{
-    FxQuote, OrderIdentityScope, PairBasisConfig, PairBasisCoordinator, PairBasisMetrics,
-    PairStepOutcome,
+    FxQuote, HaltState, OrderIdentityScope, PairBasisConfig, PairBasisCoordinator,
+    PairBasisMetrics, PairStepOutcome,
 };
 use aleph_domain::{Clock, JournalNs, SystemClock};
 #[cfg(test)]
@@ -637,6 +637,8 @@ where
         if tick_systemic_err || (tick_had_err && all_cooled) {
             consecutive_step_err = consecutive_step_err.saturating_add(1);
             if consecutive_step_err >= MAX_CONSECUTIVE_STEP_FAILURES {
+                telemetry.set_portfolio_halt_state(HaltState::RiskFlattenAllowed);
+                telemetry.emit_snapshot_now(&coords);
                 break "step_error_limit".to_owned();
             }
             if all_cooled {
@@ -685,7 +687,13 @@ where
             .await
             {
                 Ok(tick) => tick,
-                Err(halt_reason) => break halt_reason,
+                Err(halt_reason) => {
+                    if halt_reason.starts_with("reconcile_halt:") {
+                        telemetry.set_portfolio_halt_state(HaltState::UncertainFailClosed);
+                        telemetry.emit_snapshot_now(&coords);
+                    }
+                    break halt_reason;
+                }
             }
         };
 

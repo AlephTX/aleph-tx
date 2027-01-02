@@ -705,6 +705,9 @@ export function Sessions({
         align: 'right',
         sortValue: (s) => sessionEfficiency(s)?.totalFills,
         render: (s) => {
+          if (s.pair_basis_cycles && s.pair_basis_cycles.count > 0) {
+            return `${num(s.pair_basis_cycles.count, 0)} 轮`
+          }
           if (hasBasisActivity(s.exchange) || isShadow(s.exchange)) return '—'
           return classifySession(s).kind === 'hedged'
             ? `${num(s.fills, 0)} + ${num(s.hedge_fills, 0)}`
@@ -716,12 +719,20 @@ export function Sessions({
         label: '净敞口 / 组合残差',
         align: 'right',
         sortValue: (s) => {
-          const n = s.basis_activity?.abs_net_imbalance ?? sessionEfficiency(s)?.netExposure
+          const n = s.basis_activity?.unhedged_residual_usd
+            ?? s.basis_activity?.abs_net_imbalance
+            ?? sessionEfficiency(s)?.netExposure
           return n == null ? null : Math.abs(n)
         },
-        render: (s) => hasBasisActivity(s.exchange)
-          ? `绝对残差 ${size(s.basis_activity?.abs_net_imbalance)}`
-          : size(sessionEfficiency(s)?.netExposure),
+        render: (s) => {
+          if (!hasBasisActivity(s.exchange)) return size(sessionEfficiency(s)?.netExposure)
+          const resUsd = s.basis_activity?.unhedged_residual_usd
+          const worst = s.basis_activity?.worst_residual_pair_id
+          if (resUsd != null) {
+            return worst ? `未对冲 ${usd(resUsd)} (${worst})` : `未对冲 ${usd(resUsd)}`
+          }
+          return `绝对残差 ${size(s.basis_activity?.abs_net_imbalance)}`
+        },
       },
       {
         key: 'issues',

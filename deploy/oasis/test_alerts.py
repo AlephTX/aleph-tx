@@ -1762,6 +1762,201 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
         self.assertEqual(d3["arcus"]["reconnects_delta"], 0)
         self.assertEqual(d3["arcus"]["bad_frames_delta"], 0)
 
+    def test_m51_usd_residual_three_state_halt_orphan_surge_and_webhook_health(self):
+        from email.message import Message
+        from urllib.error import HTTPError
+
+        st_active = {
+            **status(live="inactive"),
+            "services": {
+                **status(live="inactive")["services"],
+                "aleph-tx-pair-basis": {"ActiveState": "active", "Result": "success"},
+            },
+        }
+
+        def pb_summary(snapshot, cycles=None):
+            sess = {
+                "session_id": "pb-m51",
+                "exchange": "pair_basis_portfolio",
+                "started_ms": NOW - 60_000,
+                "last_ms": NOW - 2_000,
+                "hedge_account": "multi_venue",
+            }
+            if cycles is not None:
+                sess["pair_basis_cycles"] = cycles
+            return {
+                "unit_sessions": {
+                    "aleph-tx-pair-basis": {
+                        "telemetry_status": "ok",
+                        "session": sess,
+                        "snapshot": {"ts_ms": NOW - 2_000, **snapshot},
+                    }
+                }
+            }
+
+        # 1. USD unhedged residual uses unhedged_residual_usd + worst_residual_pair_id (WARN < $50, CRIT >= $50).
+        warn_res = evaluate(
+            st_active,
+            pb_summary({
+                "confirmed_position": 0.05,
+                "unhedged_residual_usd": 18.5,
+                "worst_residual_pair_id": "arcus_xyz_wdc",
+                "halt_state": "running",
+                "defense_regime": "normal",
+                "orders_rejected": 0,
+            }),
+            NOW,
+        )
+        imb_warn = [a for a in warn_res if a["key"] == "pair_basis_hedge_imbalance"]
+        self.assertEqual(len(imb_warn), 1)
+        self.assertEqual(imb_warn[0]["severity"], WARNING)
+        self.assertIn("$18.50", imb_warn[0]["message"])
+        self.assertIn("arcus_xyz_wdc", imb_warn[0]["message"])
+
+        crit_res = evaluate(
+            st_active,
+            pb_summary({
+                "confirmed_position": 0.2,
+                "unhedged_residual_usd": 75.0,
+                "worst_residual_pair_id": "xyz_io_nvda",
+                "halt_state": "running",
+                "defense_regime": "normal",
+                "orders_rejected": 0,
+            }),
+            NOW,
+        )
+        imb_crit = [a for a in crit_res if a["key"] == "pair_basis_hedge_imbalance"]
+        self.assertEqual(len(imb_crit), 1)
+        self.assertEqual(imb_crit[0]["severity"], CRITICAL)
+        self.assertIn("$75.00", imb_crit[0]["message"])
+        self.assertIn("xyz_io_nvda", imb_crit[0]["message"])
+
+        # Missing unhedged_residual_usd (e.g. unpriced mid) falls back to legacy confirmed_position + pair id.
+        fb_res = evaluate(
+            st_active,
+            pb_summary({
+                "confirmed_position": 0.3,
+                "unhedged_residual_usd": None,
+                "worst_residual_pair_id": "xyz_io_nomid",
+                "halt_state": "running",
+                "defense_regime": "normal",
+            }),
+            NOW,
+        )
+        imb_fb = [a for a in fb_res if a["key"] == "pair_basis_hedge_imbalance"]
+        self.assertEqual(len(imb_fb), 1)
+        self.assertEqual(imb_fb[0]["severity"], WARNING)
+        self.assertIn("xyz_io_nomid", imb_fb[0]["message"])
+
+        # 2. 3-state HaltState: risk_flatten_allowed -> WARNING; uncertain_fail_closed -> CRITICAL (distinct keys!).
+        risk_halt = evaluate(
+            st_active,
+            pb_summary({
+                "confirmed_position": 0.0,
+                "unhedged_residual_usd": 0.0,
+                "halt_state": "risk_flatten_allowed",
+                "defense_regime": "halt",
+            }),
+            NOW,
+        )
+        risk_pairs = [(a["key"], a["severity"]) for a in risk_halt if a["key"] != "pair_basis_quote_scope"]
+        self.assertEqual(risk_pairs, [("pair_basis_halt_risk_flatten", WARNING)])
+
+        unc_halt = evaluate(
+            st_active,
+            pb_summary({
+                "confirmed_position": 0.0,
+                "unhedged_residual_usd": 0.0,
+                "halt_state": "uncertain_fail_closed",
+                "defense_regime": "halt",
+            }),
+            NOW,
+        )
+        unc_pairs = [(a["key"], a["severity"]) for a in unc_halt if a["key"] != "pair_basis_quote_scope"]
+        self.assertEqual(unc_pairs, [("pair_basis_halt_uncertain", CRITICAL)])
+
+        # 3. Orphan unwind surge (WARN >= 3, CRIT >= 10 or recent >= 5) + step_size drift warning.
+        surge_warn = evaluate(
+            st_active,
+            pb_summary(
+                {
+                    "confirmed_position": 0.0,
+                    "unhedged_residual_usd": 0.0,
+                    "halt_state": "running",
+                    "defense_regime": "normal",
+                    "orders_rejected": 4,
+                    "step_size_drift_count": 1,
+                    "step_size_drift_warning": "arcus_xyz_wdc:primary 0.001->0.0000001",
+                },
+                cycles={"recent_orphan_unwinds": 3, "orphan_unwind_cycles": 4},
+            ),
+            NOW,
+        )
+        surge_map = {a["key"]: a for a in surge_warn}
+        self.assertEqual(surge_map["pair_basis_orphan_unwind_surge"]["severity"], WARNING)
+        self.assertEqual(surge_map["pair_basis_step_size_drift"]["severity"], WARNING)
+        self.assertIn("arcus_xyz_wdc:primary", surge_map["pair_basis_step_size_drift"]["message"])
+
+        surge_crit = evaluate(
+            st_active,
+            pb_summary(
+                {
+                    "confirmed_position": 0.0,
+                    "unhedged_residual_usd": 0.0,
+                    "halt_state": "running",
+                    "defense_regime": "normal",
+                    "orders_rejected": 6,
+                },
+                cycles={"recent_orphan_unwinds": 5, "orphan_unwind_cycles": 6},
+            ),
+            NOW,
+        )
+        self.assertEqual(
+            {a["key"]: a["severity"] for a in surge_crit}.get("pair_basis_orphan_unwind_surge"),
+            CRITICAL,
+        )
+
+        # 4. Alerter.webhook_health tracks failures and recovery without ever leaking secret URL tokens.
+        secret_url = "https://hooks.example.invalid/services/SUPER_SECRET_TOKEN_999"
+        disabled_alerter = Alerter("")
+        self.assertEqual(disabled_alerter.webhook_health()["state"], "disabled")
+        self.assertIsNone(disabled_alerter.webhook_health()["target"])
+
+        should_fail = [True]
+        now_clock = [1000.0]
+
+        def flaky_post(_url, _body):
+            if should_fail[0]:
+                raise HTTPError(secret_url, 502, "Bad Gateway", Message(), None)
+
+        alerter = Alerter(secret_url, post=flaky_post, clock=lambda: now_clock[0])
+        h0 = alerter.webhook_health()
+        self.assertEqual(h0["state"], "idle")
+        self.assertEqual(h0["target"], "https://hooks.example.invalid")
+        self.assertNotIn("SUPER_SECRET_TOKEN_999", json.dumps(h0))
+
+        alerter.update(unc_halt)
+        h1 = alerter.webhook_health()
+        self.assertEqual(h1["state"], "error")
+        self.assertEqual(h1["consecutive_failures"], 1)
+        self.assertEqual(h1["failure_count"], 1)
+        self.assertEqual(h1["last_error"], "HTTP 502")
+        self.assertEqual(h1["last_attempt_ms"], 1_000_000)
+        self.assertEqual(h1["last_failure_ms"], 1_000_000)
+        self.assertIsNone(h1["last_success_ms"])
+        self.assertNotIn("SUPER_SECRET_TOKEN_999", json.dumps(h1))
+
+        should_fail[0] = False
+        now_clock[0] = 1005.0
+        alerter.update(unc_halt)
+        h2 = alerter.webhook_health()
+        self.assertEqual(h2["state"], "ok")
+        self.assertEqual(h2["consecutive_failures"], 0)
+        self.assertEqual(h2["success_count"], 1)
+        self.assertEqual(h2["failure_count"], 1)
+        self.assertIsNone(h2["last_error"])
+        self.assertEqual(h2["last_success_ms"], 1_005_000)
+
 
 if __name__ == "__main__":
     unittest.main()

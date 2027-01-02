@@ -162,6 +162,17 @@ CREATE INDEX IF NOT EXISTS basis_lighter_trade ON basis_fills (network,account_i
   WHERE venue='lighter' AND leg='hedge';
 CREATE TABLE IF NOT EXISTS basis_fill_history (session_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL,
   end_offset INTEGER);
+CREATE TABLE IF NOT EXISTS pair_basis_cycles (
+  session_id TEXT NOT NULL, offset INTEGER NOT NULL, ts_ms INTEGER NOT NULL,
+  pair_id TEXT NOT NULL, direction TEXT NOT NULL, kind TEXT,
+  qty REAL NOT NULL, second_filled REAL, orphan_unwound REAL NOT NULL DEFAULT 0,
+  residual REAL, first_avg_px REAL, second_avg_px REAL,
+  realized_edge_bps REAL, net_edge_bps REAL,
+  est_trade_cash_usd REAL, est_fee_usd REAL, est_net_cash_usd REAL,
+  gross_notional_usd REAL, cash_fx_basis TEXT, exec_ms INTEGER,
+  PRIMARY KEY (session_id, offset));
+CREATE INDEX IF NOT EXISTS pair_basis_cycles_ts ON pair_basis_cycles (ts_ms);
+CREATE INDEX IF NOT EXISTS pair_basis_cycles_session_ts ON pair_basis_cycles (session_id, ts_ms);
 CREATE TABLE IF NOT EXISTS snapshots (
   session_id TEXT NOT NULL, ts_ms INTEGER NOT NULL, equity REAL,
   session_start_equity REAL, available_balance REAL, margin_usage REAL,
@@ -192,6 +203,18 @@ DAILY_LOSS_MIGRATIONS = (("daily_loss_day_start_ms", "INTEGER"),
 GUARD_MIGRATIONS = (("volume_quota_remaining", "INTEGER"), ("defense_regime", "TEXT"))
 # Optional account-level equity attribution flows; NULL when absent (never fabricated as 0.0).
 ATTRIBUTION_MIGRATIONS = (("funding_usd", "REAL"), ("transfer_usd", "REAL"))
+# Additive M51 pair_basis_portfolio snapshot columns; NULL on legacy rows and omitted from legacy payloads.
+M51_SNAPSHOT_MIGRATIONS = (
+    ("halt_state", "TEXT"),
+    ("unhedged_residual_usd", "REAL"),
+    ("worst_residual_pair_id", "TEXT"),
+    ("residual_progress_resets", "INTEGER"),
+    ("arrival_rtt_ms", "REAL"),
+    ("step_size_drift_count", "INTEGER"),
+    ("step_size_drift_warning", "TEXT"),
+)
+HALT_STATES = ("running", "risk_flatten_allowed", "uncertain_fail_closed")
+ORPHAN_UNWIND_RECENT_WINDOW_MS = 300_000
 DEFENSE_REGIMES = (
     "normal",
     "caution",
@@ -265,6 +288,13 @@ def _opt_finite(value: Any) -> float | None:
     return 0.0 if parsed == 0.0 else parsed
 
 
+def _opt_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    parsed = integer(value, None)
+    return parsed if parsed is not None and parsed >= 0 else None
+
+
 def basis_activity(exchange, snapshot):
     """Decode the Rust basis writers without changing the alert snapshot.
 
@@ -273,7 +303,7 @@ def basis_activity(exchange, snapshot):
     """
     if not snapshot:
         return None
-    metrics = {"abs_net_imbalance": snapshot["confirmed_position"]}
+    metrics: dict[str, Any] = {"abs_net_imbalance": snapshot["confirmed_position"]}
     if exchange == PAIR_ROUTE:
         metrics["open_slots"] = snapshot["active_orders"]
     if exchange in PAIR_EXCHANGES:
@@ -284,6 +314,10 @@ def basis_activity(exchange, snapshot):
             orphan_unwinds=snapshot["orders_rejected"],
             estimated_fees_usd=snapshot["total_fees"],
         )
+        for name, _ in M51_SNAPSHOT_MIGRATIONS:
+            val = snapshot.get(name)
+            if val is not None:
+                metrics[name] = val
     return metrics
 
 
@@ -503,6 +537,218 @@ def _read_record_batch(handle, max_bytes, end_offset):
     return records
 
 
+def _is_pair_session_flat(exchange, snapshot):
+    if snapshot is None:
+        return False
+    res_usd = snapshot.get("unhedged_residual_usd")
+    raw_conf = snapshot.get("confirmed_position")
+    res_base = abs(raw_conf) if raw_conf is not None else None
+    residual_flat = (
+        res_usd <= EPS if res_usd is not None
+        else (res_base <= EPS if res_base is not None else False)
+    )
+    open_slots = snapshot.get("active_orders")
+    open_notional = snapshot.get("pending_exposure")
+    return (
+        residual_flat
+        and (open_notional is not None and open_notional <= EPS)
+        and (exchange != PAIR_ROUTE or (open_slots is not None and open_slots == 0))
+    )
+
+
+def _pair_cycle_sign_and_kind(direction, raw_kind):
+    d = str(direction or "").strip().lower()
+    if raw_kind in ("enter", "exit"):
+        kind = raw_kind
+    elif d.startswith("enter"):
+        kind = "enter"
+    elif d.startswith("exit"):
+        kind = "exit"
+    else:
+        return None, None
+    if d == "enter_long_primary":
+        return 1, "enter"
+    if d == "exit_long_primary":
+        return -1, "exit"
+    if d == "enter_short_primary":
+        return -1, "enter"
+    if d == "exit_short_primary":
+        return 1, "exit"
+    return (1 if kind == "enter" else -1), kind
+
+
+def _analyze_pair_basis_cycles(rows):
+    """Pair enter/exit half-cycles per (session_id, pair_id) into closed round-trips.
+
+    `est_net_cash_usd` on a single `enter` or `exit` step is signed leg cash flow
+    (`sell_leg_usd - buy_leg_usd - fee`), which equals true realized PnL only after
+    the pair returns to flat (`pos == 0`). Pairing per `(session_id, pair_id)` avoids
+    reporting open entry basis as realized profit or misclassifying positive-basis
+    profitable exits as losing trades, while failing closed on unpriced cycles,
+    inherited exits from flat, or unhedged residuals.
+    """
+    states: dict[tuple[str, str], dict[str, Any]] = {}
+    closed_round_trips: list[dict[str, Any]] = []
+    incomplete_count = 0
+
+    for r in rows:
+        key = (str(r["session_id"]), str(r["pair_id"]))
+        st = states.setdefault(
+            key,
+            {
+                "pos": 0.0,
+                "net_cash": 0.0,
+                "trade_cash": 0.0,
+                "trade_cash_ok": True,
+                "fee": 0.0,
+                "fee_ok": True,
+                "volume": 0.0,
+                "volume_ok": True,
+                "incomplete": False,
+                "corrupt": False,
+            },
+        )
+        qty = float(r["qty"] or 0.0)
+        orphan = float(r["orphan_unwound"] or 0.0)
+        res = float(r["residual"] or 0.0)
+        paired_qty = (
+            float(r["second_filled"])
+            if r["second_filled"] is not None
+            else max(0.0, qty - orphan)
+        )
+        sign, kind = _pair_cycle_sign_and_kind(r["direction"], r["kind"])
+        row_net = r["est_net_cash_usd"]
+        row_trade = r["est_trade_cash_usd"]
+        row_fee = r["est_fee_usd"]
+        row_vol = r["gross_notional_usd"]
+
+        row_incomplete = row_net is None or res > EPS or sign is None or kind is None
+        if row_incomplete:
+            incomplete_count += 1
+        if res > EPS or sign is None or kind is None:
+            st["corrupt"] = True
+            st["incomplete"] = True
+            continue
+        if st["corrupt"]:
+            if not row_incomplete:
+                incomplete_count += 1
+            continue
+
+        if paired_qty <= EPS:
+            # Self-contained 0-paired event (e.g. full orphan unwind back to flat).
+            if abs(st["pos"]) <= EPS:
+                closed_round_trips.append({
+                    "session_id": key[0],
+                    "pair_id": key[1],
+                    "close_ts_ms": int(r["ts_ms"]),
+                    "net_cash": None if row_incomplete else float(row_net),
+                    "trade_cash": (
+                        None if (row_incomplete or row_trade is None) else float(row_trade)
+                    ),
+                    "fee": None if row_fee is None else float(row_fee),
+                    "volume": None if row_vol is None else float(row_vol),
+                    "complete": not row_incomplete,
+                })
+            else:
+                st["incomplete"] = st["incomplete"] or row_incomplete
+                if row_net is not None:
+                    st["net_cash"] += float(row_net)
+                if row_trade is not None and st["trade_cash_ok"]:
+                    st["trade_cash"] += float(row_trade)
+                else:
+                    st["trade_cash_ok"] = False
+                if row_fee is not None and st["fee_ok"]:
+                    st["fee"] += float(row_fee)
+                else:
+                    st["fee_ok"] = False
+                if row_vol is not None and st["volume_ok"]:
+                    st["volume"] += float(row_vol)
+                else:
+                    st["volume_ok"] = False
+            continue
+
+        if abs(st["pos"]) <= EPS:
+            if kind != "enter":
+                # Exit of an inherited pre-session position cannot be paired safely.
+                st["corrupt"] = True
+                st["incomplete"] = True
+                if not row_incomplete:
+                    incomplete_count += 1
+                continue
+            st["pos"] = sign * paired_qty
+            st["net_cash"] = 0.0 if row_net is None else float(row_net)
+            st["trade_cash"] = 0.0 if row_trade is None else float(row_trade)
+            st["trade_cash_ok"] = row_trade is not None
+            st["fee"] = 0.0 if row_fee is None else float(row_fee)
+            st["fee_ok"] = row_fee is not None
+            st["volume"] = 0.0 if row_vol is None else float(row_vol)
+            st["volume_ok"] = row_vol is not None
+            st["incomplete"] = row_incomplete
+            continue
+
+        # Already open: validate direction & non-crossing exit.
+        if (
+            (kind == "enter" and sign * st["pos"] < 0)
+            or (kind == "exit" and sign * st["pos"] > 0)
+            or (kind == "exit" and paired_qty > abs(st["pos"]) + EPS)
+        ):
+            st["corrupt"] = True
+            st["incomplete"] = True
+            if not row_incomplete:
+                incomplete_count += 1
+            continue
+
+        st["incomplete"] = st["incomplete"] or row_incomplete
+        if row_net is not None:
+            st["net_cash"] += float(row_net)
+        if row_trade is not None and st["trade_cash_ok"]:
+            st["trade_cash"] += float(row_trade)
+        else:
+            st["trade_cash_ok"] = False
+        if row_fee is not None and st["fee_ok"]:
+            st["fee"] += float(row_fee)
+        else:
+            st["fee_ok"] = False
+        if row_vol is not None and st["volume_ok"]:
+            st["volume"] += float(row_vol)
+        else:
+            st["volume_ok"] = False
+        st["pos"] += sign * paired_qty
+
+        if abs(st["pos"]) <= EPS:
+            complete = not st["incomplete"]
+            closed_round_trips.append({
+                "session_id": key[0],
+                "pair_id": key[1],
+                "close_ts_ms": int(r["ts_ms"]),
+                "net_cash": float(st["net_cash"]) if complete else None,
+                "trade_cash": (
+                    float(st["trade_cash"]) if (complete and st["trade_cash_ok"]) else None
+                ),
+                "fee": float(st["fee"]) if st["fee_ok"] else None,
+                "volume": float(st["volume"]) if st["volume_ok"] else None,
+                "complete": complete,
+            })
+            st["pos"] = 0.0
+            st["net_cash"] = 0.0
+            st["trade_cash"] = 0.0
+            st["trade_cash_ok"] = True
+            st["fee"] = 0.0
+            st["fee_ok"] = True
+            st["volume"] = 0.0
+            st["volume_ok"] = True
+            st["incomplete"] = False
+
+    open_pairs = sum(1 for st in states.values() if not st["corrupt"] and abs(st["pos"]) > EPS)
+    corrupt_pairs = sum(1 for st in states.values() if st["corrupt"])
+    return {
+        "closed_round_trips": closed_round_trips,
+        "open_pairs": open_pairs,
+        "corrupt_pairs": corrupt_pairs,
+        "incomplete_count": incomplete_count,
+    }
+
+
 def _is_queue_event(record):
     return (isinstance(record, dict) and record.get("type") is None
             and record.get("event") in ("fill", "markout", "session_summary"))
@@ -529,7 +775,8 @@ class TelemetryStore:
                 self.db.execute(f"ALTER TABLE sessions ADD COLUMN {name} {ddl}")
         for table, migrations in (("snapshots", SNAPSHOT_MIGRATIONS + MARK_MIGRATIONS
                                    + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS
-                                   + BASIS_SNAPSHOT_FIELDS + ATTRIBUTION_MIGRATIONS),
+                                   + BASIS_SNAPSHOT_FIELDS + ATTRIBUTION_MIGRATIONS
+                                   + M51_SNAPSHOT_MIGRATIONS),
                                   ("hedge_fills", HEDGE_FILL_MIGRATIONS),
                                   ("fills", FILL_MIGRATIONS)):
             columns = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
@@ -897,15 +1144,93 @@ class TelemetryStore:
                 None if isinstance(record.get(name), bool) else finite(record.get(name), None)
                 for name, _ in ATTRIBUTION_MIGRATIONS
             ]
+            halt_state = record.get("halt_state")
+            res_usd = _opt_finite(record.get("unhedged_residual_usd"))
+            rtt_ms = _opt_finite(record.get("arrival_rtt_ms"))
+            values += [
+                halt_state if halt_state in HALT_STATES else None,
+                res_usd if res_usd is not None and res_usd >= 0.0 else None,
+                venue_id(record.get("worst_residual_pair_id")),
+                _opt_nonneg_int(record.get("residual_progress_resets")),
+                rtt_ms if rtt_ms is not None and rtt_ms >= 0.0 else None,
+                _opt_nonneg_int(record.get("step_size_drift_count")),
+                venue_id(record.get("step_size_drift_warning")),
+            ]
             fields = (*SNAPSHOT_FIELDS, *extra, *(name for name, _ in
                       MARK_MIGRATIONS + DAILY_LOSS_MIGRATIONS + GUARD_MIGRATIONS
-                      + BASIS_SNAPSHOT_FIELDS + ATTRIBUTION_MIGRATIONS))
+                      + BASIS_SNAPSHOT_FIELDS + ATTRIBUTION_MIGRATIONS
+                      + M51_SNAPSHOT_MIGRATIONS))
             self.db.execute(f"INSERT OR REPLACE INTO snapshots (session_id, ts_ms, {', '.join(fields)})"
                             f" VALUES (?,?{',?' * len(fields)})", (sid, ts, *values))
         elif kind == "order":
             self._apply_order(sid, offset, ts, record)
         elif kind == "hedge_fill":
             self._apply_hedge_fill(sid, offset, ts, record)
+        elif kind == "pair_basis_cycle":
+            self._apply_pair_basis_cycle(sid, offset, ts, record)
+
+    def _apply_pair_basis_cycle(self, sid, offset, ts, r):
+        pair_id = venue_id(r.get("pair_id"))
+        direction = venue_id(r.get("direction"))
+        qty = _opt_finite(r.get("qty"))
+        if pair_id is None or direction is None or qty is None or qty < 0.0:
+            return
+        orphan_unwound = _opt_finite(r.get("orphan_unwound"))
+        if orphan_unwound is None:
+            orphan_unwound = 0.0
+        if orphan_unwound < 0.0:
+            return
+        second_filled = _opt_finite(r.get("second_filled"))
+        if second_filled is not None and second_filled < 0.0:
+            second_filled = None
+        residual = _opt_finite(r.get("residual"))
+        if residual is not None and residual < 0.0:
+            residual = None
+        first_avg_px = _opt_finite(r.get("first_avg_px"))
+        if first_avg_px is not None and first_avg_px <= 0.0:
+            first_avg_px = None
+        second_avg_px = _opt_finite(r.get("second_avg_px"))
+        if second_avg_px is not None and second_avg_px <= 0.0:
+            second_avg_px = None
+        realized_edge_bps = _opt_finite(r.get("realized_edge_bps"))
+        net_edge_bps = _opt_finite(r.get("net_edge_bps"))
+        est_trade_cash_usd = _opt_finite(r.get("est_trade_cash_usd"))
+        est_fee_usd = _opt_finite(r.get("est_fee_usd"))
+        est_net_cash_usd = _opt_finite(r.get("est_net_cash_usd"))
+        gross_notional_usd = _opt_finite(r.get("gross_notional_usd"))
+        if gross_notional_usd is not None and gross_notional_usd < 0.0:
+            gross_notional_usd = None
+        if (
+            gross_notional_usd is None
+            and qty > 0.0
+            and orphan_unwound <= EPS
+            and est_net_cash_usd is not None
+        ):
+            q2 = second_filled if second_filled is not None else qty
+            if first_avg_px is not None and second_avg_px is not None and q2 > 0.0:
+                gross_notional_usd = qty * first_avg_px + q2 * second_avg_px
+        raw_kind = r.get("kind")
+        if raw_kind in ("enter", "exit"):
+            cycle_kind = raw_kind
+        elif direction.startswith("enter"):
+            cycle_kind = "enter"
+        elif direction.startswith("exit"):
+            cycle_kind = "exit"
+        else:
+            cycle_kind = None
+        exec_ms = _opt_nonneg_int(r.get("exec_ms"))
+        cash_fx_basis = venue_id(r.get("cash_fx_basis"))
+        self.db.execute(
+            "INSERT OR IGNORE INTO pair_basis_cycles (session_id, offset, ts_ms, pair_id, direction,"
+            " kind, qty, second_filled, orphan_unwound, residual, first_avg_px, second_avg_px,"
+            " realized_edge_bps, net_edge_bps, est_trade_cash_usd, est_fee_usd, est_net_cash_usd,"
+            " gross_notional_usd, cash_fx_basis, exec_ms)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, offset, ts, pair_id, direction, cycle_kind, qty, second_filled, orphan_unwound,
+             residual, first_avg_px, second_avg_px, realized_edge_bps, net_edge_bps,
+             est_trade_cash_usd, est_fee_usd, est_net_cash_usd, gross_notional_usd,
+             cash_fx_basis, exec_ms),
+        )
 
     def _apply_basis_fill(self, sid, offset, ts, r, historical=False):
         session = self.session(sid)
@@ -1211,12 +1536,17 @@ class TelemetryStore:
             return observed, snapshot
         sequential = exchange in SEQUENTIAL_PRIMARY
         has_activity = exchange in BASIS_ACTIVITY_EXCHANGES
+        cycle_stats = (
+            self._pair_basis_cycle_stats(sid, now_ms=now_ms, snapshot=snapshot)
+            if exchange in PAIR_EXCHANGES
+            else None
+        )
         if sequential:
             source = "basis_fills"
         elif exchange in ARCUS_XYZ_EXCHANGES:
             source = "hedge_fills"
         elif exchange in PAIR_EXCHANGES:
-            source = "snapshots"
+            source = "pair_basis_cycles" if cycle_stats is not None else "snapshots"
         else:
             source = "orders"
         enriched = {
@@ -1260,6 +1590,61 @@ class TelemetryStore:
                 enriched["basis_activity"]["abs_net_imbalance"] = None
             # A single average cost or position across unrelated symbols has no unit.
             enriched.update(hedge_position=None, hedge_avg_cost=None, hedge_realized=None)
+        if exchange in PAIR_EXCHANGES and cycle_stats is not None:
+            is_flat_pair = _is_pair_session_flat(exchange, snapshot)
+            cycle_stats = dict(cycle_stats)
+            if not is_flat_pair and cycle_stats["closed_round_trips"] == 0:
+                cycle_stats["realized_net_cash_usd"] = None
+                cycle_stats["trade_cash_usd"] = None
+                cycle_stats["net_bps"] = None
+            enriched["pair_basis_cycles"] = cycle_stats
+            enriched["fills"] = cycle_stats["count"]
+            enriched["volume"] = cycle_stats["gross_volume_usd"]
+            enriched["fees"] = (
+                cycle_stats["est_fee_usd"]
+                if cycle_stats["est_fee_usd"] is not None
+                else (snapshot["total_fees"] if snapshot else None)
+            )
+            enriched["realized"] = (
+                cycle_stats["trade_cash_usd"]
+                if cycle_stats["trade_cash_usd"] is not None
+                else cycle_stats["realized_net_cash_usd"]
+            )
+            enriched["net_pnl"] = cycle_stats["realized_net_cash_usd"]
+            all_cycles_closed = (
+                cycle_stats["open_pairs"] == 0 and cycle_stats["incomplete_count"] == 0
+            )
+            if (
+                is_flat_pair
+                and all_cycles_closed
+                and cycle_stats["realized_net_cash_usd"] is not None
+            ):
+                enriched["unrealized"] = 0.0
+                enriched["total_pnl"] = cycle_stats["realized_net_cash_usd"]
+                enriched["combined_pnl"] = cycle_stats["realized_net_cash_usd"]
+            else:
+                enriched["unrealized"] = None
+                enriched["total_pnl"] = None
+                enriched["combined_pnl"] = None
+            valuation = enriched["valuation"]
+            valuation["missing"] = [m for m in valuation["missing"] if m != "pair_basis_fill_ledger"]
+            if cycle_stats["incomplete_count"] > 0:
+                valuation["missing"].append("pair_basis_incomplete_cash_cycle")
+                unr_q = "flat" if is_flat_pair and cycle_stats["open_pairs"] == 0 else "unknown"
+                valuation["lighter"].update(realized="unknown", fees="unknown", unrealized=unr_q, quality="unknown")
+                valuation["hedge"].update(realized="unknown", fees="unknown", unrealized=unr_q, quality="unknown")
+                valuation["combined_quality"] = "unknown"
+            else:
+                valuation["missing"].append("pair_basis_cycle_estimated")
+                flat_complete = is_flat_pair and cycle_stats["open_pairs"] == 0
+                if not flat_complete:
+                    valuation["missing"].append("pair_basis_open_unrealized")
+                real_q = "estimated" if cycle_stats["realized_net_cash_usd"] is not None else "unknown"
+                unr_q = "flat" if flat_complete else "unknown"
+                comb_q = "estimated" if flat_complete else "unknown"
+                valuation["lighter"].update(realized=real_q, fees="estimated", unrealized=unr_q, quality=comb_q)
+                valuation["hedge"].update(realized=real_q, fees="estimated", unrealized=unr_q, quality=comb_q)
+                valuation["combined_quality"] = comb_q
         if exchange == "arcus_xyz_basis":
             net = snapshot["confirmed_position"] if snapshot else None
             primary = enriched["position"]
@@ -1311,6 +1696,11 @@ class TelemetryStore:
             if snapshot:
                 for name, _ in BASIS_SNAPSHOT_FIELDS:
                     snapshot.pop(name, None)
+        if snapshot:
+            # Omit absent M51 columns so legacy/non-M51 snapshots keep exact schema compatibility.
+            for name, _ in M51_SNAPSHOT_MIGRATIONS:
+                if snapshot.get(name) is None:
+                    snapshot.pop(name, None)
         enriched["equity_attribution"] = compute_equity_attribution(enriched, snapshot)
         return enriched, snapshot
 
@@ -1349,7 +1739,231 @@ class TelemetryStore:
             args if session_id is None else (*args, session_id),
         ).fetchone() is not None
 
+    def _session_has_pair_basis_cycles(self, session_id):
+        return self.db.execute(
+            "SELECT 1 FROM pair_basis_cycles WHERE session_id=? LIMIT 1",
+            (session_id,),
+        ).fetchone() is not None
+
+    def _is_zero_cycle_m51_session(self, session_id, snapshot=None):
+        snap = self.latest_snapshot(session_id) if snapshot is None else snapshot
+        if snap is None or snap.get("halt_state") is None:
+            return False
+        return (
+            int(snap.get("fill_count") or 0) == 0
+            and int(snap.get("orders_rejected") or 0) == 0
+            and int(snap.get("dropped") or 0) == 0
+        )
+
+    def _session_is_cycle_backed_m51(self, session_id, snapshot=None):
+        return self._session_has_pair_basis_cycles(session_id) or self._is_zero_cycle_m51_session(
+            session_id, snapshot=snapshot
+        )
+
+    def _pair_basis_cycle_stats(self, session_id, now_ms=None, snapshot=None):
+        rows = self.db.execute(
+            "SELECT session_id, ts_ms, offset, pair_id, direction, kind, qty, second_filled,"
+            " orphan_unwound, residual, realized_edge_bps, net_edge_bps, est_trade_cash_usd,"
+            " est_fee_usd, est_net_cash_usd, gross_notional_usd, exec_ms"
+            " FROM pair_basis_cycles WHERE session_id=? ORDER BY ts_ms ASC, offset ASC",
+            (session_id,),
+        ).fetchall()
+        count = len(rows)
+        if count == 0:
+            if not self._is_zero_cycle_m51_session(session_id, snapshot=snapshot):
+                return None
+            stats: dict[str, Any] = {
+                "count": 0,
+                "closed_round_trips": 0,
+                "open_pairs": 0,
+                "priced_count": 0,
+                "incomplete_count": 0,
+                "realized_net_cash_usd": 0.0,
+                "trade_cash_usd": 0.0,
+                "est_fee_usd": 0.0,
+                "gross_volume_usd": 0.0,
+                "avg_realized_edge_bps": None,
+                "avg_net_edge_bps": None,
+                "net_bps": None,
+                "winning": 0,
+                "losing": 0,
+                "orphan_unwind_cycles": 0,
+                "avg_exec_ms": None,
+            }
+            if now_ms is not None:
+                stats["recent_orphan_unwinds"] = 0
+            return stats
+
+        analysis = _analyze_pair_basis_cycles(rows)
+        closed = analysis["closed_round_trips"]
+        open_pairs = analysis["open_pairs"]
+        priced_count = sum(1 for r in rows if r["est_net_cash_usd"] is not None)
+        incomplete_count = analysis["incomplete_count"]
+        fee_vals = [float(r["est_fee_usd"]) for r in rows if r["est_fee_usd"] is not None]
+        fee_usd = sum(fee_vals) if len(fee_vals) == count else None
+        vol_vals = [float(r["gross_notional_usd"]) for r in rows if r["gross_notional_usd"] is not None]
+        volume_usd = sum(vol_vals) if len(vol_vals) == count else None
+        realized_edges = [float(r["realized_edge_bps"]) for r in rows if r["realized_edge_bps"] is not None]
+        net_edges = [float(r["net_edge_bps"]) for r in rows if r["net_edge_bps"] is not None]
+        exec_vals = [float(r["exec_ms"]) for r in rows if r["exec_ms"] is not None]
+        orphan_cycles = sum(1 for r in rows if float(r["orphan_unwound"] or 0.0) > EPS)
+
+        if incomplete_count > 0:
+            net_cash = None
+            trade_cash = None
+            winning = None
+            losing = None
+            net_bps = None
+        elif not closed:
+            net_cash = None
+            trade_cash = None
+            winning = 0
+            losing = 0
+            net_bps = None
+        else:
+            net_cash = sum(float(rt["net_cash"]) for rt in closed)
+            trade_cash = (
+                sum(float(rt["trade_cash"]) for rt in closed)
+                if all(rt["trade_cash"] is not None for rt in closed)
+                else None
+            )
+            closed_vol = (
+                sum(float(rt["volume"]) for rt in closed)
+                if all(rt["volume"] is not None for rt in closed)
+                else None
+            )
+            winning = sum(1 for rt in closed if float(rt["net_cash"]) > EPS)
+            losing = sum(1 for rt in closed if float(rt["net_cash"]) < -EPS)
+            net_bps = (
+                net_cash / closed_vol * 1e4
+                if closed_vol is not None and closed_vol > 0
+                else None
+            )
+
+        stats = {
+            "count": count,
+            "closed_round_trips": len(closed),
+            "open_pairs": open_pairs,
+            "priced_count": priced_count,
+            "incomplete_count": incomplete_count,
+            "realized_net_cash_usd": net_cash,
+            "trade_cash_usd": trade_cash,
+            "est_fee_usd": fee_usd,
+            "gross_volume_usd": volume_usd,
+            "avg_realized_edge_bps": sum(realized_edges) / len(realized_edges) if realized_edges else None,
+            "avg_net_edge_bps": sum(net_edges) / len(net_edges) if net_edges else None,
+            "net_bps": net_bps,
+            "winning": winning,
+            "losing": losing,
+            "orphan_unwind_cycles": orphan_cycles,
+            "avg_exec_ms": sum(exec_vals) / len(exec_vals) if exec_vals else None,
+        }
+        if now_ms is not None:
+            cutoff = max(0, int(now_ms) - ORPHAN_UNWIND_RECENT_WINDOW_MS)
+            stats["recent_orphan_unwinds"] = sum(
+                1 for r in rows
+                if int(r["ts_ms"]) >= cutoff and float(r["orphan_unwound"] or 0.0) > EPS
+            )
+        return stats
+
+    def _scope_is_cycle_backed_pair_basis(self, since_ms, session_id=None):
+        if session_id is not None:
+            sess = self._visible_session(session_id)
+            return bool(
+                sess
+                and sess["exchange"] in PAIR_EXCHANGES
+                and self._session_is_cycle_backed_m51(session_id)
+            )
+        rows = self.db.execute(
+            "SELECT session_id, exchange FROM sessions WHERE session_id IN default_session_ids"
+            " AND last_ms>=?",
+            (since_ms,),
+        ).fetchall()
+        if not rows:
+            return False
+        return all(
+            row["exchange"] in PAIR_EXCHANGES and self._session_is_cycle_backed_m51(row["session_id"])
+            for row in rows
+        )
+
+    def _pair_basis_cycle_window(self, since_ms, session_id=None):
+        scope, args = _trade_scope(session_id)
+        all_rows = self.db.execute(
+            "SELECT session_id, ts_ms, offset, pair_id, direction, kind, qty, second_filled,"
+            " orphan_unwound, residual, est_trade_cash_usd, est_fee_usd, est_net_cash_usd,"
+            f" gross_notional_usd FROM pair_basis_cycles WHERE {scope}"
+            " ORDER BY session_id ASC, ts_ms ASC, offset ASC",
+            args,
+        ).fetchall()
+        win_rows = [r for r in all_rows if int(r["ts_ms"]) >= since_ms]
+        fills = len(win_rows)
+        vol_vals = [float(r["gross_notional_usd"]) for r in win_rows if r["gross_notional_usd"] is not None]
+        volume = sum(vol_vals) if len(vol_vals) == fills else None
+        fee_vals = [float(r["est_fee_usd"]) for r in win_rows if r["est_fee_usd"] is not None]
+        fees = sum(fee_vals) if len(fee_vals) == fills else None
+
+        analysis = _analyze_pair_basis_cycles(all_rows)
+        closed_in_win = [rt for rt in analysis["closed_round_trips"] if int(rt["close_ts_ms"]) >= since_ms]
+        win_incomplete = (
+            analysis["incomplete_count"] > 0
+            or any(not rt["complete"] for rt in closed_in_win)
+        )
+        if win_incomplete:
+            return {
+                "fills": fills, "volume": volume, "realized": None, "fees": None,
+                "rebates": None, "buy_volume": None, "sell_volume": None,
+                "winning": None, "losing": None, "net_pnl": None,
+                "win_rate": None, "net_bps": None,
+            }
+        if not closed_in_win:
+            net_pnl = 0.0 if fills == 0 else None
+            realized = 0.0 if fills == 0 else None
+            return {
+                "fills": fills,
+                "volume": volume,
+                "realized": realized,
+                "fees": fees,
+                "rebates": 0.0 if fees is not None else None,
+                "buy_volume": None,
+                "sell_volume": None,
+                "winning": 0,
+                "losing": 0,
+                "net_pnl": net_pnl,
+                "win_rate": None,
+                "net_bps": None,
+            }
+        net_pnl = sum(float(rt["net_cash"]) for rt in closed_in_win)
+        realized = (
+            sum(float(rt["trade_cash"]) for rt in closed_in_win)
+            if all(rt["trade_cash"] is not None for rt in closed_in_win)
+            else net_pnl
+        )
+        closed_vol = (
+            sum(float(rt["volume"]) for rt in closed_in_win)
+            if all(rt["volume"] is not None for rt in closed_in_win)
+            else None
+        )
+        winning = sum(1 for rt in closed_in_win if float(rt["net_cash"]) > EPS)
+        losing = sum(1 for rt in closed_in_win if float(rt["net_cash"]) < -EPS)
+        closes = winning + losing
+        return {
+            "fills": fills,
+            "volume": volume,
+            "realized": realized,
+            "fees": fees,
+            "rebates": 0.0 if fees is not None else None,
+            "buy_volume": None,
+            "sell_volume": None,
+            "winning": winning,
+            "losing": losing,
+            "net_pnl": net_pnl,
+            "win_rate": winning / closes if closes else None,
+            "net_bps": net_pnl / closed_vol * 1e4 if closed_vol is not None and closed_vol > 0 else None,
+        }
+
     def _window(self, since_ms, session_id=None):
+        if self._scope_is_cycle_backed_pair_basis(since_ms, session_id):
+            return self._pair_basis_cycle_window(since_ms, session_id)
         scope, args = _trade_scope(session_id)
         row = self.db.execute(
             "SELECT count(*) AS fills, coalesce(sum(notional),0) AS volume,"
@@ -1676,6 +2290,19 @@ class TelemetryStore:
                           (session_id, limit))
 
     @locked
+    def pair_basis_cycles(self, limit=200, before_ms=None, session_id=None):
+        scope, params = _trade_scope(session_id)
+        clauses, args = [scope], list(params)
+        if before_ms is not None:
+            clauses.append("ts_ms<?")
+            args.append(before_ms)
+        return self._rows(
+            f"SELECT * FROM pair_basis_cycles WHERE {' AND '.join(clauses)}"
+            " ORDER BY ts_ms DESC, offset DESC, session_id DESC LIMIT ?",
+            (*args, limit),
+        )
+
+    @locked
     def pnl_series(self, bucket="5m", since_ms=0, session_id=None):
         width = self.BUCKETS[bucket]
         session = self.latest_session() if session_id is None else self._visible_session(session_id)
@@ -1683,25 +2310,73 @@ class TelemetryStore:
             raise ValueError("unknown session")
         scope, args = _trade_scope(session_id)
         equity_session = session["session_id"] if session and not _is_shadow(session) else None
-        # Cumulative net PnL across sessions (or within the requested session) at the end of each bucket.
-        rows = self._rows(
-            f"SELECT (ts_ms/?)*? AS t, sum(realized_delta - fee) AS net, sum(notional) AS volume,"
-            f" count(*) AS fills FROM fills WHERE ts_ms>=? AND {scope} GROUP BY t ORDER BY t",
-            (width, width, since_ms, *args))
-        base = self.db.execute(
-            f"SELECT coalesce(sum(realized_delta - fee),0) FROM fills WHERE ts_ms<? AND {scope}", (since_ms, *args),
-        ).fetchone()[0]
-        window_missing = self._primary_ledger_missing(since_ms, session_id)
-        # The opening balance also includes fills before the requested window.
-        cumulative_missing = window_missing or (
-            since_ms > 0 and self._primary_ledger_missing(0, session_id)
-        )
-        cumulative = base
-        for row in rows:
-            cumulative += row["net"]
-            row["cumulative"] = None if cumulative_missing else cumulative
-            if window_missing:
-                row["net"] = None
+        if self._scope_is_cycle_backed_pair_basis(since_ms, session_id):
+            all_rows = self.db.execute(
+                "SELECT session_id, ts_ms, offset, pair_id, direction, kind, qty, second_filled,"
+                " orphan_unwound, residual, est_trade_cash_usd, est_fee_usd, est_net_cash_usd,"
+                f" gross_notional_usd FROM pair_basis_cycles WHERE {scope}"
+                " ORDER BY session_id ASC, ts_ms ASC, offset ASC",
+                args,
+            ).fetchall()
+            analysis = _analyze_pair_basis_cycles(all_rows)
+            window_missing = analysis["incomplete_count"] > 0
+            cumulative_missing = window_missing or (
+                since_ms > 0 and not self._scope_is_cycle_backed_pair_basis(0, session_id)
+            )
+            buckets: dict[int, dict[str, Any]] = {}
+            for r in all_rows:
+                ts_val = int(r["ts_ms"])
+                if ts_val < since_ms:
+                    continue
+                t = (ts_val // width) * width
+                b = buckets.setdefault(t, {"t": t, "net": 0.0, "volume": 0.0, "fills": 0})
+                b["fills"] += 1
+                if r["gross_notional_usd"] is not None:
+                    b["volume"] += float(r["gross_notional_usd"])
+            base_net = 0.0
+            for rt in analysis["closed_round_trips"]:
+                close_ts = int(rt["close_ts_ms"])
+                rt_net = rt["net_cash"]
+                if not rt["complete"] or rt_net is None:
+                    window_missing = True
+                    cumulative_missing = True
+                    continue
+                if close_ts < since_ms:
+                    base_net += float(rt_net)
+                else:
+                    t = (close_ts // width) * width
+                    b = buckets.setdefault(t, {"t": t, "net": 0.0, "volume": 0.0, "fills": 0})
+                    b["net"] += float(rt_net)
+            rows = [buckets[t] for t in sorted(buckets)]
+            cumulative = base_net
+            for row in rows:
+                if not cumulative_missing:
+                    cumulative += float(row["net"])
+                    row["cumulative"] = cumulative
+                else:
+                    row["cumulative"] = None
+                if window_missing:
+                    row["net"] = None
+        else:
+            # Cumulative net PnL across sessions (or within the requested session) at the end of each bucket.
+            rows = self._rows(
+                f"SELECT (ts_ms/?)*? AS t, sum(realized_delta - fee) AS net, sum(notional) AS volume,"
+                f" count(*) AS fills FROM fills WHERE ts_ms>=? AND {scope} GROUP BY t ORDER BY t",
+                (width, width, since_ms, *args))
+            base = self.db.execute(
+                f"SELECT coalesce(sum(realized_delta - fee),0) FROM fills WHERE ts_ms<? AND {scope}", (since_ms, *args),
+            ).fetchone()[0]
+            window_missing = self._primary_ledger_missing(since_ms, session_id)
+            # The opening balance also includes fills before the requested window.
+            cumulative_missing = window_missing or (
+                since_ms > 0 and self._primary_ledger_missing(0, session_id)
+            )
+            cumulative = base
+            for row in rows:
+                cumulative += row["net"]
+                row["cumulative"] = None if cumulative_missing else cumulative
+                if window_missing:
+                    row["net"] = None
         # Generic snapshot position/price fields cannot identify a portfolio
         # instrument. Pair Basis leaves them at the writer's default.
         quote = ("NULL AS position, NULL AS mid" if session and session["exchange"] in BASIS_ACTIVITY_EXCHANGES
@@ -1722,7 +2397,8 @@ class TelemetryStore:
     def prune_expired(self, retention_days=14, now_ms=None):
         """Delete stopped sessions older than `retention_days` and trim old snapshots."""
         if retention_days is None or retention_days <= 0:
-            return {"sessions": 0, "snapshots": 0, "fills": 0, "hedge_fills": 0, "basis_fills": 0, "orders": 0}
+            return {"sessions": 0, "snapshots": 0, "fills": 0, "hedge_fills": 0,
+                    "basis_fills": 0, "pair_basis_cycles": 0, "orders": 0}
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
         cutoff_ms = now - int(float(retention_days) * 86_400_000)
         expired_ids = [
@@ -1733,11 +2409,12 @@ class TelemetryStore:
                 f" OR (stopped_ms IS NULL AND EXISTS ({BASIS_SUCCESSOR_BEFORE})))", (cutoff_ms, cutoff_ms),
             ).fetchall()
         ]
-        counts = {"sessions": 0, "snapshots": 0, "fills": 0, "hedge_fills": 0, "basis_fills": 0, "orders": 0}
+        counts = {"sessions": 0, "snapshots": 0, "fills": 0, "hedge_fills": 0,
+                  "basis_fills": 0, "pair_basis_cycles": 0, "orders": 0}
         self.db.execute("BEGIN IMMEDIATE")
         try:
             for sid in expired_ids:
-                for table in ("snapshots", "fills", "hedge_fills", "basis_fills", "orders"):
+                for table in ("snapshots", "fills", "hedge_fills", "basis_fills", "pair_basis_cycles", "orders"):
                     cur = self.db.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
                     counts[table] += cur.rowcount
                 self.db.execute("DELETE FROM ingest_records WHERE session_id=?", (sid,))

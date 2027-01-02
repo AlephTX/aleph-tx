@@ -43,6 +43,28 @@ fn ceil_step_for_notional(
 }
 
 impl BasisCoreEngine {
+    pub fn residual_progress_resets(&self) -> u64 {
+        self.counters.residual_progress_resets
+    }
+
+    pub fn active_residual_progress_resets(&self) -> u8 {
+        self.residual_progress_resets
+    }
+
+    /// Fallback positive finite USD mid from last observed hedge or primary BBO.
+    pub fn last_bbo_mid_usd(&self) -> Option<f64> {
+        let mid_of = |bbo: Option<(Decimal, Decimal)>| -> Option<f64> {
+            let (bid, ask) = bbo?;
+            if bid <= Decimal::ZERO || ask <= Decimal::ZERO {
+                return None;
+            }
+            let sum = bid.checked_add(ask)?;
+            let mid = (sum * Decimal::new(5, 1)).to_f64()?;
+            (mid.is_finite() && mid > 0.0).then_some(mid)
+        };
+        mid_of(self.last_hedge_bbo).or_else(|| mid_of(self.last_primary_bbo))
+    }
+
     pub(super) fn sync_unplanned_residual_clock(&mut self, now_ms: u64) {
         if !self.has_active_adl_delta_breach() {
             self.unplanned_residual_since_ms = None;
@@ -67,6 +89,8 @@ impl BasisCoreEngine {
         {
             self.unplanned_residual_since_ms = Some(now_ms);
             self.residual_progress_resets = self.residual_progress_resets.saturating_add(1);
+            self.counters.residual_progress_resets =
+                self.counters.residual_progress_resets.saturating_add(1);
             return true;
         }
         false

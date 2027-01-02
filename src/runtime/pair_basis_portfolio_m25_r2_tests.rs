@@ -155,10 +155,12 @@ async fn m25_r2_p1_1_reconcile_due_preserves_active_capture_and_priority_until_d
         est_fee_usd: 0.0,
         cash: Box::new(crate::strategy::pair_basis::PairCycleCash {
             fx_basis: "same_settlement_at_par",
+            primary_is_buy: true,
             unwind_avg_px: None,
             trade_cash_usd: Some(dec("0.20")),
             est_fee_usd: Some(Decimal::ZERO),
             est_net_cash_usd: Some(dec("0.20")),
+            gross_notional_usd: Some(dec("199.76")),
             entry_unwind_round_trip_usd: None,
         }),
         exec_ms: t0 + 1_500,

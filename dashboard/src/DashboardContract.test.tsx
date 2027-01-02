@@ -132,3 +132,95 @@ it('separates notification configuration, failed heartbeats and cumulative inges
   execution()
   expect(client.getQueryCache().find({ queryKey: ['alerts'] })?.isActive()).toBe(false)
 })
+
+it('renders M51 pair_basis_portfolio cycle PnL, 3-state halt_state, USD residual, and webhook_health', async () => {
+  const response = structuredClone(portfolio) as SummaryResp
+  response.session!.execution_source = 'pair_basis_cycles'
+  response.session!.fills = 4
+  response.session!.volume = 800.0
+  response.session!.net_pnl = 0.42
+  response.session!.total_pnl = 0.42
+  response.session!.combined_pnl = 0.42
+  response.session!.pair_basis_cycles = {
+    count: 4,
+    closed_round_trips: 2,
+    open_pairs: 0,
+    priced_count: 4,
+    incomplete_count: 0,
+    realized_net_cash_usd: 0.42,
+    trade_cash_usd: 0.56,
+    est_fee_usd: 0.14,
+    gross_volume_usd: 800.0,
+    avg_realized_edge_bps: 7.0,
+    avg_net_edge_bps: 5.25,
+    net_bps: 5.25,
+    winning: 2,
+    losing: 0,
+    orphan_unwind_cycles: 0,
+    avg_exec_ms: 28.5,
+  }
+  response.session!.basis_activity = {
+    ...response.session!.basis_activity!,
+    halt_state: 'uncertain_fail_closed',
+    unhedged_residual_usd: 64.25,
+    worst_residual_pair_id: 'arcus_xyz_wdc',
+    residual_progress_resets: 2,
+    arrival_rtt_ms: 19.5,
+    step_size_drift_count: 1,
+    step_size_drift_warning: 'arcus_xyz_wdc:primary 0.001->0.0000001',
+  }
+  response.snapshot!.halt_state = 'uncertain_fail_closed'
+  response.snapshot!.unhedged_residual_usd = 64.25
+  response.snapshot!.worst_residual_pair_id = 'arcus_xyz_wdc'
+  response.snapshot!.residual_progress_resets = 2
+  response.snapshot!.arrival_rtt_ms = 19.5
+  response.snapshot!.step_size_drift_count = 1
+  response.snapshot!.step_size_drift_warning = 'arcus_xyz_wdc:primary 0.001->0.0000001'
+  response.snapshot!.defense_regime = 'halt'
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60_000 } } })
+  vi.spyOn(api, 'summary').mockResolvedValue(response)
+  vi.spyOn(api, 'status').mockResolvedValue({
+    host: 'test', release: null, checked_at: '', services: {}, accounts: {}, markets: [], control_enabled: false,
+  })
+  vi.spyOn(api, 'alerts').mockResolvedValue({
+    alerts: [],
+    webhook: true,
+    webhook_health: {
+      enabled: true,
+      target: 'https://hooks.example.invalid',
+      state: 'error',
+      last_attempt_ms: 2_000,
+      last_success_ms: 1_000,
+      last_failure_ms: 2_000,
+      consecutive_failures: 3,
+      last_error: 'HTTP 502',
+      success_count: 1,
+      failure_count: 3,
+    },
+    heartbeat: {
+      enabled: false, state: 'disabled', last_ok_ms: null, last_error: null, last_error_ms: null,
+      interval_sec: 60, ok_count: 0, consecutive_failures: 0,
+    },
+  })
+  vi.spyOn(api, 'sessions').mockResolvedValue({ sessions: [response.session!] })
+  vi.spyOn(api, 'logs').mockResolvedValue({ logs: [] })
+  vi.spyOn(api, 'orders').mockResolvedValue({ orders: [] })
+  vi.spyOn(api, 'fills').mockResolvedValue({ fills: [] })
+  vi.spyOn(api, 'hedgeFills').mockResolvedValue({ fills: [] })
+  vi.spyOn(api, 'basisFills').mockRejectedValue(new Error('unexpected basis request'))
+
+  render(<QueryClientProvider client={client}><App /></QueryClientProvider>)
+
+  expect((await screen.findAllByText('周期已实现净盈亏')).length).toBeGreaterThanOrEqual(1)
+  expect((await screen.findAllByText('未对冲敞口 (USD)')).length).toBeGreaterThanOrEqual(1)
+  expect(screen.getByText('$64.25')).toBeTruthy()
+  expect(screen.getByText(/最大敞口 arcus_xyz_wdc/)).toBeTruthy()
+  expect(screen.getAllByText(/uncertain_fail_closed/).length).toBeGreaterThanOrEqual(2)
+  expect(screen.getAllByText(/19\.50 ms/).length).toBeGreaterThanOrEqual(1)
+
+  fireEvent.click(screen.getByRole('tab', { name: '行情矩阵与系统日志' }))
+  expect(await screen.findByTestId('webhook-health-badge')).toBeTruthy()
+  expect(screen.getByTestId('webhook-health-badge').textContent).toContain('推送失败 (3)')
+  expect(screen.getByTestId('webhook-health-detail').textContent).toContain('HTTP 502')
+})

@@ -3,7 +3,7 @@
 // never coerced to zero; each session is evaluated independently.
 
 import type { BadgeTone } from './components/ui'
-import type { Market, Session, Snapshot } from './types'
+import type { HaltState, Market, Session, Snapshot } from './types'
 
 const EPS = 1e-12
 const DAY_MS = 86_400_000
@@ -87,11 +87,48 @@ export function isTestnet(network?: string | null): boolean {
 export function executionSource(session: Session): NonNullable<Session['execution_source']> {
   if (isShadow(session.exchange)) return 'shadow'
   if (session.execution_source) return session.execution_source
+  if (session.pair_basis_cycles != null) return 'pair_basis_cycles'
   if (session.basis_fill_coverage) return 'basis_fills'
   if (session.exchange === 'arcus_xyz_basis' || session.exchange === 'arcus_xyz_portfolio') return 'hedge_fills'
   if (session.exchange === 'pair_basis_portfolio' || session.exchange?.endsWith('_basis') ||
       session.valuation?.missing.some((key) => key.startsWith('lighter_hedge_fill_ledger'))) return 'snapshots'
   return 'orders'
+}
+
+export interface HaltStateMeta {
+  state: HaltState | 'legacy'
+  tone: BadgeTone
+  label: string
+}
+
+/** Map explicit M51 3-state `halt_state` (with legacy `defense_regime` fallback). */
+export function haltStateMeta(
+  haltState: HaltState | string | null | undefined,
+  defenseRegime?: string | null,
+): HaltStateMeta {
+  if (haltState === 'running') {
+    return { state: 'running', tone: 'ok', label: 'running (运行中)' }
+  }
+  if (haltState === 'risk_flatten_allowed') {
+    return {
+      state: 'risk_flatten_allowed',
+      tone: 'warn',
+      label: 'risk_flatten_allowed (风控停机·允许平仓)',
+    }
+  }
+  if (haltState === 'uncertain_fail_closed') {
+    return {
+      state: 'uncertain_fail_closed',
+      tone: 'bad',
+      label: 'uncertain_fail_closed (不确定停机·禁止自动平仓)',
+    }
+  }
+  if (!defenseRegime) return { state: 'legacy', tone: 'idle', label: '未上报' }
+  const normalized = defenseRegime.toLowerCase()
+  if (normalized === 'normal') return { state: 'legacy', tone: 'ok', label: 'normal (正常)' }
+  if (normalized === 'reduce_only') return { state: 'legacy', tone: 'warn', label: 'reduce_only (仅平仓)' }
+  if (normalized === 'halt') return { state: 'legacy', tone: 'bad', label: 'halt (停机保护)' }
+  return { state: 'legacy', tone: 'info', label: defenseRegime }
 }
 
 export type SessionArchetype = 'hedged' | 'single_leg'
@@ -157,14 +194,34 @@ export function sessionEfficiency(s: Session | null | undefined): SessionEfficie
   const archetype = classifySession(s)
   const hedged = archetype.kind === 'hedged'
   const source = executionSource(s)
+  const isCycleSource = source === 'pair_basis_cycles'
   const hasLedger = source === 'orders'
+  const cycles = s.pair_basis_cycles
   const hedgeVolume = hedged ? s.hedge_volume : 0
   const hedgeFills = hedged ? s.hedge_fills : 0
-  const grossVolume = !hasLedger || s.volume == null || hedgeVolume == null ? null : s.volume + hedgeVolume
-  const totalFills = !hasLedger || s.fills == null || hedgeFills == null ? null : s.fills + hedgeFills
+  const grossVolume = isCycleSource
+    ? (cycles?.gross_volume_usd ?? s.volume)
+    : !hasLedger || s.volume == null || hedgeVolume == null
+      ? null
+      : s.volume + hedgeVolume
+  const totalFills = isCycleSource
+    ? (cycles?.count ?? s.fills)
+    : !hasLedger || s.fills == null || hedgeFills == null
+      ? null
+      : s.fills + hedgeFills
   const hedgeNet = hedged ? s.hedge_net_pnl : 0
-  const realizedCombinedNet = !hasLedger || s.net_pnl == null || hedgeNet == null ? null : s.net_pnl + hedgeNet
-  const markedCombinedPnl = !hasLedger ? null : hedged ? s.combined_pnl : s.total_pnl
+  const realizedCombinedNet = isCycleSource
+    ? (cycles != null ? cycles.realized_net_cash_usd : s.net_pnl)
+    : !hasLedger || s.net_pnl == null || hedgeNet == null
+      ? null
+      : s.net_pnl + hedgeNet
+  const markedCombinedPnl = isCycleSource
+    ? (s.combined_pnl ?? s.total_pnl)
+    : !hasLedger
+      ? null
+      : hedged
+        ? s.combined_pnl
+        : s.total_pnl
   const returnRate = realizedCombinedNet != null && grossVolume != null && grossVolume > 0
     ? realizedCombinedNet / grossVolume
     : null

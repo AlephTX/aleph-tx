@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react'
 import {
   dailyLossBudget,
   executionSource,
+  haltStateMeta,
   hasBasisActivity,
   isShadow,
   classifySession,
@@ -76,11 +77,47 @@ export function Headline({ summary }: { summary: SummaryResp | undefined }) {
   }
   if (activity) {
     const metrics = s?.basis_activity
+    const cycles = s?.pair_basis_cycles
+    const hasCycles = Boolean(cycles && cycles.count > 0)
     const single = s?.exchange === 'pair_basis'
     const pair = single || s?.exchange === 'pair_basis_portfolio'
+    const residualUsd = snap?.unhedged_residual_usd ?? metrics?.unhedged_residual_usd ?? null
+    const worstPair = snap?.worst_residual_pair_id ?? metrics?.worst_residual_pair_id ?? null
+    const halt = snap?.halt_state ? haltStateMeta(snap.halt_state, snap.defense_regime) : null
+    const cols = hasCycles
+      ? (single ? 'lg:grid-cols-5' : 'lg:grid-cols-6')
+      : (single ? 'lg:grid-cols-4' : pair ? 'lg:grid-cols-5' : 'lg:grid-cols-3')
     return (
-      <div className={`grid grid-cols-2 gap-3 ${single ? 'lg:grid-cols-4' : pair ? 'lg:grid-cols-5' : 'lg:grid-cols-3'}`}>
-        <Stat label={single ? '双腿权益' : pair ? '组合权益' : '策略估算权益'} value={usd(snap?.equity)} sub={<>起始 {usd(snap?.session_start_equity)}</>} />
+      <div className={`grid grid-cols-2 gap-3 ${cols}`}>
+        <Stat
+          label={single ? '双腿权益' : pair ? '组合权益' : '策略估算权益'}
+          value={usd(snap?.equity)}
+          badge={halt && halt.state !== 'running' ? { label: halt.state, tone: halt.tone } : undefined}
+          sub={<>起始 {usd(snap?.session_start_equity)}</>}
+        />
+        {hasCycles && cycles && (
+          <Stat
+            label="周期已实现净盈亏"
+            value={signedUsd(cycles.realized_net_cash_usd)}
+            valueClass={toneClass[tone(cycles.realized_net_cash_usd)]}
+            badge={
+              cycles.incomplete_count > 0
+                ? { label: '含未定价', tone: 'bad' }
+                : cycles.realized_net_cash_usd == null && (cycles.open_pairs ?? 0) > 0
+                  ? { label: '持仓未平', tone: 'info' }
+                  : { label: '估算', tone: 'warn' }
+            }
+            sub={
+              <>
+                成交额 {compactUsd(cycles.gross_volume_usd)} ·{' '}
+                {cycles.closed_round_trips != null
+                  ? `${num(cycles.closed_round_trips, 0)} 闭环 (${num(cycles.count, 0)} 步)`
+                  : `${num(cycles.count, 0)} 步`}
+                {' '}· 净边际 {bps(cycles.avg_net_edge_bps)}
+              </>
+            }
+          />
+        )}
         <Stat label="权益变化" value={signedUsd(s?.equity_change)} valueClass={toneClass[tone(s?.equity_change)]}
           sub="包含交易以外的资金变动" />
         {pair && (
@@ -89,9 +126,27 @@ export function Headline({ summary }: { summary: SummaryResp | undefined }) {
             <Stat label="持仓名义金额" value={usd(metrics?.open_notional_usd)} />
           </>
         )}
-        <Stat label={single ? '两腿绝对残差' : '各槽绝对残差之和'} value={size(metrics?.abs_net_imbalance)}
-          valueClass={metrics?.abs_net_imbalance ? 'text-warn' : ''}
-          sub={!pair && s?.snapshot_scope !== 'portfolio' ? '历史快照范围未核实' : '按各品种原始数量计算'} />
+        {residualUsd != null ? (
+          <Stat
+            label="未对冲敞口 (USD)"
+            value={usd(residualUsd)}
+            valueClass={residualUsd >= 50 ? 'text-down' : residualUsd > 1e-12 ? 'text-warn' : ''}
+            sub={worstPair ? `最大敞口 ${worstPair}` : '全组合按 USD 估值'}
+          />
+        ) : (
+          <Stat
+            label={single ? '两腿绝对残差' : '各槽绝对残差之和'}
+            value={size(metrics?.abs_net_imbalance)}
+            valueClass={metrics?.abs_net_imbalance ? 'text-warn' : ''}
+            sub={
+              worstPair
+                ? `最大敞口 ${worstPair}（缺少中价）`
+                : !pair && s?.snapshot_scope !== 'portfolio'
+                  ? '历史快照范围未核实'
+                  : '按各品种原始数量计算'
+            }
+          />
+        )}
       </div>
     )
   }
@@ -456,15 +511,6 @@ export function Performance({ summary, sessionId }: { summary: SummaryResp | und
   )
 }
 
-function defenseRegimeBadge(regime: string | null | undefined): { tone: BadgeTone; label: string } {
-  if (!regime) return { tone: 'idle', label: '未上报' }
-  const normalized = regime.toLowerCase()
-  if (normalized === 'normal') return { tone: 'ok', label: 'normal (正常)' }
-  if (normalized === 'reduce_only') return { tone: 'warn', label: 'reduce_only (仅平仓)' }
-  if (normalized === 'halt') return { tone: 'bad', label: 'halt (停机保护)' }
-  return { tone: 'info', label: regime }
-}
-
 function quotaTone(quota: number | null | undefined): { tone: BadgeTone; textClass: string } {
   if (quota == null || !Number.isFinite(quota)) return { tone: 'idle', textClass: '' }
   if (quota <= 50) return { tone: 'bad', textClass: 'text-down' }
@@ -474,21 +520,76 @@ function quotaTone(quota: number | null | undefined): { tone: BadgeTone; textCla
 
 export function BasisActivityCard({ summary }: { summary: SummaryResp | undefined }) {
   const session = summary?.session
+  const snap = summary?.snapshot
   const metrics = session?.basis_activity
+  const cycles = session?.pair_basis_cycles
+  const hasCycles = Boolean(cycles && cycles.count > 0)
   const pair = session?.exchange === 'pair_basis' || session?.exchange === 'pair_basis_portfolio'
   const arcusSingle = session?.exchange === 'arcus_xyz_basis'
   const title = arcusSingle ? '对冲腿执行概况' : session?.exchange === 'pair_basis' ? '单对执行概况' : '组合执行概况'
+  const arrivalRtt = snap?.arrival_rtt_ms ?? metrics?.arrival_rtt_ms
+  const resets = snap?.residual_progress_resets ?? metrics?.residual_progress_resets
+  const driftCount = snap?.step_size_drift_count ?? metrics?.step_size_drift_count
+  const driftWarn = snap?.step_size_drift_warning ?? metrics?.step_size_drift_warning
   return (
-    <Card title={title} right={<Badge tone="info">{pair ? '会话快照' : '成交记录'}</Badge>}>
-      {pair && !metrics ? (
+    <Card title={title} right={<Badge tone="info">{hasCycles ? '周期成交' : pair ? '会话快照' : '成交记录'}</Badge>}>
+      {pair && !metrics && !hasCycles ? (
         <p className="px-4 py-3 text-sm text-muted">暂无执行快照指标</p>
-      ) : pair && metrics ? (
+      ) : pair && (metrics || hasCycles) ? (
         <div className="grid gap-x-6 px-4 py-3 sm:grid-cols-2">
-          <WindowRow label="开平仓信号" value={num(metrics.signals, 0)} />
-          <WindowRow label="开平仓执行" value={num(metrics.executions, 0)} />
-          <WindowRow label="孤腿回补" value={num(metrics.orphan_unwinds, 0)}
-            valueClass={metrics.orphan_unwinds ? 'text-warn' : ''} />
-          <WindowRow label="估算手续费" value={usd(metrics.estimated_fees_usd, 4)} />
+          {metrics && (
+            <>
+              <WindowRow label="开平仓信号" value={num(metrics.signals, 0)} />
+              <WindowRow label="开平仓执行" value={num(metrics.executions, 0)} />
+              <WindowRow label="孤腿回补" value={num(metrics.orphan_unwinds, 0)}
+                valueClass={metrics.orphan_unwinds ? 'text-warn' : ''} />
+              <WindowRow label="估算手续费" value={usd(metrics.estimated_fees_usd, 4)} />
+            </>
+          )}
+          {hasCycles && cycles && (
+            <>
+              <WindowRow
+                label="周期已实现净盈亏"
+                value={signedUsd(cycles.realized_net_cash_usd, 4)}
+                valueClass={toneClass[tone(cycles.realized_net_cash_usd)]}
+              />
+              <WindowRow label="周期双腿成交额" value={compactUsd(cycles.gross_volume_usd)} />
+              <WindowRow
+                label="平均毛 / 净边际"
+                value={`${bps(cycles.avg_realized_edge_bps)} / ${bps(cycles.avg_net_edge_bps)}`}
+                valueClass={toneClass[tone(cycles.avg_net_edge_bps)]}
+              />
+              <WindowRow label="开平仓步数" value={num(cycles.count, 0)} />
+              <WindowRow
+                label="闭环轮次 (胜 / 负)"
+                value={
+                  cycles.winning != null && cycles.losing != null
+                    ? `${num(cycles.closed_round_trips ?? (cycles.winning + cycles.losing), 0)} (${num(cycles.winning, 0)} / ${num(cycles.losing, 0)})`
+                    : '—'
+                }
+              />
+              {cycles.avg_exec_ms != null && (
+                <WindowRow label="平均执行耗时" value={`${num(cycles.avg_exec_ms, 1)} ms`} />
+              )}
+            </>
+          )}
+          {arrivalRtt != null && (
+            <WindowRow label="到达 RTT" value={`${num(arrivalRtt, 2)} ms`} />
+          )}
+          {resets != null && (
+            <WindowRow
+              label="残差进度重置"
+              value={num(resets, 0)}
+              valueClass={resets > 0 ? 'text-warn' : ''}
+            />
+          )}
+          {driftCount != null && (
+            <WindowRow
+              label="步长漂移"
+              value={driftCount > 0 && driftWarn ? `${num(driftCount, 0)} (${driftWarn})` : num(driftCount, 0)}
+              valueClass={driftCount > 0 ? 'text-warn' : ''}
+            />
+          )}
         </div>
       ) : (
         <div className="px-4 py-3">
@@ -498,9 +599,11 @@ export function BasisActivityCard({ summary }: { summary: SummaryResp | undefine
         </div>
       )}
       <p className="border-t border-line px-4 py-2 text-xs text-muted">
-        {pair ? '开平仓执行次数来自策略计数。该策略未上报委托与逐笔成交。'
-          : arcusSingle ? '仅有对冲腿逐笔记录，无法推算主腿或组合盈亏。'
-            : '对冲记录缺少逐笔品种信息，无法跨品种计算平均成本和持仓盈亏。'}
+        {hasCycles
+          ? '周期盈亏与成交额来自结构化 pair_basis_cycle 记录（双腿估算现金口径，不含未平仓浮动盈亏与资金费）。'
+          : pair ? '开平仓执行次数来自策略计数。该策略未上报委托与逐笔成交。'
+            : arcusSingle ? '仅有对冲腿逐笔记录，无法推算主腿或组合盈亏。'
+              : '对冲记录缺少逐笔品种信息，无法跨品种计算平均成本和持仓盈亏。'}
       </p>
     </Card>
   )
@@ -510,18 +613,20 @@ export function Risk({ summary }: { summary: SummaryResp | undefined }) {
   const snap = summary?.snapshot
   const s = summary?.session
   const warn = (cond: boolean) => (cond ? 'text-warn' : '')
-  const defense = defenseRegimeBadge(snap?.defense_regime)
+  const haltMeta = haltStateMeta(snap?.halt_state, snap?.defense_regime)
   const quota = snap?.volume_quota_remaining
   const qStyle = quotaTone(quota)
   const activity = hasBasisActivity(s?.exchange)
   const inventory = !s || executionSource(s) === 'orders'
+  const residualUsd = snap?.unhedged_residual_usd ?? s?.basis_activity?.unhedged_residual_usd ?? null
+  const worstPair = snap?.worst_residual_pair_id ?? s?.basis_activity?.worst_residual_pair_id ?? null
   return (
     <Card
       title="风险与执行"
       right={
         <div className="flex flex-wrap items-center gap-1.5" data-testid="risk-defense-badges">
-          <Badge tone={defense.tone} dot={snap?.defense_regime === 'normal'}>
-            防御: {defense.label}
+          <Badge tone={haltMeta.tone} dot={haltMeta.state === 'running' || snap?.defense_regime === 'normal'}>
+            {snap?.halt_state ? `状态: ${haltMeta.label}` : `防御: ${haltMeta.label}`}
           </Badge>
           {quota != null && Number.isFinite(quota) && (
             <Badge tone={qStyle.tone}>
@@ -568,9 +673,41 @@ export function Risk({ summary }: { summary: SummaryResp | undefined }) {
           </>
         ) : activity ? (
           <>
-            <WindowRow label="绝对残差" value={size(s?.basis_activity?.abs_net_imbalance)} />
+            {residualUsd != null ? (
+              <WindowRow
+                label="未对冲敞口 (USD)"
+                value={worstPair ? `${usd(residualUsd)} (${worstPair})` : usd(residualUsd)}
+                valueClass={residualUsd >= 50 ? 'text-down' : warn(residualUsd > 1e-12)}
+              />
+            ) : (
+              <WindowRow
+                label="绝对残差"
+                value={worstPair ? `${size(s?.basis_activity?.abs_net_imbalance)} (${worstPair})` : size(s?.basis_activity?.abs_net_imbalance)}
+              />
+            )}
             {s?.exchange !== 'arcus_xyz_portfolio' && (
               <WindowRow label="可用保证金" value={usd(snap?.available_balance)} />
+            )}
+            {snap?.arrival_rtt_ms != null && (
+              <WindowRow label="到达 RTT" value={`${num(snap.arrival_rtt_ms, 2)} ms`} />
+            )}
+            {snap?.residual_progress_resets != null && (
+              <WindowRow
+                label="残差进度重置"
+                value={num(snap.residual_progress_resets, 0)}
+                valueClass={warn(snap.residual_progress_resets > 0)}
+              />
+            )}
+            {snap?.step_size_drift_count != null && (
+              <WindowRow
+                label="步长漂移"
+                value={
+                  snap.step_size_drift_count > 0 && snap.step_size_drift_warning
+                    ? `${num(snap.step_size_drift_count, 0)} (${snap.step_size_drift_warning})`
+                    : num(snap.step_size_drift_count, 0)
+                }
+                valueClass={warn(snap.step_size_drift_count > 0)}
+              />
             )}
           </>
         ) : (

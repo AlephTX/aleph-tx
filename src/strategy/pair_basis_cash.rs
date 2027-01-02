@@ -137,13 +137,19 @@ fn estimate_cycle(
     } else {
         None
     };
+    let gross_notional_usd = n1
+        .and_then(|v1| v1.checked_add(n2?)?.checked_add(nu?))
+        .filter(|v| *v >= Decimal::ZERO);
+    let primary_is_buy = (fills.first_leg == LegRole::Primary) == fills.first_buy;
     CycleEstimate {
         cash: PairCycleCash {
             fx_basis,
+            primary_is_buy,
             unwind_avg_px: fills.unwind_avg_px,
             trade_cash_usd,
             est_fee_usd,
             est_net_cash_usd: trade_cash_usd.and_then(|cash| cash.checked_sub(est_fee_usd?)),
+            gross_notional_usd,
             entry_unwind_round_trip_usd,
         },
         priced_fees_usd: subtotal.and_then(|v| v.to_f64()).unwrap_or_default(),

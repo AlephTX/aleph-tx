@@ -2116,7 +2116,12 @@ class Handler(BaseHTTPRequestHandler):
                     "alerts": srv.alerter.snapshot()}
         if route == "/api/alerts":
             hb = srv.heartbeat.status() if srv.heartbeat is not None else DeadManHeartbeat("").status()
-            return {"alerts": srv.alerter.snapshot(), "webhook": bool(ALERT_WEBHOOK), "heartbeat": hb}
+            return {
+                "alerts": srv.alerter.snapshot(),
+                "webhook": bool(ALERT_WEBHOOK),
+                "webhook_health": srv.alerter.webhook_health(),
+                "heartbeat": hb,
+            }
         if route == "/api/summary":
             payload = store.summary(session_id=q.get("session"))
             payload["checked_ms"] = int(time.time() * 1000)
@@ -2132,6 +2137,14 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/basis_fills":
             return store.basis_fills(q.get("session"), limit=bounded(q.get("limit"), 200, 1000),
                                      before_offset=query_integer(q, "before_offset"))
+        if route == "/api/pair_basis_cycles":
+            return {
+                "cycles": store.pair_basis_cycles(
+                    limit=bounded(q.get("limit"), 200, 1000),
+                    before_ms=query_integer(q, "before"),
+                    session_id=q.get("session"),
+                )
+            }
         if route == "/api/orders":
             status = q.get("status", "open")
             if status not in ("open", "all"):

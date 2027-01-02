@@ -36,6 +36,7 @@ fn blank_tel() -> PortfolioTelemetry {
         session_start_equity: 0.0,
         daily_loss: None,
         portfolio_halted: false,
+        portfolio_halt_state: HaltState::Running,
         last_snapshot: None,
     }
 }
@@ -717,4 +718,255 @@ async fn portfolio_loop_two_leg_gross_policy_blocks_second_slot_when_gross_cap_e
         run_with_basis(PortfolioNotionalCapBasis::TwoLegGross).await,
         1
     );
+}
+
+#[tokio::test]
+async fn m51_snapshot_ext_reports_usd_residual_halt_states_rtt_resets_and_step_drift() {
+    use crate::runtime::venue_port::LegRole;
+    use crate::strategy::pair_basis::{OrderIdentityScope, PairCycleCash, PairStepOutcome};
+
+    struct DriftPort {
+        inner: SimVenuePort,
+        auth_step: Option<Decimal>,
+    }
+
+    #[async_trait::async_trait]
+    impl VenuePort for DriftPort {
+        fn spec(&self) -> &VenueMarketSpec {
+            self.inner.spec()
+        }
+        fn authoritative_step_size(&self) -> Option<Decimal> {
+            self.auth_step
+        }
+        async fn fetch_book(&self, now_ms: u64) -> anyhow::Result<NormalizedLegBook> {
+            self.inner.fetch_book(now_ms).await
+        }
+        async fn fetch_account(&self, now_ms: u64) -> anyhow::Result<VenueAccountState> {
+            self.inner.fetch_account(now_ms).await
+        }
+        async fn submit_order(
+            &self,
+            req: &crate::runtime::venue_port::VenueOrderReq,
+        ) -> anyhow::Result<crate::runtime::venue_port::VenueOrderResult> {
+            self.inner.submit_order(req).await
+        }
+        async fn cancel_all(&self) -> anyhow::Result<usize> {
+            self.inner.cancel_all().await
+        }
+    }
+
+    let now = 1_700_000_000_000_u64;
+    let today = utc_day_from_ms(now);
+    let make_coord =
+        |pair_id: &str, p_sym: &str, h_sym: &str, px_cents: i64, auth_step: Option<Decimal>| {
+            let p_spec = sim_spec(VenueKind::TradeXyz, p_sym, "USDC", 0.9);
+            let h_spec = sim_spec(VenueKind::Entropy, h_sym, "USDC", 0.9);
+            let (cfg, p_sim, h_sim) = sim_slot(
+                pair_id,
+                p_spec,
+                h_spec,
+                50.0,
+                sim_book(now, px_cents, px_cents + 1),
+                sim_book(now, px_cents, px_cents + 1),
+            );
+            let p = DriftPort {
+                inner: p_sim,
+                auth_step,
+            };
+            let h = DriftPort {
+                inner: h_sim,
+                auth_step: None,
+            };
+            PairBasisCoordinator::new_for_portfolio(
+                cfg,
+                p,
+                h,
+                200.0,
+                today,
+                None,
+                OrderIdentityScope::portfolio("m51_test"),
+            )
+            .unwrap()
+        };
+
+    // High-price equity ($500) with 0.1 share residual = $50 USD > low-price equity ($10) with 1.0 share = $10 USD!
+    // Primary on expensive pair has authoritative_step_size drift (0.001 -> 0.0000001).
+    let mut c_hi = make_coord(
+        "xyz_io_highpx",
+        "xyz:HI",
+        "io:HI",
+        50_000,
+        Some(Decimal::new(1, 7)),
+    );
+    let mut c_lo = make_coord("xyz_io_lowpx", "xyz:LO", "io:LO", 1_000, None);
+    // Step once to observe books (sets trusted mid on both coords, Hold because edge == 0).
+    let _ = c_hi
+        .step(
+            now,
+            None,
+            crate::strategy::kalman_basis::SessionRegime::UsRth,
+        )
+        .await
+        .unwrap();
+    let _ = c_lo
+        .step(
+            now,
+            None,
+            crate::strategy::kalman_basis::SessionRegime::UsRth,
+        )
+        .await
+        .unwrap();
+
+    // Seed residuals via venue reconcile: c_hi has +0.1 share @ $500 = $50, c_lo has +1.0 share @ $10 = $10.
+    c_hi.primary_port().inner.set_position(Decimal::new(1, 1));
+    c_lo.primary_port().inner.set_position(Decimal::new(1, 0));
+    let _ = c_hi.reconcile_from_venues(now + 100).await.unwrap();
+    let _ = c_lo.reconcile_from_venues(now + 100).await.unwrap();
+    // Single-leg RTT sample alone stays fail-closed (None) until both legs have IOC samples.
+    c_hi.record_execution_arrival_rtt_ms(LegRole::Primary, 20.0);
+    c_lo.record_execution_arrival_rtt_ms(LegRole::Hedge, 54.5);
+
+    let mut tel = blank_tel();
+    let mut coords = [c_hi, c_lo];
+    assert_eq!(tel.build_snapshot_ext(&coords).arrival_rtt_ms, None);
+
+    // Once both legs have IOC samples: c_hi max(10.0, 14.5)=14.5, c_lo max(15.0, 27.25)=27.25.
+    coords[0].record_execution_arrival_rtt_ms(LegRole::Hedge, 29.0);
+    coords[1].record_execution_arrival_rtt_ms(LegRole::Primary, 30.0);
+    let ext = tel.build_snapshot_ext(&coords);
+    assert_eq!(ext.halt_state, Some("running"));
+    // Legacy confirmed_position is 1.1 shares, dominated by c_lo; true USD residual is ~$60 dominated by c_hi!
+    let res_usd = ext
+        .unhedged_residual_usd
+        .expect("priced USD residual present");
+    assert!((res_usd - 60.0).abs() < 0.25, "res_usd={res_usd}");
+    assert_eq!(
+        ext.worst_residual_pair_id.map(|l| l.as_str().to_owned()),
+        Some("xyz_io_highpx".to_owned())
+    );
+    assert_eq!(ext.residual_progress_resets, Some(0));
+    assert_eq!(ext.arrival_rtt_ms, Some(27.25));
+    assert_eq!(ext.step_size_drift_count, Some(1));
+    assert!(
+        ext.step_size_drift_warning
+            .unwrap()
+            .as_str()
+            .contains("xyz_io_highpx:primary")
+    );
+
+    // 3-state halt_state progression: running -> risk_flatten_allowed -> uncertain_fail_closed.
+    tel.set_portfolio_halted(true);
+    assert_eq!(
+        tel.build_snapshot_ext(&coords).halt_state,
+        Some("risk_flatten_allowed")
+    );
+    assert_eq!(tel.build_snapshot(&coords).defense_regime, Some("halt"));
+
+    tel.set_portfolio_halt_state(HaltState::UncertainFailClosed);
+    assert_eq!(
+        tel.build_snapshot_ext(&coords).halt_state,
+        Some("uncertain_fail_closed")
+    );
+    assert_eq!(tel.build_snapshot(&coords).defense_regime, Some("halt"));
+
+    // Missing mid on a non-zero residual MUST return None (no NaN/panic/false $0.00) while naming
+    // the unpriced offender even when another slot has a priced residual!
+    let mut c_unpriced = make_coord("xyz_io_nomid", "xyz:NM", "io:NM", 10_000, None);
+    c_unpriced
+        .primary_port()
+        .inner
+        .set_position(Decimal::new(5, 1));
+    let _ = c_unpriced.reconcile_from_venues(now + 200).await.unwrap();
+    assert_eq!(c_unpriced.unhedged_residual_usd(), None);
+    let mut c_priced_small = make_coord("xyz_io_smallpriced", "xyz:SP", "io:SP", 10_000, None);
+    let _ = c_priced_small
+        .step(
+            now,
+            None,
+            crate::strategy::kalman_basis::SessionRegime::UsRth,
+        )
+        .await
+        .unwrap();
+    c_priced_small
+        .primary_port()
+        .inner
+        .set_position(Decimal::new(1, 1)); // $10.00 priced residual
+    let _ = c_priced_small
+        .reconcile_from_venues(now + 200)
+        .await
+        .unwrap();
+    assert!(c_priced_small.unhedged_residual_usd().is_some());
+    let mixed_unpriced_ext = tel.build_snapshot_ext(&[c_priced_small, c_unpriced]);
+    assert_eq!(mixed_unpriced_ext.unhedged_residual_usd, None);
+    assert_eq!(
+        mixed_unpriced_ext
+            .worst_residual_pair_id
+            .map(|l| l.as_str().to_owned()),
+        Some("xyz_io_nomid".to_owned())
+    );
+
+    // End-to-end JSONL file emits pair_basis_cycle + enriched M51 snapshot.
+    let dir = std::env::temp_dir().join(format!("pb-m51-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_s = sim_spec(VenueKind::TradeXyz, "xyz:NVDA", "USDC", 0.9);
+    let h_s = sim_spec(VenueKind::Entropy, "io:NVDA", "USDC", 0.9);
+    let dummy_slot = sim_slot(
+        "xyz_io_nvda",
+        p_s,
+        h_s,
+        50.0,
+        sim_book(now, 10000, 10001),
+        sim_book(now, 10000, 10001),
+    );
+    let mut disk_tel = PortfolioTelemetry::prepare_from_slots("m51_disk", now, &[dummy_slot]);
+    disk_tel.open_session_in_dir(&dir);
+    let outcome = PairStepOutcome::PairedExecuted {
+        kind: "enter",
+        first_leg: LegRole::Hedge,
+        first_leg_passive: false,
+        first_filled: Decimal::new(1, 0),
+        second_filled: Decimal::new(1, 0),
+        orphan_unwound: Decimal::ZERO,
+        residual: Decimal::ZERO,
+        first_avg_px: Some(Decimal::new(10010, 2)),
+        second_avg_px: Some(Decimal::new(10000, 2)),
+        realized_edge_bps: Some(10.0),
+        est_cycle_fee_bps: 1.8,
+        est_fee_usd: 0.036,
+        cash: Box::new(PairCycleCash {
+            fx_basis: "same_settlement_at_par",
+            primary_is_buy: true,
+            unwind_avg_px: None,
+            trade_cash_usd: Some(Decimal::new(10, 2)),
+            est_fee_usd: Some(Decimal::new(36, 3)),
+            est_net_cash_usd: Some(Decimal::new(64, 3)),
+            gross_notional_usd: Some(Decimal::new(20010, 2)),
+            entry_unwind_round_trip_usd: None,
+        }),
+        exec_ms: 35,
+    };
+    disk_tel.record_step_outcome(&coords[0], &outcome);
+    disk_tel.finish(&coords).await;
+
+    let file = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(lines.iter().any(|v| v["type"] == "pair_basis_cycle"
+        && v["pair_id"] == "xyz_io_highpx"
+        && v["direction"] == "enter_long_primary"
+        && v["est_net_cash_usd"] == 0.064
+        && v["exec_ms"] == 35));
+    assert!(lines.iter().any(|v| v["type"] == "snapshot"
+        && v["halt_state"] == "running"
+        && v["worst_residual_pair_id"] == "xyz_io_highpx"
+        && v["step_size_drift_count"] == 1));
+    let _ = std::fs::remove_dir_all(&dir);
 }

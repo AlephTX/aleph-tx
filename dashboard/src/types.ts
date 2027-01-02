@@ -203,9 +203,23 @@ export interface IngestHealth {
   unreadable_errors?: number
 }
 
+export interface WebhookHealth {
+  enabled: boolean
+  target?: string | null
+  state: 'disabled' | 'idle' | 'ok' | 'error'
+  last_attempt_ms: number | null
+  last_success_ms: number | null
+  last_failure_ms: number | null
+  consecutive_failures: number
+  last_error: string | null
+  success_count: number
+  failure_count: number
+}
+
 export interface AlertsResp {
   alerts: Alert[]
   webhook: boolean
+  webhook_health?: WebhookHealth
   heartbeat: {
     enabled: boolean
     interval_sec: number
@@ -244,6 +258,8 @@ export interface Alert {
   since_ms: number
 }
 
+export type HaltState = 'running' | 'risk_flatten_allowed' | 'uncertain_fail_closed'
+
 export interface BasisActivity {
   abs_net_imbalance: number | null
   open_slots?: number | null
@@ -252,12 +268,40 @@ export interface BasisActivity {
   executions?: number | null
   orphan_unwinds?: number | null
   estimated_fees_usd?: number | null
+  halt_state?: HaltState | null
+  unhedged_residual_usd?: number | null
+  worst_residual_pair_id?: string | null
+  residual_progress_resets?: number | null
+  arrival_rtt_ms?: number | null
+  step_size_drift_count?: number | null
+  step_size_drift_warning?: string | null
+}
+
+export interface PairBasisCycleSummary {
+  count: number
+  closed_round_trips?: number
+  open_pairs?: number
+  priced_count: number
+  incomplete_count: number
+  realized_net_cash_usd: number | null
+  trade_cash_usd: number | null
+  est_fee_usd: number | null
+  gross_volume_usd: number | null
+  avg_realized_edge_bps: number | null
+  avg_net_edge_bps: number | null
+  net_bps: number | null
+  winning: number | null
+  losing: number | null
+  orphan_unwind_cycles: number
+  recent_orphan_unwinds?: number
+  avg_exec_ms: number | null
 }
 
 export interface Session {
   session_id: string
-  execution_source?: 'orders' | 'hedge_fills' | 'basis_fills' | 'snapshots' | 'shadow'
+  execution_source?: 'orders' | 'hedge_fills' | 'basis_fills' | 'pair_basis_cycles' | 'snapshots' | 'shadow'
   basis_activity?: BasisActivity | null
+  pair_basis_cycles?: PairBasisCycleSummary | null
   snapshot_scope?: 'portfolio' | null
   /** More inventory fills observed by the Rust tracker than present in the ledger. */
   inventory_fill_gap?: number
@@ -473,6 +517,13 @@ export interface Snapshot {
   markout_ewma_bps?: number | null
   volume_quota_remaining?: number | null
   defense_regime?: string | null
+  halt_state?: HaltState | null
+  unhedged_residual_usd?: number | null
+  worst_residual_pair_id?: string | null
+  residual_progress_resets?: number | null
+  arrival_rtt_ms?: number | null
+  step_size_drift_count?: number | null
+  step_size_drift_warning?: string | null
 }
 
 export interface Window {

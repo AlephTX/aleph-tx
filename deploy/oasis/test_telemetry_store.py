@@ -2790,6 +2790,315 @@ class EquityAttributionTest(unittest.TestCase):
         finally:
             w.close()
 
+    def test_m51_pair_basis_cycles_and_snapshot_metrics_with_legacy_fallback_and_ro_migration(self):
+        # 1. Pre-M51 legacy SQLite database (no M51 snapshot columns, no pair_basis_cycles table)
+        # migrates cleanly on open and preserves snapshot-only legacy fallback.
+        db_path = self.dir / "m51_upgrade.sqlite3"
+        legacy_jsonl = self.dir / "pb_legacy.jsonl"
+        legacy_jsonl.write_text(
+            "\n".join(json.dumps(r) for r in (
+                {"type": "session", "ts_ms": 1_000, "exchange": "pair_basis_portfolio",
+                 "symbol": "legacy_port", "network": "mainnet", "hedge_account": "multi_venue"},
+                {"type": "snapshot", "ts_ms": 2_000, "equity": 500.0, "session_start_equity": 500.0,
+                 "confirmed_position": 0.1, "pending_exposure": 40.0, "active_orders": 1,
+                 "orders_placed": 4, "fill_count": 2, "orders_rejected": 0, "total_fees": 0.05,
+                 "defense_regime": "normal", "dropped": 0},
+            )) + "\n",
+            encoding="utf-8",
+        )
+        raw = sqlite3.connect(db_path)
+        try:
+            raw.executescript("""
+                CREATE TABLE ingest_offsets (file TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL);
+                CREATE TABLE ingest_records (session_id TEXT NOT NULL, offset INTEGER NOT NULL,
+                  PRIMARY KEY (session_id, offset)) WITHOUT ROWID;
+                CREATE TABLE sessions (
+                  session_id TEXT PRIMARY KEY, network TEXT, exchange TEXT, symbol TEXT,
+                  market_id INTEGER, account INTEGER, hedge_account TEXT,
+                  started_ms INTEGER, last_ms INTEGER, stopped_ms INTEGER,
+                  position REAL NOT NULL DEFAULT 0, avg_cost REAL NOT NULL DEFAULT 0,
+                  realized REAL NOT NULL DEFAULT 0, fees REAL NOT NULL DEFAULT 0,
+                  volume REAL NOT NULL DEFAULT 0, fills INTEGER NOT NULL DEFAULT 0,
+                  buy_volume REAL NOT NULL DEFAULT 0, sell_volume REAL NOT NULL DEFAULT 0,
+                  stream_lost INTEGER NOT NULL DEFAULT 0, rejected INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE snapshots (
+                  session_id TEXT NOT NULL, ts_ms INTEGER NOT NULL, equity REAL,
+                  session_start_equity REAL, available_balance REAL, margin_usage REAL,
+                  exchange_position REAL, quote_position REAL, confirmed_position REAL,
+                  pending_exposure REAL, worst_case_long REAL, worst_case_short REAL,
+                  mid REAL, spread_bps REAL, adverse_selection REAL, trade_cash_flow REAL,
+                  total_fees REAL, fill_count INTEGER, orders_placed INTEGER,
+                  orders_rejected INTEGER, active_orders INTEGER, dropped INTEGER,
+                  PRIMARY KEY (session_id, ts_ms));
+            """)
+            raw.commit()
+        finally:
+            raw.close()
+
+        store = TelemetryStore(db_path, self.dir)
+        try:
+            store.ingest()
+            leg_sum = store.summary(now_ms=5_000, session_id="pb_legacy")
+            self.assertEqual(leg_sum["session"]["execution_source"], "snapshots")
+            self.assertIsNone(leg_sum["session"]["net_pnl"])
+            self.assertIsNone(leg_sum["session"]["volume"])
+            self.assertNotIn("pair_basis_cycles", leg_sum["session"])
+            self.assertIn("pair_basis_fill_ledger", leg_sum["session"]["valuation"]["missing"])
+            self.assertIsNone(leg_sum["windows"]["all"]["net_pnl"])
+            self.assertNotIn("halt_state", leg_sum["snapshot"])
+
+            # 2. New M51 pair_basis_portfolio session with structured cycles + M51 snapshot fields.
+            m51_jsonl = self.dir / "pb_m51.jsonl"
+            m51_jsonl.write_text(
+                "\n".join(json.dumps(r) for r in (
+                    {"type": "session", "ts_ms": 10_000, "exchange": "pair_basis_portfolio",
+                     "symbol": "multivenue_34sym", "network": "mainnet", "hedge_account": "multi_venue"},
+                    {"type": "pair_basis_cycle", "ts_ms": 11_000, "pair_id": "xyz_io_nvda",
+                     "direction": "enter_long_primary", "kind": "enter", "qty": 1.0,
+                     "second_filled": 1.0, "orphan_unwound": 0.0, "residual": 0.0,
+                     "first_avg_px": 100.0, "second_avg_px": 100.12,
+                     "realized_edge_bps": 12.0, "net_edge_bps": 8.4,
+                     "est_trade_cash_usd": 0.12, "est_fee_usd": 0.036, "est_net_cash_usd": 0.084,
+                     "gross_notional_usd": 200.12, "exec_ms": 38},
+                    {"type": "pair_basis_cycle", "ts_ms": 12_000, "pair_id": "xyz_io_nvda",
+                     "direction": "exit_long_primary", "kind": "exit", "qty": 1.0,
+                     "second_filled": 1.0, "orphan_unwound": 0.0, "residual": 0.0,
+                     "first_avg_px": 100.50, "second_avg_px": 100.46,
+                     "realized_edge_bps": 4.0, "net_edge_bps": 0.4,
+                     "est_trade_cash_usd": 0.04, "est_fee_usd": 0.036, "est_net_cash_usd": 0.004,
+                     "gross_notional_usd": 200.96, "exec_ms": 26},
+                    {"type": "snapshot", "ts_ms": 13_000, "equity": 500.088, "session_start_equity": 500.0,
+                     "available_balance": 500.088, "margin_usage": 0.0,
+                     "confirmed_position": 0.0, "pending_exposure": 0.0, "active_orders": 0,
+                     "orders_placed": 2, "fill_count": 2, "orders_rejected": 0, "total_fees": 0.072,
+                     "defense_regime": "normal", "dropped": 0,
+                     "halt_state": "running", "unhedged_residual_usd": 0.0,
+                     "residual_progress_resets": 1, "arrival_rtt_ms": 19.5,
+                     "step_size_drift_count": 2,
+                     "step_size_drift_warning": "2 legs drifted (e.g. arcus_xyz_wdc:primary 0.001->0.0000001)"},
+                )) + "\n",
+                encoding="utf-8",
+            )
+            store.ingest()
+            # Idempotent re-ingest must not duplicate cycle totals.
+            self.assertEqual(store.ingest(), 0)
+
+            s_m51 = store.summary(now_ms=15_000, session_id="pb_m51")
+            sess = s_m51["session"]
+            snap = s_m51["snapshot"]
+            self.assertEqual(sess["execution_source"], "pair_basis_cycles")
+            self.assertEqual(sess["fills"], 2)
+            self.assertAlmostEqual(sess["volume"], 401.08, places=6)
+            self.assertAlmostEqual(sess["net_pnl"], 0.088, places=6)
+            self.assertAlmostEqual(sess["total_pnl"], 0.088, places=6)
+            self.assertAlmostEqual(sess["combined_pnl"], 0.088, places=6)
+            self.assertAlmostEqual(sess["fees"], 0.072, places=6)
+            self.assertEqual(sess["valuation"]["combined_quality"], "estimated")
+            self.assertNotIn("pair_basis_fill_ledger", sess["valuation"]["missing"])
+            self.assertEqual(sess["pair_basis_cycles"]["count"], 2)
+            self.assertEqual(sess["pair_basis_cycles"]["closed_round_trips"], 1)
+            self.assertEqual(sess["pair_basis_cycles"]["open_pairs"], 0)
+            self.assertEqual(sess["pair_basis_cycles"]["winning"], 1)
+            self.assertEqual(sess["pair_basis_cycles"]["losing"], 0)
+            self.assertAlmostEqual(sess["pair_basis_cycles"]["avg_net_edge_bps"], 4.4, places=6)
+            self.assertEqual(snap["halt_state"], "running")
+            self.assertEqual(snap["unhedged_residual_usd"], 0.0)
+            self.assertEqual(snap["residual_progress_resets"], 1)
+            self.assertAlmostEqual(snap["arrival_rtt_ms"], 19.5)
+            self.assertEqual(snap["step_size_drift_count"], 2)
+            self.assertEqual(sess["basis_activity"]["halt_state"], "running")
+            self.assertEqual(sess["basis_activity"]["residual_progress_resets"], 1)
+
+            win_all = s_m51["windows"]["all"]
+            self.assertEqual(win_all["fills"], 2)
+            self.assertAlmostEqual(win_all["net_pnl"], 0.088, places=6)
+            self.assertAlmostEqual(win_all["volume"], 401.08, places=6)
+            self.assertEqual(win_all["winning"], 1)
+            self.assertEqual(win_all["losing"], 0)
+            self.assertAlmostEqual(win_all["win_rate"], 1.0, places=6)
+
+            series = store.pnl_series(bucket="1m", since_ms=0, session_id="pb_m51")
+            self.assertFalse(series["window_ledger_missing"])
+            self.assertFalse(series["cumulative_ledger_missing"])
+            self.assertEqual(len(series["pnl"]), 1)
+            self.assertAlmostEqual(series["pnl"][0]["cumulative"], 0.088, places=6)
+
+            cycles = store.pair_basis_cycles(session_id="pb_m51")
+            self.assertEqual(len(cycles), 2)
+            self.assertEqual(cycles[0]["direction"], "exit_long_primary")
+
+            # 3. Incomplete cash cycle (orphan_unwound > 0 with missing est_net_cash_usd and
+            # missing gross_notional_usd) fails closed to None for BOTH net_pnl AND volume.
+            inc_jsonl = self.dir / "pb_inc.jsonl"
+            inc_jsonl.write_text(
+                "\n".join(json.dumps(r) for r in (
+                    {"type": "session", "ts_ms": 20_000, "exchange": "pair_basis_portfolio",
+                     "symbol": "inc_port", "network": "mainnet"},
+                    {"type": "pair_basis_cycle", "ts_ms": 21_000, "pair_id": "arcus_xyz_wdc",
+                     "direction": "enter_short_primary", "qty": 1.0, "second_filled": 0.5,
+                     "first_avg_px": 50.0, "second_avg_px": 50.05,
+                     "exec_ms": 50, "orphan_unwound": 0.5, "est_net_cash_usd": None},
+                )) + "\n",
+                encoding="utf-8",
+            )
+            store.ingest()
+            s_inc = store.summary(now_ms=25_000, session_id="pb_inc")
+            self.assertEqual(s_inc["session"]["execution_source"], "pair_basis_cycles")
+            self.assertIsNone(s_inc["session"]["net_pnl"])
+            self.assertIsNone(s_inc["session"]["volume"])
+            self.assertIsNone(s_inc["session"]["pair_basis_cycles"]["gross_volume_usd"])
+            self.assertEqual(s_inc["session"]["pair_basis_cycles"]["incomplete_count"], 1)
+            self.assertEqual(s_inc["session"]["pair_basis_cycles"]["orphan_unwind_cycles"], 1)
+            self.assertIn("pair_basis_incomplete_cash_cycle", s_inc["session"]["valuation"]["missing"])
+            self.assertIsNone(s_inc["windows"]["all"]["net_pnl"])
+            self.assertIsNone(s_inc["windows"]["all"]["volume"])
+        finally:
+            store.db.close()
+
+        # 4. Read-only URI ?mode=ro reader still works cleanly on the upgraded M51 DB.
+        offsets = telemetry_store.read_ingested_offsets_readonly(db_path)
+        self.assertIn("pb_m51.jsonl", offsets)
+        self.assertIn("pb_legacy.jsonl", offsets)
+
+    def test_m51_pair_basis_open_half_cycle_positive_convergence_and_zero_cycle_restart(self):
+        """Regression tests for Orbit R3 P1-1, P1-2, and P1-3."""
+        db_path = self.dir / "m51_p1.db"
+        store = TelemetryStore(db_path, self.dir)
+        try:
+            # Session 1: Open half-cycle (enter_long_primary +$0.062 cash flow) MUST NOT report
+            # fake realized profit while open (`!is_flat_pair`).
+            open_jsonl = self.dir / "pb_s1_open.jsonl"
+            open_jsonl.write_text(
+                "\n".join(json.dumps(r) for r in (
+                    {"type": "session", "ts_ms": 100_000, "exchange": "pair_basis_portfolio",
+                     "symbol": "multivenue_34sym", "network": "mainnet", "hedge_account": "multi_venue"},
+                    {"type": "pair_basis_cycle", "ts_ms": 101_000, "pair_id": "xyz_io_nvda",
+                     "direction": "enter_long_primary", "kind": "enter", "qty": 1.0,
+                     "second_filled": 1.0, "orphan_unwound": 0.0, "residual": 0.0,
+                     "first_avg_px": 100.00, "second_avg_px": 100.08,
+                     "realized_edge_bps": 8.0, "net_edge_bps": 6.2,
+                     "est_trade_cash_usd": 0.08, "est_fee_usd": 0.018, "est_net_cash_usd": 0.062,
+                     "gross_notional_usd": 200.08, "exec_ms": 22},
+                    {"type": "snapshot", "ts_ms": 102_000, "equity": 500.0, "session_start_equity": 500.0,
+                     "available_balance": 300.0, "margin_usage": 0.2,
+                     "confirmed_position": 0.0, "pending_exposure": 200.08, "active_orders": 1,
+                     "orders_placed": 1, "fill_count": 1, "orders_rejected": 0, "total_fees": 0.018,
+                     "defense_regime": "normal", "dropped": 0,
+                     "halt_state": "running", "unhedged_residual_usd": 0.0},
+                )) + "\n",
+                encoding="utf-8",
+            )
+            store.ingest()
+            s_open = store.summary(now_ms=105_000, session_id="pb_s1_open")
+            self.assertEqual(s_open["session"]["execution_source"], "pair_basis_cycles")
+            self.assertEqual(s_open["session"]["fills"], 1)
+            self.assertAlmostEqual(s_open["session"]["volume"], 200.08, places=6)
+            self.assertAlmostEqual(s_open["session"]["fees"], 0.018, places=6)
+            # Never fabricate +$0.062 realized PnL while open!
+            self.assertIsNone(s_open["session"]["net_pnl"])
+            self.assertIsNone(s_open["session"]["realized"])
+            self.assertIsNone(s_open["session"]["total_pnl"])
+            self.assertIsNone(s_open["session"]["combined_pnl"])
+            self.assertIsNone(s_open["session"]["pair_basis_cycles"]["realized_net_cash_usd"])
+            self.assertEqual(s_open["session"]["pair_basis_cycles"]["closed_round_trips"], 0)
+            self.assertEqual(s_open["session"]["pair_basis_cycles"]["open_pairs"], 1)
+            self.assertIsNone(s_open["windows"]["all"]["net_pnl"])
+            self.assertIsNone(s_open["windows"]["all"]["win_rate"])
+            ser_open = store.pnl_series(bucket="1m", since_ms=0, session_id="pb_s1_open")
+            self.assertEqual(len(ser_open["pnl"]), 1)
+            self.assertAlmostEqual(ser_open["pnl"][0]["net"], 0.0, places=9)
+            self.assertAlmostEqual(ser_open["pnl"][0]["cumulative"], 0.0, places=9)
+
+            # Close profitably as basis converges from +8bp to +2bp (exit cash flow -$0.038 < 0,
+            # round-trip realized profit +$0.024 > 0 -> 1 win / 0 losses, 100% win rate!).
+            with open_jsonl.open("a", encoding="utf-8") as fh:
+                for rec in (
+                    {"type": "pair_basis_cycle", "ts_ms": 162_000, "pair_id": "xyz_io_nvda",
+                     "direction": "exit_long_primary", "kind": "exit", "qty": 1.0,
+                     "second_filled": 1.0, "orphan_unwound": 0.0, "residual": 0.0,
+                     "first_avg_px": 100.50, "second_avg_px": 100.52,
+                     "realized_edge_bps": -2.0, "net_edge_bps": -3.8,
+                     "est_trade_cash_usd": -0.02, "est_fee_usd": 0.018, "est_net_cash_usd": -0.038,
+                     "gross_notional_usd": 201.02, "exec_ms": 19},
+                    {"type": "snapshot", "ts_ms": 163_000, "equity": 500.024, "session_start_equity": 500.0,
+                     "available_balance": 500.024, "margin_usage": 0.0,
+                     "confirmed_position": 0.0, "pending_exposure": 0.0, "active_orders": 0,
+                     "orders_placed": 2, "fill_count": 2, "orders_rejected": 0, "total_fees": 0.036,
+                     "defense_regime": "normal", "dropped": 0,
+                     "halt_state": "running", "unhedged_residual_usd": 0.0},
+                    {"type": "stopped", "ts_ms": 164_000},
+                ):
+                    fh.write(json.dumps(rec) + "\n")
+            store.ingest()
+            s_closed = store.summary(now_ms=170_000, session_id="pb_s1_open")
+            self.assertAlmostEqual(s_closed["session"]["net_pnl"], 0.024, places=6)
+            self.assertAlmostEqual(s_closed["session"]["total_pnl"], 0.024, places=6)
+            self.assertAlmostEqual(s_closed["session"]["combined_pnl"], 0.024, places=6)
+            self.assertEqual(s_closed["session"]["pair_basis_cycles"]["closed_round_trips"], 1)
+            self.assertEqual(s_closed["session"]["pair_basis_cycles"]["winning"], 1)
+            self.assertEqual(s_closed["session"]["pair_basis_cycles"]["losing"], 0)
+            self.assertEqual(s_closed["windows"]["all"]["winning"], 1)
+            self.assertEqual(s_closed["windows"]["all"]["losing"], 0)
+            self.assertAlmostEqual(s_closed["windows"]["all"]["win_rate"], 1.0, places=6)
+            ser_closed = store.pnl_series(bucket="1m", since_ms=0, session_id="pb_s1_open")
+            self.assertEqual(len(ser_closed["pnl"]), 2)
+            self.assertAlmostEqual(ser_closed["pnl"][0]["net"], 0.0, places=9)
+            self.assertAlmostEqual(ser_closed["pnl"][1]["net"], 0.024, places=6)
+            self.assertAlmostEqual(ser_closed["pnl"][1]["cumulative"], 0.024, places=6)
+
+            # Session 2: Restart into a fresh 0-trade M51 session MUST keep default multi-session
+            # windows and pnl_series backed by pair_basis_cycles (preserving Session 1's +$0.024).
+            (self.dir / "pb_s2_idle.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in (
+                    {"type": "session", "ts_ms": 200_000, "exchange": "pair_basis_portfolio",
+                     "symbol": "multivenue_34sym", "network": "mainnet", "hedge_account": "multi_venue"},
+                    {"type": "snapshot", "ts_ms": 201_000, "equity": 500.024, "session_start_equity": 500.024,
+                     "available_balance": 500.024, "margin_usage": 0.0,
+                     "confirmed_position": 0.0, "pending_exposure": 0.0, "active_orders": 0,
+                     "orders_placed": 0, "fill_count": 0, "orders_rejected": 0, "total_fees": 0.0,
+                     "defense_regime": "normal", "dropped": 0,
+                     "halt_state": "running", "unhedged_residual_usd": 0.0},
+                )) + "\n",
+                encoding="utf-8",
+            )
+            store.ingest()
+            s_idle = store.summary(now_ms=205_000, session_id="pb_s2_idle")
+            self.assertEqual(s_idle["session"]["execution_source"], "pair_basis_cycles")
+            self.assertEqual(s_idle["session"]["fills"], 0)
+            self.assertAlmostEqual(s_idle["session"]["net_pnl"], 0.0, places=6)
+            self.assertNotIn("pair_basis_fill_ledger", s_idle["session"]["valuation"]["missing"])
+
+            # Default multi-session scope (`session_id=None`) preserves Session 1 PnL & curve!
+            s_default = store.summary(now_ms=205_000)
+            self.assertAlmostEqual(s_default["windows"]["all"]["net_pnl"], 0.024, places=6)
+            self.assertAlmostEqual(s_default["windows"]["all"]["volume"], 401.10, places=6)
+            self.assertEqual(s_default["windows"]["all"]["winning"], 1)
+            self.assertEqual(s_default["windows"]["all"]["losing"], 0)
+            ser_default = store.pnl_series(bucket="1m", since_ms=0)
+            self.assertFalse(ser_default["window_ledger_missing"])
+            self.assertAlmostEqual(ser_default["pnl"][-1]["cumulative"], 0.024, places=6)
+
+            # Session 3: M51 session with fill_count > 0 (or dropped > 0) and 0 cycle rows MUST still
+            # fail closed to execution_source="snapshots".
+            (self.dir / "pb_s3_missing.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in (
+                    {"type": "session", "ts_ms": 210_000, "exchange": "pair_basis_portfolio",
+                     "symbol": "multivenue_34sym", "network": "mainnet", "hedge_account": "multi_venue"},
+                    {"type": "snapshot", "ts_ms": 211_000, "equity": 500.0, "session_start_equity": 500.0,
+                     "confirmed_position": 0.0, "pending_exposure": 0.0, "active_orders": 0,
+                     "orders_placed": 1, "fill_count": 1, "orders_rejected": 0, "total_fees": 0.01,
+                     "defense_regime": "normal", "dropped": 0,
+                     "halt_state": "running", "unhedged_residual_usd": 0.0},
+                )) + "\n",
+                encoding="utf-8",
+            )
+            store.ingest()
+            s_miss = store.summary(now_ms=215_000, session_id="pb_s3_missing")
+            self.assertEqual(s_miss["session"]["execution_source"], "snapshots")
+            self.assertIn("pair_basis_fill_ledger", s_miss["session"]["valuation"]["missing"])
+        finally:
+            store.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

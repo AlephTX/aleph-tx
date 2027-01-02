@@ -374,10 +374,12 @@ async fn m22_r2_p1_1_shadow_rotation_releases_virtual_notional_and_intra_margin_
         est_fee_usd: 0.0,
         cash: Box::new(PairCycleCash {
             fx_basis: "parity",
+            primary_is_buy: true,
             unwind_avg_px: None,
             trade_cash_usd: Some(Decimal::ZERO),
             est_fee_usd: Some(Decimal::ZERO),
             est_net_cash_usd: Some(Decimal::ZERO),
+            gross_notional_usd: Some(dec("200.0")),
             entry_unwind_round_trip_usd: None,
         }),
         exec_ms: t_rot,

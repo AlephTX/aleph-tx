@@ -168,11 +168,126 @@ pub struct HedgeFillRecord {
     pub position_after: f64,
 }
 
+/// Fixed-capacity inline UTF-8 label (`Copy`, zero heap allocation) for bounded-channel
+/// telemetry snapshots such as `worst_residual_pair_id` and `step_size_drift_warning`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InlineLabel {
+    buf: [u8; 128],
+    len: u8,
+}
+
+impl Default for InlineLabel {
+    fn default() -> Self {
+        Self {
+            buf: [0; 128],
+            len: 0,
+        }
+    }
+}
+
+impl InlineLabel {
+    /// Copy `text` into an inline stack buffer, truncating cleanly on a UTF-8 char boundary.
+    pub fn from_str_trunc(text: &str) -> Self {
+        let mut buf = [0_u8; 128];
+        let mut n = text.len().min(buf.len());
+        while n > 0 && !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        buf[..n].copy_from_slice(&text.as_bytes()[..n]);
+        Self { buf, len: n as u8 }
+    }
+
+    pub fn as_str(&self) -> &str {
+        let n = usize::from(self.len).min(self.buf.len());
+        std::str::from_utf8(&self.buf[..n]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Debug for InlineLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl Serialize for InlineLabel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// Strictly additive M51 portfolio observability fields flattened onto `type = "snapshot"`
+/// lines without changing the `StrategySnapshot` layout used by frozen strategies.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct PairBasisSnapshotExt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub halt_state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unhedged_residual_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_residual_pair_id: Option<InlineLabel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub residual_progress_resets: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrival_rtt_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_size_drift_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_size_drift_warning: Option<InlineLabel>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct EnrichedStrategySnapshot {
+    #[serde(flatten)]
+    base: StrategySnapshot,
+    #[serde(flatten)]
+    ext: PairBasisSnapshotExt,
+}
+
+/// Structured completed pair-basis cycle exported as `type = "pair_basis_cycle"`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PairBasisCycleRecord {
+    pub pair_id: String,
+    pub direction: &'static str,
+    pub qty: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realized_edge_bps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_edge_bps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub est_net_cash_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_avg_px: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_avg_px: Option<f64>,
+    pub exec_ms: u64,
+    pub orphan_unwound: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_filled: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub residual: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub est_trade_cash_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub est_fee_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gross_notional_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_leg: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_leg_passive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cash_fx_basis: Option<&'static str>,
+}
+
 #[derive(Debug)]
 enum Record {
     Order(OrderEventRecord),
     HedgeFill(HedgeFillRecord),
     Snapshot(StrategySnapshot),
+    PairBasisSnapshot(Box<EnrichedStrategySnapshot>),
+    PairBasisCycle(PairBasisCycleRecord),
     #[cfg(feature = "legacy-routes")]
     BasisSnapshot(basis::BasisSnapshot),
     #[cfg(feature = "legacy-routes")]
@@ -331,6 +446,21 @@ impl TelemetrySink {
         self.send(Record::Snapshot(snapshot));
     }
 
+    /// Emit a `type = "snapshot"` line with additive M51 pair-basis portfolio fields.
+    pub fn pair_basis_snapshot(&self, snapshot: StrategySnapshot, ext: PairBasisSnapshotExt) {
+        self.send(Record::PairBasisSnapshot(Box::new(
+            EnrichedStrategySnapshot {
+                base: snapshot,
+                ext,
+            },
+        )));
+    }
+
+    /// Emit a `type = "pair_basis_cycle"` line for a completed paired execution step.
+    pub fn pair_basis_cycle(&self, cycle: PairBasisCycleRecord) {
+        self.send(Record::PairBasisCycle(cycle));
+    }
+
     /// Drain queued records and persist the final marker before shutdown.
     /// Only shutdown may wait for queue capacity; trading sends remain nonblocking.
     pub async fn stopped(&self) -> std::io::Result<()> {
@@ -397,6 +527,16 @@ fn writer_loop(
                 snapshot,
             )
             .and_then(|()| out.flush()),
+            Record::PairBasisSnapshot(snapshot) => write_line(
+                &mut out,
+                "snapshot",
+                Some(dropped.load(Ordering::Relaxed)),
+                snapshot,
+            )
+            .and_then(|()| out.flush()),
+            Record::PairBasisCycle(cycle) => {
+                write_line(&mut out, "pair_basis_cycle", None, cycle).and_then(|()| out.flush())
+            }
             #[cfg(feature = "legacy-routes")]
             Record::BasisFills { fills, _slots } => fills
                 .into_iter()
@@ -792,6 +932,112 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aleph-telemetry-{}", uuid::Uuid::new_v4()));
         let _first = TelemetrySink::open(&dir, &session("dup")).unwrap();
         assert!(TelemetrySink::open(&dir, &session("dup")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn writes_additive_pair_basis_cycle_and_m51_snapshot_without_legacy_drift() {
+        let dir = std::env::temp_dir().join(format!("aleph-m51-tel-{}", uuid::Uuid::new_v4()));
+        let mut info = session("m51");
+        info.exchange = "pair_basis_portfolio".into();
+        info.symbol = "multivenue_34sym".into();
+        info.hedge_account = Some("multi_venue".into());
+        let sink = TelemetrySink::open(&dir, &info).unwrap();
+
+        // Legacy snapshot must NOT emit any M51 keys (strict backward compatibility).
+        sink.snapshot(StrategySnapshot {
+            equity: 1000.0,
+            session_start_equity: 1000.0,
+            defense_regime: Some("normal"),
+            ..Default::default()
+        });
+
+        // Structured pair_basis_cycle line with all required fields.
+        sink.pair_basis_cycle(PairBasisCycleRecord {
+            pair_id: "xyz_io_nvda".into(),
+            direction: "enter_long_primary",
+            qty: 0.5,
+            realized_edge_bps: Some(12.5),
+            net_edge_bps: Some(8.9),
+            est_net_cash_usd: Some(0.089),
+            first_avg_px: Some(100.0),
+            second_avg_px: Some(100.125),
+            exec_ms: 42,
+            orphan_unwound: 0.0,
+            kind: Some("enter"),
+            second_filled: Some(0.5),
+            residual: Some(0.0),
+            est_trade_cash_usd: Some(0.125),
+            est_fee_usd: Some(0.036),
+            gross_notional_usd: Some(100.0625),
+            first_leg: Some("hedge"),
+            first_leg_passive: Some(false),
+            cash_fx_basis: Some("same_settlement_at_par"),
+        });
+
+        // Enriched M51 portfolio snapshot preserves all legacy snapshot fields + additive M51 keys.
+        sink.pair_basis_snapshot(
+            StrategySnapshot {
+                equity: 1000.089,
+                session_start_equity: 1000.0,
+                confirmed_position: 0.25,
+                pending_exposure: 50.0,
+                defense_regime: Some("halt"),
+                ..Default::default()
+            },
+            PairBasisSnapshotExt {
+                halt_state: Some("uncertain_fail_closed"),
+                unhedged_residual_usd: Some(37.5),
+                worst_residual_pair_id: Some(InlineLabel::from_str_trunc("arcus_xyz_wdc")),
+                residual_progress_resets: Some(2),
+                arrival_rtt_ms: Some(18.75),
+                step_size_drift_count: Some(1),
+                step_size_drift_warning: Some(InlineLabel::from_str_trunc(
+                    "arcus_xyz_wdc:primary 0.001->0.0000001",
+                )),
+            },
+        );
+        sink.stopped().await.unwrap();
+
+        let lines = wait_for_lines(&dir.join("m51.jsonl"), 5);
+        assert_eq!(lines[0]["type"], "session");
+
+        // Legacy snapshot has zero M51 keys.
+        assert_eq!(lines[1]["type"], "snapshot");
+        assert!(lines[1].get("halt_state").is_none());
+        assert!(lines[1].get("unhedged_residual_usd").is_none());
+        assert!(lines[1].get("worst_residual_pair_id").is_none());
+
+        // Structured cycle line.
+        assert_eq!(lines[2]["type"], "pair_basis_cycle");
+        assert_eq!(lines[2]["pair_id"], "xyz_io_nvda");
+        assert_eq!(lines[2]["direction"], "enter_long_primary");
+        assert_eq!(lines[2]["qty"], 0.5);
+        assert_eq!(lines[2]["realized_edge_bps"], 12.5);
+        assert_eq!(lines[2]["net_edge_bps"], 8.9);
+        assert_eq!(lines[2]["est_net_cash_usd"], 0.089);
+        assert_eq!(lines[2]["first_avg_px"], 100.0);
+        assert_eq!(lines[2]["second_avg_px"], 100.125);
+        assert_eq!(lines[2]["exec_ms"], 42);
+        assert_eq!(lines[2]["orphan_unwound"], 0.0);
+        assert_eq!(lines[2]["gross_notional_usd"], 100.0625);
+
+        // Enriched M51 snapshot line.
+        assert_eq!(lines[3]["type"], "snapshot");
+        assert_eq!(lines[3]["dropped"], 0);
+        assert_eq!(lines[3]["defense_regime"], "halt");
+        assert_eq!(lines[3]["confirmed_position"], 0.25);
+        assert_eq!(lines[3]["halt_state"], "uncertain_fail_closed");
+        assert_eq!(lines[3]["unhedged_residual_usd"], 37.5);
+        assert_eq!(lines[3]["worst_residual_pair_id"], "arcus_xyz_wdc");
+        assert_eq!(lines[3]["residual_progress_resets"], 2);
+        assert_eq!(lines[3]["arrival_rtt_ms"], 18.75);
+        assert_eq!(lines[3]["step_size_drift_count"], 1);
+        assert_eq!(
+            lines[3]["step_size_drift_warning"],
+            "arcus_xyz_wdc:primary 0.001->0.0000001"
+        );
+        assert_eq!(lines[4]["type"], "stopped");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

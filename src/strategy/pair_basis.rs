@@ -77,7 +77,7 @@ use anyhow::{Result, ensure};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-pub use exec::PairBasisCoordinator;
+pub use exec::{HaltState, PairBasisCoordinator};
 pub use ids::OrderIdentityScope;
 
 /// Division can round a ratio just below a whole number up before truncation.
@@ -702,10 +702,13 @@ impl PairBasisMetrics {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairCycleCash {
     pub fx_basis: &'static str,
+    pub primary_is_buy: bool,
     pub unwind_avg_px: Option<Decimal>,
     pub trade_cash_usd: Option<Decimal>,
     pub est_fee_usd: Option<Decimal>,
     pub est_net_cash_usd: Option<Decimal>,
+    /// Gross 2-leg (+ unwind) USD notional traded in this cycle when every positive fill is priced.
+    pub gross_notional_usd: Option<Decimal>,
     /// Gross cash from reversing unmatched entry quantity at the actual unwind VWAP.
     pub entry_unwind_round_trip_usd: Option<Decimal>,
 }

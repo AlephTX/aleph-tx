@@ -52,6 +52,10 @@ FEEDER_RECONNECT_WARN_DELTA = 3
 FEEDER_RECONNECT_CRIT_DELTA = 10
 FEEDER_BAD_FRAMES_WARN_DELTA = 10
 FEEDER_BAD_FRAMES_CRIT_DELTA = 50
+RESIDUAL_USD_CRIT_THRESHOLD = 50.0
+ORPHAN_UNWIND_WARN_COUNT = 3
+ORPHAN_UNWIND_CRIT_COUNT = 10
+ORPHAN_UNWIND_RECENT_CRIT_COUNT = 5
 
 
 def parse_critical_realert_sec(raw: object, default: float = CRITICAL_REALERT_DEFAULT_SEC) -> float:
@@ -472,6 +476,17 @@ def _evaluate_imbalance(alerts, key, session, snapshot, primary_venue):
     exchange = session.get("exchange")
     eps = telemetry_store.EPS
     if exchange in telemetry_store.BASIS_ACTIVITY_EXCHANGES:
+        worst_pair = snapshot.get("worst_residual_pair_id")
+        pair_suffix = f"（最大敞口 {worst_pair}）" if isinstance(worst_pair, str) and worst_pair else ""
+        if snapshot.get("unhedged_residual_usd") is not None:
+            residual_usd = snapshot.get("unhedged_residual_usd")
+            if not _finite_reading(residual_usd) or residual_usd < 0:
+                return False
+            if residual_usd > eps:
+                label = "单对" if exchange == "pair_basis" else "组合"
+                severity = CRITICAL if residual_usd >= RESIDUAL_USD_CRIT_THRESHOLD else WARNING
+                alerts.append(_alert(key, severity, f"{label}未对冲敞口 ${residual_usd:.2f}{pair_suffix}"))
+            return True
         residual = snapshot.get("confirmed_position")
         if not _finite_reading(residual):
             return False
@@ -484,7 +499,7 @@ def _evaluate_imbalance(alerts, key, session, snapshot, primary_venue):
             label = "单对" if exchange == "pair_basis" else "组合"
             if legacy:
                 label = "单槽或组合"
-            alerts.append(_alert(key, WARNING, f"{label}绝对残差 {abs(residual):.6g}"))
+            alerts.append(_alert(key, WARNING, f"{label}绝对残差 {abs(residual):.6g}{pair_suffix}"))
         return not legacy
 
     primary = snapshot.get("exchange_position")
@@ -557,8 +572,15 @@ def _evaluate_session_alerts(
     gap_key = f"{key_prefix}inventory_fill_gap"
     quota_key = f"{key_prefix}volume_quota_low"
     defense_key = f"{key_prefix}defense_regime"
+    halt_uncertain_key = f"{key_prefix}halt_uncertain"
+    halt_risk_key = f"{key_prefix}halt_risk_flatten"
+    orphan_key = f"{key_prefix}orphan_unwind_surge"
+    drift_key = f"{key_prefix}step_size_drift"
     stale_key = f"{key_prefix}telemetry_stale"
     guarded = {drawdown_key, dropped_key, stream_key, defense_key}
+    is_pair_basis = session.get("exchange") in telemetry_store.PAIR_EXCHANGES
+    if is_pair_basis:
+        guarded.update((halt_uncertain_key, halt_risk_key, orphan_key, drift_key))
     if inventory:
         guarded.update((quota_key, gap_key))
     if _has_hedge(session):
@@ -604,13 +626,84 @@ def _evaluate_session_alerts(
                 alerts.append(_alert(quota_key, CRITICAL, f"Lighter 剩余成交额度过低 ({quota})"))
             elif quota <= QUOTA_WARN_THRESHOLD:
                 alerts.append(_alert(quota_key, WARNING, f"Lighter 剩余成交额度偏低 ({quota})"))
+    halt_state = snapshot.get("halt_state")
     defense = snapshot.get("defense_regime")
-    if defense == "halt":
-        alerts.append(_alert(defense_key, CRITICAL, "防御状态机已进入 Halt 停机保护"))
-    elif defense == "reduce_only":
-        alerts.append(_alert(defense_key, WARNING, "防御状态机已进入 ReduceOnly 仅平仓模式"))
-    if defense in telemetry_store.DEFENSE_REGIMES:
+    if halt_state in telemetry_store.HALT_STATES:
+        if halt_state == "uncertain_fail_closed":
+            alerts.append(_alert(
+                halt_uncertain_key,
+                CRITICAL,
+                "组合进入不确定停机保护（uncertain_fail_closed："
+                "禁止自动平仓，需人工核对后执行 --portfolio-flatten-once）",
+            ))
+        elif halt_state == "risk_flatten_allowed":
+            alerts.append(_alert(
+                halt_risk_key,
+                WARNING,
+                "组合风控停机（risk_flatten_allowed：停止新开仓，允许受控平仓）",
+            ))
+        elif defense == "reduce_only":
+            alerts.append(_alert(defense_key, WARNING, "防御状态机已进入 ReduceOnly 仅平仓模式"))
         guarded.discard(defense_key)
+        guarded.discard(halt_uncertain_key)
+        guarded.discard(halt_risk_key)
+    else:
+        if defense == "halt":
+            alerts.append(_alert(defense_key, CRITICAL, "防御状态机已进入 Halt 停机保护"))
+        elif defense == "reduce_only":
+            alerts.append(_alert(defense_key, WARNING, "防御状态机已进入 ReduceOnly 仅平仓模式"))
+        if defense in telemetry_store.DEFENSE_REGIMES:
+            guarded.discard(defense_key)
+            if halt_state is None:
+                guarded.discard(halt_uncertain_key)
+                guarded.discard(halt_risk_key)
+
+    if is_pair_basis:
+        cycle_info = session.get("pair_basis_cycles")
+        recent_orphans = (
+            cycle_info.get("recent_orphan_unwinds")
+            if isinstance(cycle_info, dict)
+            else None
+        )
+        total_orphans = snapshot.get("orders_rejected")
+        if total_orphans is None and isinstance(cycle_info, dict):
+            total_orphans = cycle_info.get("orphan_unwind_cycles")
+        has_recent = _valid_count(recent_orphans)
+        has_total = _valid_count(total_orphans)
+        if has_recent or has_total:
+            guarded.discard(orphan_key)
+            recent_val = int(recent_orphans) if has_recent else 0
+            total_val = int(total_orphans) if has_total else 0
+            if recent_val >= ORPHAN_UNWIND_RECENT_CRIT_COUNT or total_val >= ORPHAN_UNWIND_CRIT_COUNT:
+                detail = (
+                    f"近5分钟 {recent_val} 次 / 累计 {total_val} 次"
+                    if has_recent and has_total
+                    else (f"近5分钟 {recent_val} 次" if has_recent else f"累计 {total_val} 次")
+                )
+                alerts.append(_alert(orphan_key, CRITICAL, f"孤腿回补激增（{detail}）"))
+            elif recent_val >= ORPHAN_UNWIND_WARN_COUNT or total_val >= ORPHAN_UNWIND_WARN_COUNT:
+                detail = (
+                    f"近5分钟 {recent_val} 次 / 累计 {total_val} 次"
+                    if has_recent and has_total
+                    else (f"近5分钟 {recent_val} 次" if has_recent else f"累计 {total_val} 次")
+                )
+                alerts.append(_alert(orphan_key, WARNING, f"孤腿回补偏高（{detail}）"))
+        elif snapshot and "orders_rejected" not in snapshot:
+            guarded.discard(orphan_key)
+
+        drift_count = snapshot.get("step_size_drift_count")
+        if _valid_count(drift_count):
+            guarded.discard(drift_key)
+            if drift_count > 0:
+                drift_warn = snapshot.get("step_size_drift_warning")
+                suffix = f"（{drift_warn}）" if isinstance(drift_warn, str) and drift_warn else ""
+                alerts.append(_alert(
+                    drift_key,
+                    WARNING,
+                    f"检测到 {drift_count} 条腿部 authoritative step_size 漂移{suffix}",
+                ))
+        elif snapshot and "step_size_drift_count" not in snapshot:
+            guarded.discard(drift_key)
     # Only a valid observation can clear a guard, and only in its own session.
     hold_keys.update(guarded.intersection(session_scopes))
 
@@ -865,6 +958,14 @@ class Alerter:
         self._quote_consumers = frozenset()
         self._delivered = {}
         self._last_critical_sent_at = {}
+        self._webhook_target = redact_url_origin(self.webhook) if self.webhook else None
+        self._webhook_last_attempt_ms = None
+        self._webhook_last_success_ms = None
+        self._webhook_last_failure_ms = None
+        self._webhook_consecutive_failures = 0
+        self._webhook_last_error = None
+        self._webhook_success_count = 0
+        self._webhook_failure_count = 0
         self.lock = threading.Lock()
         self._delivery_lock = threading.Lock()
 
@@ -947,11 +1048,25 @@ class Alerter:
             for key, alert in resolved.items():
                 action = "retired" if key.startswith("quote_") and key not in consumers else "resolved"
                 lines.append(f"[{action}] {alert['message']}")
+            attempt_ms = int(now_sec * 1000)
             try:
                 self.post(self.webhook, {"text": "AlephTX\n" + "\n".join(lines)})
             except Exception as exc:  # notification failure must not stop monitoring
-                print(f"alert webhook failed: {type(exc).__name__}", flush=True)
+                err_label = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+                with self.lock:
+                    self._webhook_last_attempt_ms = attempt_ms
+                    self._webhook_last_failure_ms = attempt_ms
+                    self._webhook_consecutive_failures += 1
+                    self._webhook_failure_count += 1
+                    self._webhook_last_error = err_label
+                print(f"alert webhook failed: {err_label}", flush=True)
             else:
+                with self.lock:
+                    self._webhook_last_attempt_ms = attempt_ms
+                    self._webhook_last_success_ms = attempt_ms
+                    self._webhook_consecutive_failures = 0
+                    self._webhook_success_count += 1
+                    self._webhook_last_error = None
                 self._delivered = current
                 for alert in changed:
                     if alert["severity"] == CRITICAL:
@@ -963,6 +1078,31 @@ class Alerter:
                 for key in list(self._last_critical_sent_at):
                     if key not in current or current[key]["severity"] != CRITICAL:
                         self._last_critical_sent_at.pop(key, None)
+
+    def webhook_health(self):
+        """Return secret-free webhook delivery health for /api/alerts."""
+        with self.lock:
+            enabled = bool(self.webhook)
+            if not enabled:
+                state = "disabled"
+            elif self._webhook_consecutive_failures > 0:
+                state = "error"
+            elif self._webhook_success_count > 0:
+                state = "ok"
+            else:
+                state = "idle"
+            return {
+                "enabled": enabled,
+                "target": self._webhook_target,
+                "state": state,
+                "last_attempt_ms": self._webhook_last_attempt_ms,
+                "last_success_ms": self._webhook_last_success_ms,
+                "last_failure_ms": self._webhook_last_failure_ms,
+                "consecutive_failures": self._webhook_consecutive_failures,
+                "last_error": self._webhook_last_error,
+                "success_count": self._webhook_success_count,
+                "failure_count": self._webhook_failure_count,
+            }
 
     def snapshot(self):
         with self.lock:

@@ -1,6 +1,6 @@
 import { dateTime, num } from '../format'
 import { useAlerts } from '../queries'
-import type { AlertsResp, IngestHealth } from '../types'
+import type { AlertsResp, IngestHealth, WebhookHealth } from '../types'
 import { Badge, Card, ErrorNote, type BadgeTone } from './ui'
 
 const heartbeatStates: Record<AlertsResp['heartbeat']['state'], [BadgeTone, string]> = {
@@ -10,11 +10,20 @@ const heartbeatStates: Record<AlertsResp['heartbeat']['state'], [BadgeTone, stri
   error: ['bad', '上报失败'],
 }
 
+const webhookStates: Record<WebhookHealth['state'], [BadgeTone, string]> = {
+  disabled: ['idle', '未启用'],
+  idle: ['idle', '待触发'],
+  ok: ['ok', '推送正常'],
+  error: ['bad', '推送失败'],
+}
+
 export function MonitorHealth({ active, ingest }: { active: boolean; ingest?: IngestHealth }) {
   const { data, error } = useAlerts(active)
   const alerts = error ? undefined : data
   const heartbeat = alerts?.heartbeat
+  const webhookHealth = alerts?.webhook_health
   const [tone, label] = heartbeat ? heartbeatStates[heartbeat.state] : ['idle' as const, '状态未知']
+  const [whTone, whLabel] = webhookHealth ? webhookStates[webhookHealth.state] : ['idle' as const, '']
   const unreadable = ingest?.unreadable_files ?? 0
   const anomalies = ingest && (ingest.corrupt_lines || ingest.truncated_files || ingest.unreadable_errors)
 
@@ -43,6 +52,14 @@ export function MonitorHealth({ active, ingest }: { active: boolean; ingest?: In
             <span>外部心跳</span>
             <Badge tone={tone}>{label}</Badge>
             {alerts && <Badge tone="idle">Webhook {alerts.webhook ? '已配置' : '未配置'}</Badge>}
+            {webhookHealth?.enabled && (
+              <span data-testid="webhook-health-badge">
+                <Badge tone={whTone}>
+                  {whLabel}
+                  {webhookHealth.state === 'error' && ` (${num(webhookHealth.consecutive_failures, 0)})`}
+                </Badge>
+              </span>
+            )}
           </div>
           {heartbeat?.enabled && (
             <p className="num text-muted">
@@ -50,6 +67,18 @@ export function MonitorHealth({ active, ingest }: { active: boolean; ingest?: In
               {heartbeat.state === 'error' && (
                 <span className="text-down">
                   {' '}· 连续失败 {num(heartbeat.consecutive_failures, 0)} 次 · {dateTime(heartbeat.last_error_ms)}
+                </span>
+              )}
+            </p>
+          )}
+          {webhookHealth?.enabled && (
+            <p className="num text-muted" data-testid="webhook-health-detail">
+              Webhook 尝试 {dateTime(webhookHealth.last_attempt_ms)} · 成功 {dateTime(webhookHealth.last_success_ms)}
+              {webhookHealth.state === 'error' && (
+                <span className="text-down">
+                  {' '}· 连续失败 {num(webhookHealth.consecutive_failures, 0)} 次
+                  {webhookHealth.last_error ? ` (${webhookHealth.last_error})` : ''}
+                  {' '}· {dateTime(webhookHealth.last_failure_ms)}
                 </span>
               )}
             </p>

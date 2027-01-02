@@ -14,8 +14,10 @@ pub(super) use crate::runtime::venue_port::{
     looks_like_rate_limit, looks_like_transient_outage, outage_backoff_ms,
     transient_error_backoff_ms,
 };
-use crate::strategy::pair_basis::{FxQuote, PairBasisConfig, PairBasisCoordinator};
-use crate::telemetry_sink::{SessionInfo, StrategySnapshot, TelemetrySink};
+use crate::strategy::pair_basis::{FxQuote, HaltState, PairBasisConfig, PairBasisCoordinator};
+use crate::telemetry_sink::{
+    InlineLabel, PairBasisSnapshotExt, SessionInfo, StrategySnapshot, TelemetrySink,
+};
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -225,6 +227,7 @@ pub(super) struct PortfolioTelemetry {
     session_start_equity: f64,
     daily_loss: Option<DailyLossSnapshot>,
     portfolio_halted: bool,
+    portfolio_halt_state: HaltState,
     last_snapshot: Option<Instant>,
 }
 
@@ -326,6 +329,7 @@ impl PortfolioTelemetry {
             session_start_equity: 0.0,
             daily_loss: None,
             portfolio_halted: false,
+            portfolio_halt_state: HaltState::Running,
             last_snapshot: None,
         }
     }
@@ -336,6 +340,36 @@ impl PortfolioTelemetry {
 
     pub(super) fn set_portfolio_halted(&mut self, halted: bool) {
         self.portfolio_halted = halted;
+        if halted {
+            self.portfolio_halt_state =
+                self.portfolio_halt_state.max(HaltState::RiskFlattenAllowed);
+        } else {
+            self.portfolio_halt_state = HaltState::Running;
+        }
+    }
+
+    pub(super) fn set_portfolio_halt_state(&mut self, state: HaltState) {
+        if state == HaltState::Running {
+            self.portfolio_halted = false;
+            self.portfolio_halt_state = HaltState::Running;
+        } else {
+            self.portfolio_halted = true;
+            self.portfolio_halt_state = self.portfolio_halt_state.max(state);
+        }
+    }
+
+    pub(super) fn effective_halt_state<P: VenuePort, H: VenuePort>(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+    ) -> HaltState {
+        let mut state = self.portfolio_halt_state;
+        if self.portfolio_halted && state == HaltState::Running {
+            state = HaltState::RiskFlattenAllowed;
+        }
+        for c in coords {
+            state = state.max(c.halt_state());
+        }
+        state
     }
 
     /// Record a transient/429 error for a pair and arm exponential entry cooldown ONLY on the
@@ -572,7 +606,7 @@ impl PortfolioTelemetry {
                     .unwrap_or(0.0)
             })
             .sum();
-        let any_halted = coords.iter().any(PairBasisCoordinator::is_halted);
+        let halt_state = self.effective_halt_state(coords);
         let (executed, unwinds, signals) = coords.iter().fold((0_u64, 0_u64, 0_u64), |acc, c| {
             let m = c.metrics();
             (
@@ -595,12 +629,105 @@ impl PortfolioTelemetry {
             orders_rejected: unwinds,
             active_orders: u32::try_from(open_slots).unwrap_or(u32::MAX),
             daily_loss: self.daily_loss,
-            defense_regime: Some(if any_halted || self.portfolio_halted {
+            defense_regime: Some(if halt_state != HaltState::Running {
                 "halt"
             } else {
                 "normal"
             }),
             ..StrategySnapshot::default()
+        }
+    }
+
+    /// Build strictly additive M51 portfolio observability fields (`halt_state`, true USD
+    /// unhedged residual + worst offending pair, `residual_progress_resets`, `arrival_rtt_ms`,
+    /// and `authoritative_step_size` drift count/warning).
+    pub(super) fn build_snapshot_ext<P: VenuePort, H: VenuePort>(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+    ) -> PairBasisSnapshotExt {
+        let halt_state = self.effective_halt_state(coords);
+        let mut total_residual_usd = 0.0_f64;
+        let mut any_unpriced_residual = false;
+        let mut worst_usd: Option<(f64, &str)> = None;
+        let mut worst_unpriced_base: Option<(f64, &str)> = None;
+        let mut residual_progress_resets = 0_u64;
+        let mut max_arrival_rtt_ms: Option<f64> = None;
+        let mut step_size_drift_count = 0_u64;
+        let mut first_drift_warning: Option<String> = None;
+
+        for c in coords {
+            let abs_res_dec = (c.core().inv_primary() + c.core().inv_hedge()).abs();
+            if !abs_res_dec.is_zero() {
+                match c.unhedged_residual_usd() {
+                    Some(usd) if usd.is_finite() && usd >= 0.0 => {
+                        total_residual_usd += usd;
+                        if usd > 0.0 && worst_usd.is_none_or(|(best, _)| usd > best) {
+                            worst_usd = Some((usd, c.config().pair_id.as_str()));
+                        }
+                    }
+                    _ => {
+                        any_unpriced_residual = true;
+                        let base_qty = abs_res_dec
+                            .to_f64()
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
+                        if worst_unpriced_base.is_none_or(|(best, _)| base_qty > best) {
+                            worst_unpriced_base = Some((base_qty, c.config().pair_id.as_str()));
+                        }
+                    }
+                }
+            }
+            residual_progress_resets =
+                residual_progress_resets.saturating_add(c.residual_progress_resets());
+            if let Some(rtt) = c.observed_arrival_ms()
+                && rtt.is_finite()
+                && rtt >= 0.0
+            {
+                max_arrival_rtt_ms = Some(max_arrival_rtt_ms.map_or(rtt, |prev| prev.max(rtt)));
+            }
+            let drifts = c.step_size_drift_count();
+            if drifts > 0 {
+                step_size_drift_count = step_size_drift_count.saturating_add(drifts);
+                if first_drift_warning.is_none() {
+                    first_drift_warning = c.step_size_drift_warning();
+                }
+            }
+        }
+
+        let unhedged_residual_usd = if !any_unpriced_residual && total_residual_usd.is_finite() {
+            Some(total_residual_usd)
+        } else {
+            None
+        };
+        let worst_residual_pair_id = if any_unpriced_residual {
+            worst_unpriced_base
+                .map(|(_, id)| id)
+                .or_else(|| worst_usd.map(|(_, id)| id))
+        } else {
+            worst_usd
+                .map(|(_, id)| id)
+                .or_else(|| worst_unpriced_base.map(|(_, id)| id))
+        }
+        .map(InlineLabel::from_str_trunc);
+        let step_size_drift_warning = if step_size_drift_count > 0 {
+            let text = match first_drift_warning {
+                Some(first) if step_size_drift_count == 1 => first,
+                Some(first) => format!("{step_size_drift_count} legs drifted (e.g. {first})"),
+                None => format!("{step_size_drift_count} legs drifted"),
+            };
+            Some(InlineLabel::from_str_trunc(&text))
+        } else {
+            None
+        };
+
+        PairBasisSnapshotExt {
+            halt_state: Some(halt_state.as_str()),
+            unhedged_residual_usd,
+            worst_residual_pair_id,
+            residual_progress_resets: Some(residual_progress_resets),
+            arrival_rtt_ms: max_arrival_rtt_ms.map(|ms| (ms * 100.0).round() / 100.0),
+            step_size_drift_count: Some(step_size_drift_count),
+            step_size_drift_warning,
         }
     }
 
@@ -613,8 +740,9 @@ impl PortfolioTelemetry {
         }
         self.last_snapshot = Some(Instant::now());
         let snap = self.build_snapshot(coords);
+        let ext = self.build_snapshot_ext(coords);
         if let Some(sink) = &self.sink {
-            sink.snapshot(snap);
+            sink.pair_basis_snapshot(snap, ext);
         }
     }
 
@@ -692,8 +820,9 @@ impl PortfolioTelemetry {
         coords: &[PairBasisCoordinator<P, H>],
     ) {
         let snap = self.build_snapshot(coords);
+        let ext = self.build_snapshot_ext(coords);
         if let Some(sink) = &self.sink {
-            sink.snapshot(snap);
+            sink.pair_basis_snapshot(snap, ext);
             if let Err(err) = sink.stopped().await {
                 tracing::warn!(error = %err, "pair_basis_portfolio telemetry stop marker failed");
             }

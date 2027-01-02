@@ -484,10 +484,12 @@ fn m18_r2_p1_2_margin_exit_clamped_to_per_slot_window_booking_across_rth_offhour
         est_fee_usd: 0.04,
         cash: Box::new(crate::strategy::pair_basis::PairCycleCash {
             fx_basis: "same_currency",
+            primary_is_buy: true,
             unwind_avg_px: None,
             trade_cash_usd: None,
             est_fee_usd: None,
             est_net_cash_usd: None,
+            gross_notional_usd: None,
             entry_unwind_round_trip_usd: None,
         }),
         exec_ms: rth_ms,
