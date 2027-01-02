@@ -517,7 +517,12 @@ async fn expired_hedge_deadline_never_reuses_pre_leg1_quote_without_protection_r
         avoided_arcus_taker_on_hedge: false,
         rationale: "test_hl_first".into(),
     };
-    let mut rec = SequentialRecovery::new(clock.now_monotonic_ns().0.saturating_sub(2_000_000));
+    // Capture `started_ns` before sleeping past `max_recovery_window_ms` rather than subtracting
+    // from `now_monotonic_ns()` (which starts at `1 ns` per fresh nextest process and can saturate
+    // to `0`, leaving `deadline = 0 + 1ms > now` unexpired on fast runners).
+    let started_ns = clock.now_monotonic_ns().0;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let mut rec = SequentialRecovery::new(started_ns);
     let before_reads = mock.lock().unwrap().hl_book_reads;
     let decision =
         plan_verified_followup(&ctx, None, &v, &plan, false, d("0.5"), d("102.1"), &mut rec)
