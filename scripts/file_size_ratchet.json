@@ -18,16 +18,13 @@
     "src/strategy/relative_value.rs": 2350,
     "src/strategy/relative_value/paper/maker_first.rs": 6425,
     "src/strategy/sequential_basis.rs": 3538,
-    "src/strategy/track_shadow.rs": 5001,
-    "src/transport/mock_ws_server.rs": 1746,
-    "src/transport/ws_exec.rs": 1526
+    "src/strategy/track_shadow.rs": 5001
   },
   "grandfathered_prod_path_counts": {
     "src/bin/cross_venue.rs": 4,
     "src/bin/lighter_inventory_mm.rs": 3,
     "src/bin/shm_abi_check.rs": 1,
     "src/exchanges/arcus/private_ws.rs": 2,
-    "src/exchanges/bulk.rs": 1,
     "src/exchanges/hyperliquid/ws_codec.rs": 1,
     "src/exchanges/lighter/private_ws.rs": 2,
     "src/exchanges/lighter/public_trades_ws.rs": 1,

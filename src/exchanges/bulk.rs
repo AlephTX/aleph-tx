@@ -1,5 +1,4 @@
 //! Public BULK market discovery, top-of-book snapshots, account queries, and signed trading.
-#[path = "bulk_trading.rs"]
 pub mod trading;
 
 pub use trading::{

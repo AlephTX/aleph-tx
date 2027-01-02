@@ -683,3 +683,5 @@ pub(super) fn units(value: Decimal, step: Decimal) -> Result<u64> {
 #[cfg(test)]
 #[path = "arcus/core_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod ws_fmea_tests;

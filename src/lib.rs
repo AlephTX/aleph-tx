@@ -22,7 +22,7 @@ pub mod shm_reader;
 pub mod strategy;
 pub mod telemetry;
 pub mod telemetry_sink;
-pub mod transport;
+pub use aleph_transport as transport;
 pub mod types;
 pub mod venues;
 

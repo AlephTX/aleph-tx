@@ -58,6 +58,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aleph-transport"
+version = "0.1.0"
+dependencies = [
+ "aleph-domain",
+ "anyhow",
+ "async-trait",
+ "futures",
+ "parking_lot 0.13.0",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "aleph-tx"
 version = "0.1.0"
 dependencies = [
@@ -66,6 +83,7 @@ dependencies = [
  "aleph-exec",
  "aleph-lighter-ffi",
  "aleph-shm",
+ "aleph-transport",
  "anyhow",
  "async-trait",
  "base64",

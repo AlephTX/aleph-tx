@@ -1274,7 +1274,7 @@ route-specific admission. These behaviors apply to them and are not specific to
   (`src/exchanges/lighter/trading/ws_ext.rs`,
   `src/exchanges/hyperliquid/ws_exec.rs`). A shared `RestWafCircuitBreaker`
   trips on WAF or `405` responses and gates the REST path until it recovers.
-- **Reconnects and worker exits.** The [WS transport](../src/transport/ws_exec.rs)
+- **Reconnects and worker exits.** The [WS transport](../crates/aleph-transport/src/ws_exec.rs)
   checks the session generation captured before waiting for queue capacity.
   A failed connection invalidates queued submissions and blocked producers.
   The worker reports a stale command as unsent even if it first reads the
@@ -1283,7 +1283,7 @@ route-specific admission. These behaviors apply to them and are not specific to
   An aborted worker sets `worker_aborted` and the missing-event alarm
   `event_overflow`. Preserve reservations, reconcile open orders and replace
   the worker before relying on that transport again.
-- **WS write timing.** The [per-lane metrics](../src/transport/ws_exec.rs)
+- **WS write timing.** The [per-lane metrics](../crates/aleph-transport/src/ws_exec.rs)
   cover completed frame writes. `capacity_wait_ns` ends at channel admission,
   `command_wait_ns` ends when the worker receives the command, `lane_wait_ns`
   ends at priority dispatch, and `encode_write_ns` ends after the socket write.

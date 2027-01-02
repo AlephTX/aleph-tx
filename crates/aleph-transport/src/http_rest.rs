@@ -88,7 +88,7 @@ pub enum RestOutcome {
 impl RestOutcome {
     /// Responses recognized by the HTTP adapter. Local backend refusals (e.g. 501),
     /// failed transmissions and ambiguous timeouts provide no RPC acknowledgement.
-    pub(crate) fn has_venue_ack(&self) -> bool {
+    pub fn has_venue_ack(&self) -> bool {
         matches!(
             self,
             Self::Confirmed200 { .. }
@@ -219,7 +219,7 @@ pub fn extract_retry_after_ms(headers: Option<&HeaderMap>, body: &str) -> Option
 
 /// Classify a raw HTTP status, headers, and response body into a [`RestOutcome`].
 ///
-/// Non-2xx `message` fields hold only [`error_summary`] output, never body text.
+/// Non-2xx `message` fields hold only `error_summary` output, never body text.
 pub fn classify_http_payload(
     status: StatusCode,
     headers: Option<&HeaderMap>,

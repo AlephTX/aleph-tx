@@ -134,7 +134,7 @@ pub(super) fn parse_positions_raw(
 ) -> Result<(Vec<ArcusWsPosition>, Option<u64>)> {
     let (seq, inner) = if starts_with_obj(contents_raw) {
         let [f_seq, f_positions] = pick_fields(contents_raw, ["sequenceNumber", "positions"])
-            .map_err(|()| anyhow!("invalid JSON in Arcus WS positions payload"))?;
+            .map_err(|_| anyhow!("invalid JSON in Arcus WS positions payload"))?;
         (
             f_seq.and_then(parse_u64),
             f_positions.unwrap_or(contents_raw),
@@ -159,7 +159,7 @@ pub(super) fn parse_positions_raw(
 
     if starts_with_obj(inner) {
         let [has_market_id] = pick_fields(inner, ["marketId"])
-            .map_err(|()| anyhow!("invalid JSON in Arcus WS positions object"))?;
+            .map_err(|_| anyhow!("invalid JSON in Arcus WS positions object"))?;
         if has_market_id.is_some() {
             visit_object_raw(inner, |key, _| {
                 ensure!(
@@ -168,7 +168,7 @@ pub(super) fn parse_positions_raw(
                 );
                 Ok(())
             })
-            .map_err(|()| anyhow!("invalid JSON in Arcus WS single position object"))??;
+            .map_err(|_| anyhow!("invalid JSON in Arcus WS single position object"))??;
             let single: ArcusWsPosition = serde_json::from_str(inner)?;
             let s = seq.or(single.sequence_number);
             return Ok((vec![single], s));
@@ -186,7 +186,7 @@ pub(super) fn parse_positions_raw(
             keyed.insert(key_id, pos);
             Ok(())
         })
-        .map_err(|()| anyhow!("invalid JSON in Arcus WS positions map"))??;
+        .map_err(|_| anyhow!("invalid JSON in Arcus WS positions map"))??;
         let list: Vec<ArcusWsPosition> = keyed.into_values().collect();
         let s = seq.or_else(|| list.iter().filter_map(|p| p.sequence_number).max());
         return Ok((list, s));

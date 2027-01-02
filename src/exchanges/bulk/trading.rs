@@ -8,7 +8,6 @@
 //! - Order ID: `SHA256(seqno (u32 LE) || bincode(TxOrderHashLimitOrder) || account (32B) || nonce (u64 LE))`
 
 #[cfg(test)]
-#[path = "bulk_trading_tests.rs"]
 mod tests;
 
 use super::{BulkFullAccount, fetch_full_account, parse_decimal_val};

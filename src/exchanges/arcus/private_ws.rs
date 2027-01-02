@@ -45,10 +45,7 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 
 /// Default proactive connection rollover age (`23h`, safely below Arcus's `24h` auto-close).
-///
-/// Defined here so the live private stream does not depend on `crate::transport`;
-/// `transport` re-exports it.
-pub const DEFAULT_MAX_CONNECTION_AGE: Duration = Duration::from_secs(82_800);
+pub use crate::transport::DEFAULT_MAX_CONNECTION_AGE;
 
 /// Encode an in-band WS `get` request for `orders` reconciliation (§2.2B).
 pub fn encode_ws_get_orders(

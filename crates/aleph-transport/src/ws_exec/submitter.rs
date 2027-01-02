@@ -16,12 +16,7 @@ impl<Op: Send + 'static> WsExecSubmitter<Op> {
         self.submit_tagged(op, trace, None).await
     }
 
-    pub(crate) async fn submit_tagged(
-        &self,
-        op: Op,
-        trace: [u64; 7],
-        tag: Option<String>,
-    ) -> Result<()> {
+    pub async fn submit_tagged(&self, op: Op, trace: [u64; 7], tag: Option<String>) -> Result<()> {
         let ticket = self.fence.ticket();
         let requested = Instant::now();
         let permit = self
@@ -44,7 +39,7 @@ impl<Op: Send + 'static> WsExecSubmitter<Op> {
         self.try_submit_tagged(op, trace, None)
     }
 
-    pub(crate) fn try_submit_tagged(
+    pub fn try_submit_tagged(
         &self,
         op: Op,
         trace: [u64; 7],

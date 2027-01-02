@@ -6,8 +6,8 @@
 
 use super::RequestShape;
 use crate::exchanges::ws_json_fast::{
-    FastObjectScan, JSON_WS, parse_cow_str, parse_u64, pick_fields, scan_top_level_fields,
-    starts_with_arr, starts_with_obj, visit_array_raw,
+    FastObjectScan, JSON_WS, JsonScanError, parse_cow_str, parse_u64, pick_fields,
+    scan_top_level_fields, starts_with_arr, starts_with_obj, visit_array_raw,
 };
 use crate::transport::{
     RejectEffect,
@@ -258,7 +258,7 @@ struct StatusesSummary<'a> {
     first_error: Option<Cow<'a, str>>,
 }
 
-fn summarize_statuses_array<'a>(raw: &'a str) -> Result<StatusesSummary<'a>, ()> {
+fn summarize_statuses_array<'a>(raw: &'a str) -> Result<StatusesSummary<'a>, JsonScanError> {
     let mut s = StatusesSummary {
         count: 0,
         first: None,

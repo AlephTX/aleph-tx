@@ -7,7 +7,7 @@
 //! IP 429 cooldown latching across both channels, and per-channel Stage 0..Stage 6
 //! microsecond latency telemetry.
 
-use crate::transport::{
+use crate::{
     DEFAULT_MAX_IN_FLIGHT, LatencyTrace, PriorityLane,
     http_rest::{RateLimitReason, RestOutcome},
     ws_exec::{
@@ -157,7 +157,7 @@ impl DualExecConfig {
             cooldown_deferred_capacity: 256,
             max_concurrent_http: 32,
             ws_evict_timeout: Duration::from_millis(50),
-            bridge_outbox_capacity: crate::transport::ws_exec::DEFAULT_EVENT_OUTBOX_CAPACITY,
+            bridge_outbox_capacity: crate::ws_exec::DEFAULT_EVENT_OUTBOX_CAPACITY,
         }
     }
 }
@@ -1065,7 +1065,7 @@ impl<Op: Send + Sync + 'static> DualExecutionTransport<Op> {
         self.submit_tagged(op, trace, None).await
     }
 
-    pub(crate) async fn submit_tagged(
+    pub async fn submit_tagged(
         &self,
         op: Op,
         mut trace: [u64; 7],
@@ -1448,7 +1448,7 @@ async fn run_ws_event_bridge<Op: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{
+    use crate::{
         http_rest::{HttpRestConfig, HttpRestTransport, read_and_classify_response},
         mock_ws_server::MockWsServer,
         ws_exec::{WsExecutionConfig, WsPostCodec, WsRpcReply},
@@ -2563,7 +2563,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unconfirmed_eviction_with_full_ws_queue_never_routes_cancel_to_http() {
-        use crate::transport::ws_exec::test_support::fake_driver;
+        use crate::ws_exec::test_support::fake_driver;
         let (mut driver, mut conns) = fake_driver();
         let gate = Arc::new(Semaphore::new(0));
         driver.write_gate = Some(Arc::clone(&gate));
@@ -2680,7 +2680,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stalled_dual_consumer_does_not_block_bridge_and_latches_overflow() {
-        use crate::transport::ws_exec::test_support::fake_driver;
+        use crate::ws_exec::test_support::fake_driver;
         let (driver, mut conns) = fake_driver();
         let mut ws_cfg = WsExecutionConfig::new("ws://fake");
         ws_cfg.auto_reconnect = false;
@@ -2776,7 +2776,7 @@ mod tests {
 
     #[tokio::test]
     async fn deferred_tagged_cancel_coalesced_before_http_emits_cancel_tag() {
-        let (driver, mut conns) = crate::transport::ws_exec::test_support::fake_driver();
+        let (driver, mut conns) = crate::ws_exec::test_support::fake_driver();
         let mut ws_cfg = WsExecutionConfig::new("ws://fake");
         ws_cfg.max_in_flight = 1;
         let (ws_exec, ws_rx) =

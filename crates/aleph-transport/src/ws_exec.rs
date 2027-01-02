@@ -22,13 +22,12 @@
 //! Per-connection request ids restart at 1, so ACK deadlines and zombies are cleared at every
 //! connection end; a deadline from an old connection can never expire a new post.
 
-use crate::transport::{
+use crate::{
     DEFAULT_MAX_CONNECTION_AGE, DEFAULT_MAX_IN_FLIGHT, LatencyTrace, PriorityLane,
     ReconnectBackoff, RejectEffect, http_rest::RateLimitReason, now_unix_ns,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use futures::{SinkExt, StreamExt};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -38,13 +37,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpStream,
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, MissedTickBehavior},
-};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config, tungstenite::Message,
 };
 
 /// Abstract WebSocket frame passed across [`WsFramingDriver`].
@@ -72,59 +67,8 @@ pub trait WsFramingDriver: Send + Sync {
     async fn connect(&self, url: &str) -> Result<Box<dyn WsFrameStream>>;
 }
 
-/// Default event-driven `tokio-tungstenite` driver (`rustls-tls-webpki-roots` + `TCP_NODELAY`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct TungsteniteDriver;
-
-struct TungsteniteStream {
-    inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
-}
-
-#[async_trait]
-impl WsFrameStream for TungsteniteStream {
-    async fn send_text(&mut self, text: String) -> Result<()> {
-        self.inner.send(Message::Text(text.into())).await?;
-        Ok(())
-    }
-
-    async fn send_ping(&mut self, payload: Vec<u8>) -> Result<()> {
-        self.inner.send(Message::Ping(payload.into())).await?;
-        Ok(())
-    }
-
-    async fn next_frame(&mut self) -> Result<Option<WsFrame>> {
-        match self.inner.next().await {
-            None => Ok(None),
-            Some(Ok(msg)) => match msg {
-                Message::Text(text) => Ok(Some(WsFrame::Text(text.as_str().to_owned()))),
-                Message::Binary(bin) => Ok(Some(WsFrame::Binary(bin.to_vec()))),
-                Message::Ping(p) => Ok(Some(WsFrame::Ping(p.to_vec()))),
-                Message::Pong(p) => Ok(Some(WsFrame::Pong(p.to_vec()))),
-                Message::Close(frame) => {
-                    Ok(Some(WsFrame::Close(frame.map(|f| f.reason.to_string()))))
-                }
-                Message::Frame(_) => Ok(Some(WsFrame::Pong(Vec::new()))),
-            },
-            Some(Err(err)) => Err(err.into()),
-        }
-    }
-
-    async fn close_gracefully(&mut self) -> Result<()> {
-        self.inner.close(None).await?;
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl WsFramingDriver for TungsteniteDriver {
-    async fn connect(&self, url: &str) -> Result<Box<dyn WsFrameStream>> {
-        // `disable_nagle = true` sets `TCP_NODELAY` on the underlying `TcpStream`.
-        let (stream, _) = connect_async_with_config(url, None, true)
-            .await
-            .with_context(|| format!("WS connect failed for {url}"))?;
-        Ok(Box::new(TungsteniteStream { inner: stream }))
-    }
-}
+mod driver;
+pub use driver::TungsteniteDriver;
 
 /// Venue-agnostic RPC reply classification returned by [`WsPostCodec::classify_response`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,7 +124,7 @@ pub enum PostOutcome {
 impl PostOutcome {
     /// Whether this outcome reflects an actual venue/gateway RPC response rather than
     /// a local transmission failure, timeout/disconnect uncertainty, or 5xx error.
-    pub(crate) fn has_venue_ack(&self) -> bool {
+    pub fn has_venue_ack(&self) -> bool {
         matches!(
             self,
             Self::Confirmed200 { .. }
@@ -1521,119 +1465,8 @@ where
     }
 }
 
-/// In-memory [`WsFramingDriver`] for deterministic tests (works with paused Tokio time).
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::{WsFrame, WsFrameStream, WsFramingDriver};
-    use anyhow::{Result, anyhow};
-    use async_trait::async_trait;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    use tokio::sync::{Semaphore, mpsc};
-
-    /// Server half of one fake connection.
-    pub(crate) struct ServerConn {
-        pub(crate) rx: mpsc::UnboundedReceiver<String>,
-        pub(crate) tx: mpsc::UnboundedSender<WsFrame>,
-    }
-
-    impl ServerConn {
-        pub(crate) async fn recv(&mut self) -> String {
-            self.rx.recv().await.expect("client closed")
-        }
-
-        pub(crate) fn reply(&self, text: impl Into<String>) {
-            let _ = self.tx.send(WsFrame::Text(text.into()));
-        }
-    }
-
-    pub(crate) struct FakeDriver {
-        conns_tx: mpsc::UnboundedSender<ServerConn>,
-        /// Number of upcoming connect attempts that fail.
-        pub(crate) fail_connects: Arc<AtomicUsize>,
-        /// When set, every write waits for one permit after the frame reached the server.
-        pub(crate) write_gate: Option<Arc<Semaphore>>,
-        /// When set, every ping waits for one permit before completing.
-        pub(crate) ping_gate: Option<Arc<Semaphore>>,
-    }
-
-    pub(crate) fn fake_driver() -> (FakeDriver, mpsc::UnboundedReceiver<ServerConn>) {
-        let (conns_tx, conns_rx) = mpsc::unbounded_channel();
-        (
-            FakeDriver {
-                conns_tx,
-                fail_connects: Arc::new(AtomicUsize::new(0)),
-                write_gate: None,
-                ping_gate: None,
-            },
-            conns_rx,
-        )
-    }
-
-    struct FakeStream {
-        to_server: mpsc::UnboundedSender<String>,
-        from_server: mpsc::UnboundedReceiver<WsFrame>,
-        write_gate: Option<Arc<Semaphore>>,
-        ping_gate: Option<Arc<Semaphore>>,
-    }
-
-    #[async_trait]
-    impl WsFrameStream for FakeStream {
-        async fn send_text(&mut self, text: String) -> Result<()> {
-            self.to_server
-                .send(text)
-                .map_err(|_| anyhow!("server gone"))?;
-            if let Some(gate) = &self.write_gate {
-                gate.acquire()
-                    .await
-                    .map_err(|_| anyhow!("gate closed"))?
-                    .forget();
-            }
-            Ok(())
-        }
-
-        async fn send_ping(&mut self, _payload: Vec<u8>) -> Result<()> {
-            if let Some(gate) = &self.ping_gate {
-                gate.acquire()
-                    .await
-                    .map_err(|_| anyhow!("gate closed"))?
-                    .forget();
-            }
-            Ok(())
-        }
-
-        async fn next_frame(&mut self) -> Result<Option<WsFrame>> {
-            Ok(self.from_server.recv().await)
-        }
-
-        async fn close_gracefully(&mut self) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    #[async_trait]
-    impl WsFramingDriver for FakeDriver {
-        async fn connect(&self, _url: &str) -> Result<Box<dyn WsFrameStream>> {
-            if self.fail_connects.load(Ordering::SeqCst) > 0 {
-                self.fail_connects.fetch_sub(1, Ordering::SeqCst);
-                return Err(anyhow!("synthetic connect failure"));
-            }
-            let (to_server, rx) = mpsc::unbounded_channel();
-            let (tx, from_server) = mpsc::unbounded_channel();
-            self.conns_tx
-                .send(ServerConn { rx, tx })
-                .map_err(|_| anyhow!("test dropped"))?;
-            Ok(Box::new(FakeStream {
-                to_server,
-                from_server,
-                write_gate: self.write_gate.clone(),
-                ping_gate: self.ping_gate.clone(),
-            }))
-        }
-    }
-}
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -1982,5 +1815,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "ws_exec_tests.rs"]
 mod extra_tests;

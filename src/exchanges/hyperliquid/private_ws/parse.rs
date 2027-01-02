@@ -109,7 +109,7 @@ pub(super) fn parse_order_updates_raw(
         Ok((top_snapshot.unwrap_or(false), parsed))
     } else if starts_with_obj(data) {
         let [data_snap, raw_orders] = pick_fields(data, ["isSnapshot", "orders"])
-            .map_err(|()| anyhow!("invalid orderUpdates object"))?;
+            .map_err(|_| anyhow!("invalid orderUpdates object"))?;
         let raw_orders =
             raw_orders.ok_or_else(|| anyhow!("missing orders in orderUpdates object"))?;
         let parsed: Vec<LocatedOrder> =

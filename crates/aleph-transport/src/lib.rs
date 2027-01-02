@@ -8,8 +8,9 @@
 pub mod dual_exec;
 pub mod http_rest;
 pub mod ws_exec;
+pub mod ws_json_fast;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod mock_ws_server;
 
 /// Fixed 7-stage nanosecond timestamp trace carried inline without heap allocation.
@@ -68,7 +69,7 @@ pub enum PriorityLane {
 }
 
 /// Default proactive connection rollover age (`23h`, safely below Arcus's `24h` auto-close).
-pub use crate::exchanges::arcus::private_ws::DEFAULT_MAX_CONNECTION_AGE;
+pub const DEFAULT_MAX_CONNECTION_AGE: std::time::Duration = std::time::Duration::from_secs(82_800);
 
 /// Default maximum concurrent unacknowledged `post` requests per Arcus WS connection.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 50;

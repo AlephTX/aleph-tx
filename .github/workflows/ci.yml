@@ -45,13 +45,17 @@ jobs:
         run: make test
       - name: Check default-feature workspace compilation (with dev-dependencies unified)
         run: cargo check --workspace --locked --tests
-      - name: Verify lean zero-Lighter build omits aleph-lighter-ffi across all targets
+      - name: Verify lean zero-Lighter build and test-support isolation across workspace
         run: |
           if cargo tree --locked --no-default-features -e normal | grep -Fq 'aleph-lighter-ffi'; then
             echo "ERROR: --no-default-features unexpectedly depends on aleph-lighter-ffi" >&2
             exit 1
           fi
-          cargo check --locked --no-default-features --all-targets
+          if cargo tree --workspace --locked -e normal -f "{p} {f}" | grep -Fq 'test-support'; then
+            echo "ERROR: normal workspace dependency graph unexpectedly enables test-support" >&2
+            exit 1
+          fi
+          cargo check --workspace --locked --no-default-features --all-targets
 
   verify-miri-and-python:
     runs-on: ubuntu-latest
