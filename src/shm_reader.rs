@@ -4,6 +4,18 @@ pub use aleph_shm::{
     Align64, FEEDER_RECEIPT_NS_OFFSET, NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12, ShmBboMessage,
 };
 
+pub const EXCH_HYPERLIQUID: u8 = 1;
+pub const EXCH_LIGHTER: u8 = 2;
+pub const EXCH_EDGEX: u8 = 3;
+pub const EXCH_01: u8 = 4;
+pub const EXCH_BACKPACK: u8 = 5;
+pub const EXCH_BINANCE: u8 = 6;
+pub const EXCH_ARCUS: u8 = 7;
+pub const EXCH_LIGHTER_ROBINHOOD: u8 = 8;
+pub const EXCH_ENTROPY: u8 = 9;
+pub const EXCH_TRADEXYZ: u8 = 10;
+pub const EXCH_EXTENDED: u8 = 11;
+
 #[repr(transparent)]
 pub struct ShmReader(aleph_shm::ShmReader);
 

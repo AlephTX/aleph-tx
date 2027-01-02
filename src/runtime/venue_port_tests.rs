@@ -346,9 +346,10 @@ fn arcus_direct_lookup_requires_matching_terminal_evidence() {
 
 #[test]
 fn hl_and_bulk_classify_resting_and_contradictory_fills_as_uncertain() {
-    use super::live::{
-        classify_bulk_order_receipt, classify_hl_exec_status, parse_hl_market_position,
-    };
+    #[cfg(feature = "venue-bulk")]
+    use super::live::classify_bulk_order_receipt;
+    use super::live::{classify_hl_exec_status, parse_hl_market_position};
+    #[cfg(feature = "venue-bulk")]
     use crate::exchanges::bulk::{BulkOrderReceipt, BulkOrderStatus};
     use crate::exchanges::hyperliquid::{AssetPosition, ExecutionStatus as HlExecStatus, Position};
 
@@ -396,49 +397,52 @@ fn hl_and_bulk_classify_resting_and_contradictory_fills_as_uncertain() {
     assert_eq!(hl_partial.status, VenueOrderStatus::PartialFill);
     assert_eq!(hl_partial.filled_qty, half);
 
-    assert_eq!(
-        classify_bulk_order_receipt(
+    #[cfg(feature = "venue-bulk")]
+    {
+        assert_eq!(
+            classify_bulk_order_receipt(
+                "c2",
+                expected,
+                BulkOrderReceipt {
+                    order_id: Some("b1".into()),
+                    status: BulkOrderStatus::Resting,
+                    filled_qty: Decimal::ZERO,
+                    avg_price: None,
+                    reason: None,
+                }
+            )
+            .status,
+            VenueOrderStatus::UncertainTimeout
+        );
+        assert_eq!(
+            classify_bulk_order_receipt(
+                "c2",
+                expected,
+                BulkOrderReceipt {
+                    order_id: Some("b2".into()),
+                    status: BulkOrderStatus::Filled,
+                    filled_qty: Decimal::ZERO,
+                    avg_price: None,
+                    reason: None,
+                }
+            )
+            .status,
+            VenueOrderStatus::UncertainTimeout
+        );
+        let bulk_partial = classify_bulk_order_receipt(
             "c2",
             expected,
             BulkOrderReceipt {
-                order_id: Some("b1".into()),
-                status: BulkOrderStatus::Resting,
-                filled_qty: Decimal::ZERO,
-                avg_price: None,
-                reason: None,
-            }
-        )
-        .status,
-        VenueOrderStatus::UncertainTimeout
-    );
-    assert_eq!(
-        classify_bulk_order_receipt(
-            "c2",
-            expected,
-            BulkOrderReceipt {
-                order_id: Some("b2".into()),
+                order_id: Some("b3".into()),
                 status: BulkOrderStatus::Filled,
-                filled_qty: Decimal::ZERO,
-                avg_price: None,
+                filled_qty: half,
+                avg_price: Some(Decimal::new(101, 0)),
                 reason: None,
-            }
-        )
-        .status,
-        VenueOrderStatus::UncertainTimeout
-    );
-    let bulk_partial = classify_bulk_order_receipt(
-        "c2",
-        expected,
-        BulkOrderReceipt {
-            order_id: Some("b3".into()),
-            status: BulkOrderStatus::Filled,
-            filled_qty: half,
-            avg_price: Some(Decimal::new(101, 0)),
-            reason: None,
-        },
-    );
-    assert_eq!(bulk_partial.status, VenueOrderStatus::PartialFill);
-    assert_eq!(bulk_partial.filled_qty, half);
+            },
+        );
+        assert_eq!(bulk_partial.status, VenueOrderStatus::PartialFill);
+        assert_eq!(bulk_partial.filled_qty, half);
+    }
 
     let mk_pos = |coin: &str, szi: &str| AssetPosition {
         position: Position {

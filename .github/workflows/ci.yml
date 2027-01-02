@@ -58,6 +58,7 @@ jobs:
           cargo check -p aleph-transport --locked --lib
           cargo check --workspace --locked --no-default-features --lib --bins
           cargo check --workspace --locked --no-default-features --all-targets
+          cargo nextest run --locked --no-default-features --bin pair_basis --test dst_chaos_sim
 
   verify-miri-and-python:
     runs-on: ubuntu-latest
@@ -115,6 +116,11 @@ jobs:
           echo "$out" | grep -q "Usage: lighter_inventory_mm"
       - name: Verify pair_basis --help exits 0 (lean_pair_basis install smoke)
         run: LD_LIBRARY_PATH="$PWD/src/native" target/release/pair_basis --help >/dev/null
+      - name: Build lean zero-Lighter pair_basis and verify offline canary portfolio
+        run: |
+          ALEPH_BUILD_GIT_COMMIT=ci-lean make build-release-lean
+          target/release/pair_basis --help >/dev/null
+          target/release/pair_basis --portfolio-check config.pair_basis.canary_zero_lighter.example.toml >/dev/null
 
   verify:
     if: ${{ always() }}

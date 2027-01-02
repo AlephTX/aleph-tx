@@ -318,26 +318,31 @@ fn default_matrix_catalog() -> Vec<(String, VenueMarketSpec, VenueMarketSpec)> {
             spec(VenueKind::TradeXyz, "xyz:AAPL", "equity", 0.30, 0.90, 0),
             spec(VenueKind::Entropy, "io:AAPL", "equity", 0.30, 0.90, 0),
         ),
+        #[cfg(feature = "venue-bulk")]
         (
             "bulk_hl_btc".into(),
             spec(VenueKind::Bulk, "BTC-USD", "crypto", 0.0, 3.50, 0),
             spec(VenueKind::Hyperliquid, "BTC", "crypto", 1.50, 4.50, 0),
         ),
+        #[cfg(feature = "venue-bulk")]
         (
             "bulk_hl_eth".into(),
             spec(VenueKind::Bulk, "ETH-USD", "crypto", 0.0, 3.50, 0),
             spec(VenueKind::Hyperliquid, "ETH", "crypto", 1.50, 4.50, 0),
         ),
+        #[cfg(feature = "venue-bulk")]
         (
             "bulk_hl_sol".into(),
             spec(VenueKind::Bulk, "SOL-USD", "crypto", 0.0, 3.50, 0),
             spec(VenueKind::Hyperliquid, "SOL", "crypto", 1.50, 4.50, 0),
         ),
+        #[cfg(feature = "venue-bulk")]
         (
             "bulk_xyz_nvda".into(),
             spec(VenueKind::Bulk, "NVDA-USD", "equity", 0.0, 3.50, 0),
             spec(VenueKind::TradeXyz, "xyz:NVDA", "equity", 0.30, 0.90, 0),
         ),
+        #[cfg(feature = "venue-bulk")]
         (
             "bulk_xyz_mu".into(),
             spec(VenueKind::Bulk, "MU-USD", "equity", 0.0, 3.50, 0),
@@ -348,6 +353,7 @@ fn default_matrix_catalog() -> Vec<(String, VenueMarketSpec, VenueMarketSpec)> {
             spec(VenueKind::Arcus, "BTC-USD", "crypto", 1.50, 4.50, 0),
             spec(VenueKind::Hyperliquid, "BTC", "crypto", 1.50, 4.50, 0),
         ),
+        #[cfg(feature = "venue-lighter")]
         (
             "xyz_lighter_nvda".into(),
             spec(VenueKind::TradeXyz, "xyz:NVDA", "equity", 0.30, 0.90, 0),
@@ -456,6 +462,24 @@ fn should_start_e4_producer(cmd: Option<&std::ffi::OsStr>) -> bool {
     cmd.is_some_and(|c| c != "--help" && c != "-h" && c != "--portfolio-check" && c != "--check")
 }
 
+fn ensure_compiled_live_venue(pair_id: &str, leg: &str, venue: VenueKind) -> Result<()> {
+    match venue {
+        VenueKind::Lighter if !cfg!(feature = "venue-lighter") => bail!(
+            "pair '{pair_id}' {leg} venue is lighter, which is not compiled into this binary (rebuild with --features venue-lighter)"
+        ),
+        VenueKind::Bulk if !cfg!(feature = "venue-bulk") => bail!(
+            "pair '{pair_id}' {leg} venue is bulk, which is not compiled into this binary (rebuild with --features venue-bulk)"
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn ensure_compiled_venues_for_pair(cfg: &PairBasisConfig) -> Result<()> {
+    ensure_compiled_live_venue(&cfg.pair_id, "primary", cfg.primary.venue)?;
+    ensure_compiled_live_venue(&cfg.pair_id, "hedge", cfg.hedge.venue)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let first_arg = std::env::args_os().nth(1);
     if is_help_flag(first_arg.as_deref()) {
@@ -508,6 +532,7 @@ async fn run_cli() -> Result<()> {
             let path = args.get(2).context("missing config path")?;
             let cfg = load_config(path)?;
             let audit = cfg.validate()?;
+            ensure_compiled_venues_for_pair(&cfg)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -589,6 +614,9 @@ async fn run_cli() -> Result<()> {
                 None
             };
             let expanded = cfg.expand_and_validate()?;
+            for (c, _) in &expanded {
+                ensure_compiled_venues_for_pair(c)?;
+            }
             let pairs: Vec<_> = expanded
                 .into_iter()
                 .map(|(c, a)| {

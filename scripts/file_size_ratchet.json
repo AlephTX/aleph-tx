@@ -36,7 +36,7 @@
     "src/runtime/pair_basis_portfolio_telemetry.rs": 5,
     "src/runtime/pair_basis_recovery.rs": 1,
     "src/runtime/runners/arcus_lighter/shadow.rs": 1,
-    "src/runtime/runners/entropy_lighter/ws_state.rs": 2,
+    "src/runtime/runners/entropy_lighter/ws_state.rs": 1,
     "src/runtime/runners/lighter_queue/live.rs": 4,
     "src/runtime/runners/lighter_queue/oms.rs": 3,
     "src/runtime/runners/lighter_queue/tests_recovery.rs": 2,

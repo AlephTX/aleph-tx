@@ -23,6 +23,7 @@ pub(crate) fn mentions_http_status(message: &str, code: &str) -> bool {
 }
 
 /// Accept an explicit `<label>=<code>` or `<label> <code>` pair inside an error message.
+#[cfg(feature = "legacy-routes")]
 pub(crate) fn mentions_labeled_code(message: &str, label: &str, code: &str) -> bool {
     let mut code_expected = false;
     for word in message.split_ascii_whitespace() {

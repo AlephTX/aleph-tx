@@ -6,11 +6,13 @@
 //! duplicate keys and multi-slot collisions on a single allocation key, and (in Replay) requires
 //! an exact 1-to-1 bijection between `risk_cap_plan` symbols and manifest entries.
 
+#[cfg(feature = "legacy-routes")]
 use crate::strategy::basis_core::BasisCoreConfig;
 use crate::strategy::portfolio_risk::{
     BasisPortfolioCapPlan, BasisPortfolioCapRequest, allocate_basis_portfolio_caps,
 };
 use anyhow::{Result, ensure};
+#[cfg(feature = "legacy-routes")]
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -133,6 +135,7 @@ pub(crate) fn resolve_risk_cap_allocations(
 
 /// Tighten-only clamp of per-symbol notional and clip ceilings matching Live
 /// `PairPortfolioConfig::expand_and_validate` identically.
+#[cfg(feature = "legacy-routes")]
 pub(crate) fn clamp_basis_core_caps(
     core: &mut BasisCoreConfig,
     max_notional_usd: f64,
@@ -146,6 +149,7 @@ pub(crate) fn clamp_basis_core_caps(
 
 /// Audit summary of how strongly a resolved `risk_cap_plan` tightened static per-symbol caps
 /// (`Milestone 29B`).
+#[cfg(feature = "legacy-routes")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskCapBindingSummary {
@@ -161,6 +165,7 @@ pub struct RiskCapBindingSummary {
 /// Compare pre-clamp and post-clamp [`BasisCoreConfig`] slices to summarize active cap binding
 /// across all four clamped fields (`max_notional_usd`, `max_total_notional_usd`, `clip_usd`,
 /// `max_order_usd`), failing closed on non-finite, negative, or cap-relaxing (`post > pre`) inputs.
+#[cfg(feature = "legacy-routes")]
 pub(crate) fn summarize_risk_cap_binding(
     pre: &[BasisCoreConfig],
     post: &[BasisCoreConfig],

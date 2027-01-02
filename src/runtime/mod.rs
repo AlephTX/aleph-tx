@@ -1,18 +1,28 @@
 //! Shared runtime application harness, live venue gateway, and runner modules.
 
+#[cfg(feature = "legacy-routes")]
 pub mod account_guard;
 pub mod account_locks;
 pub mod app_harness;
+#[cfg(feature = "legacy-routes")]
 pub mod arcus_gateway;
+#[cfg(feature = "legacy-routes")]
 pub mod clock_guard;
+pub(crate) mod hl_private_ws;
+#[cfg(feature = "legacy-routes")]
 pub mod live_dispatch;
+#[cfg(feature = "legacy-routes")]
 pub mod live_gateway;
+#[cfg(feature = "legacy-routes")]
 pub mod own_order_book;
 pub(crate) mod pair_basis_locks;
 pub mod pair_basis_portfolio;
 pub mod pair_basis_runner;
 pub mod panic_guard;
+pub(crate) mod pegs;
+#[cfg(feature = "legacy-routes")]
 pub mod reconcile_lag;
+#[cfg(feature = "legacy-routes")]
 pub mod runners;
 pub mod venue_port;
 

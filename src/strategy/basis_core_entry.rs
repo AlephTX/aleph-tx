@@ -441,6 +441,7 @@ impl BasisLegConstraints {
     /// quantization, protective upper-bound pricing, and venue minimum checks.
     /// Never upsizes above `current_qty`; returns `None` (fail-closed) when `external_cap_usd`
     /// is non-finite/non-positive or the resulting lot fails dust or venue minimum constraints.
+    #[cfg(feature = "legacy-routes")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn downsize_paired_entry_qty(
         &self,

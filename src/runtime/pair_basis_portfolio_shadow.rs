@@ -12,7 +12,7 @@ use super::{
     build_hybrid_book_ports, sanitize_id,
 };
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
-use crate::runtime::runners::arcus_xyz::pegs;
+use crate::runtime::pegs;
 use crate::runtime::venue_port::VenuePort;
 #[cfg(test)]
 use crate::strategy::pair_basis::PairBasisMetrics;

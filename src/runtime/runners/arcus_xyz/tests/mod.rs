@@ -1,6 +1,7 @@
 mod cli;
 mod gates;
 mod gates_wave2;
+mod pegs_integration;
 mod risk;
 pub(super) mod seq;
 mod shadow;

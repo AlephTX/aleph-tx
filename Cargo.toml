@@ -64,9 +64,11 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["venue-lighter"]
-venue-lighter = ["dep:aleph-lighter-ffi"]
-research-replay = ["tokio/test-util"]
+default = ["venue-lighter", "venue-bulk", "legacy-routes"]
+venue-lighter = ["dep:aleph-lighter-ffi", "reqwest/multipart"]
+venue-bulk = []
+legacy-routes = ["venue-lighter", "dep:num-bigint", "dep:num-traits"]
+research-replay = ["legacy-routes", "tokio/test-util"]
 
 [dependencies]
 aleph-abi.workspace = true
@@ -92,10 +94,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", features = ["serde"] }
 parking_lot.workspace = true
 hex.workspace = true
-reqwest = { workspace = true, features = ["json", "multipart", "query"] }
+reqwest = { workspace = true, features = ["json", "query"] }
 sha3 = "0.12"
-num-bigint = "0.5"
-num-traits = "0.2"
+num-bigint = { version = "0.5", optional = true }
+num-traits = { version = "0.2", optional = true }
 ed25519-dalek = "3"
 futures.workspace = true
 tokio-tungstenite.workspace = true
@@ -108,7 +110,47 @@ aleph-transport = { workspace = true, features = ["test-support"] }
 # Paused clock for deterministic async timing tests.
 tokio = { workspace = true, features = ["full", "test-util"] }
 
-# Auto-discovery covers default binaries/examples; offline replay tools stay feature-gated.
+# Auto-discovery covers lean binaries (`pair_basis`, `shm_abi_check`); legacy and replay targets stay feature-gated.
+[[bin]]
+name = "arcus_lighter_basis"
+path = "src/bin/arcus_lighter_basis.rs"
+required-features = ["legacy-routes"]
+
+[[bin]]
+name = "arcus_rh_turnover"
+path = "src/bin/arcus_rh_turnover.rs"
+required-features = ["legacy-routes"]
+
+[[bin]]
+name = "arcus_xyz_basis"
+path = "src/bin/arcus_xyz_basis.rs"
+required-features = ["legacy-routes"]
+
+[[bin]]
+name = "cross_venue"
+path = "src/bin/cross_venue.rs"
+required-features = ["legacy-routes", "venue-bulk"]
+
+[[bin]]
+name = "entropy_lighter_basis"
+path = "src/bin/entropy_lighter_basis.rs"
+required-features = ["legacy-routes"]
+
+[[bin]]
+name = "lighter_inventory_mm"
+path = "src/bin/lighter_inventory_mm.rs"
+required-features = ["legacy-routes"]
+
+[[bin]]
+name = "lighter_queue_mm"
+path = "src/bin/lighter_queue_mm.rs"
+required-features = ["legacy-routes"]
+
+[[bin]]
+name = "track01_track02_shadow"
+path = "src/bin/track01_track02_shadow.rs"
+required-features = ["legacy-routes"]
+
 [[bin]]
 name = "maker_replay"
 path = "src/bin/maker_replay.rs"
@@ -123,6 +165,11 @@ required-features = ["research-replay"]
 name = "wp2_exposure"
 path = "examples/wp2_exposure.rs"
 required-features = ["research-replay"]
+
+[[test]]
+name = "zero_alloc_hotpath"
+path = "tests/zero_alloc_hotpath.rs"
+required-features = ["legacy-routes"]
 
 [profile.dev]
 debug = "line-tables-only"

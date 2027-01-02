@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
 use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
+#[cfg(feature = "legacy-routes")]
 use crate::strategy::track02_allocator::passive_leg1_net_edge_bps;
 use std::str::FromStr;
 
@@ -756,6 +757,7 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
     assert!((c.open_notional_usd() - 0.20 * 101.01).abs() < 1e-6);
 }
 
+#[cfg(feature = "legacy-routes")]
 #[test]
 fn s2_p2_2_sell_side_passive_price_matches_net_edge_denominator_at_zero_cancel_floor() {
     let first = mk_book(1_797_300_000_000, "99.90", "100.20");

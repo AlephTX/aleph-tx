@@ -393,6 +393,7 @@ impl BasisCoreEngine {
 }
 
 #[cfg(test)]
+#[cfg(feature = "legacy-routes")]
 mod tests {
     use super::super::wp1_shared_fixtures::shared_basis_core_config;
     use super::super::{

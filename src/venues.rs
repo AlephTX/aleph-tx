@@ -4,6 +4,7 @@ mod aliases;
 pub mod lifecycle;
 use aliases::canonical_venue_id;
 
+#[cfg(feature = "legacy-routes")]
 use crate::strategy::cross_venue::{QuoteKind, VenueSnapshot};
 use crate::strategy::tail_risk::{
     StablecoinPegSample, TailRiskAction, TailRiskConfig, VenueMarginSnapshot, evaluate_tail_risk,
@@ -918,6 +919,7 @@ impl VenueRegistry {
         self.0.values()
     }
 
+    #[cfg(feature = "legacy-routes")]
     pub fn validate_snapshot(&self, snapshot: &VenueSnapshot) -> Result<&Venue> {
         let venue = self.get(&snapshot.venue)?;
         ensure!(
@@ -1384,6 +1386,7 @@ pub fn lookup_venue_transport_profile(venue_id: &str) -> Option<VenueTransportPr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "legacy-routes")]
     use crate::strategy::cross_venue::tests::market;
 
     #[test]
@@ -1399,6 +1402,7 @@ mod tests {
         assert!(registry.register_hip3("lighter", "io").is_err());
     }
 
+    #[cfg(feature = "legacy-routes")]
     #[test]
     fn readonly_and_liquidity_domain_cannot_be_overridden_by_replay() {
         let registry = VenueRegistry::default();

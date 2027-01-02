@@ -234,6 +234,7 @@ impl SlidingWindowCounter {
         }
     }
 
+    #[cfg(feature = "legacy-routes")]
     fn record_observed(&mut self, at: u64, now: u64, window_ms: u64, weight: u32) {
         if weight > 0 && at.saturating_add(window_ms) > now {
             let index = self.events.partition_point(|&(ts, _)| ts <= at);
@@ -1241,6 +1242,7 @@ impl VenueOrderBudget {
     }
 
     /// Record a simulation dispatch whose existence was confirmed after its send time.
+    #[cfg(feature = "legacy-routes")]
     pub(crate) fn record_observed_replay_dispatch(&mut self, at: u64, observed: u64, weight: u32) {
         assert!(self.shared.is_none() && at <= observed);
         let now = self.clamp_and_prune(observed);
@@ -1326,13 +1328,11 @@ impl VenueOrderBudget {
     }
 
     pub fn is_halted(&self) -> bool {
-        if self.halted {
-            return true;
-        }
-        if let Some(shared) = &self.shared {
-            return shared.is_halted().unwrap_or(true);
-        }
-        false
+        self.halted
+            || self
+                .shared
+                .as_ref()
+                .is_some_and(|s| s.is_halted().unwrap_or(true))
     }
 
     pub fn used_weight(&mut self, now_ms: u64) -> u32 {
@@ -1349,6 +1349,7 @@ impl VenueOrderBudget {
 mod rate_limit;
 pub(crate) mod rest_load;
 pub use rate_limit::looks_like_rate_limit_error;
+#[cfg(feature = "legacy-routes")]
 pub(crate) use rate_limit::{mentions_http_status, mentions_labeled_code};
 pub use rest_load::start_e4_producer;
 
@@ -1936,6 +1937,7 @@ impl LighterStandardBudget {
         self.rest_window.record(now, weight);
     }
 
+    #[cfg(feature = "legacy-routes")]
     pub(crate) fn record_observed_replay_dispatch(&mut self, at: u64, observed: u64, weight: u32) {
         assert!(self.shared.is_none() && at <= observed);
         let now = self.clamp_and_prune(observed);
@@ -2240,13 +2242,11 @@ impl LighterStandardBudget {
     }
 
     pub fn is_halted(&self) -> bool {
-        if self.halted {
-            return true;
-        }
-        if let Some(shared) = &self.shared {
-            return shared.is_halted().unwrap_or(true);
-        }
-        false
+        self.halted
+            || self
+                .shared
+                .as_ref()
+                .is_some_and(|s| s.is_halted().unwrap_or(true))
     }
 }
 

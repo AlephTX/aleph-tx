@@ -11,9 +11,11 @@ use crate::exchanges::arcus::{ArcusInfo, Market as ArcusMarket};
 use crate::exchanges::hyperliquid::{HlAssetContextMeta, HyperliquidInfo, PerpMarket as HlMarket};
 use crate::strategy::venue_guards::ReferenceOracleSample;
 use aleph_domain::{Clock, SystemClock};
+#[cfg(feature = "venue-lighter")]
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+#[cfg(feature = "venue-lighter")]
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
@@ -389,6 +391,7 @@ pub(crate) fn build_arcus_meta_map(
     out
 }
 
+#[cfg(feature = "venue-lighter")]
 #[derive(Debug, Deserialize)]
 struct LighterFundingResp {
     #[serde(default)]
@@ -397,6 +400,7 @@ struct LighterFundingResp {
     funding_rates: Vec<LighterFundingRow>,
 }
 
+#[cfg(feature = "venue-lighter")]
 #[derive(Debug, Deserialize)]
 struct LighterFundingRow {
     #[serde(default)]
@@ -407,6 +411,7 @@ struct LighterFundingRow {
 
 /// Fetch and parse Lighter public `GET /api/v1/funding-rates` (8h decimal -> 1h bps).
 /// Duplicate `market_id` entries fail closed (omitted). Oracle remains `None`.
+#[cfg(feature = "venue-lighter")]
 pub(crate) async fn fetch_lighter_funding_map(
     http: &reqwest::Client,
     base_url: &str,
@@ -620,6 +625,7 @@ pub(crate) fn arcus_meta_handle(
 }
 
 /// Initialize, optionally seed, and start the deduplicated background Lighter funding-rate poller.
+#[cfg(feature = "venue-lighter")]
 pub(crate) fn lighter_meta_handle(
     http: &reqwest::Client,
     base_url: &str,

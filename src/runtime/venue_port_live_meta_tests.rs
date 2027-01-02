@@ -1,10 +1,12 @@
 use super::super::hl::HyperliquidLivePort;
+#[cfg(feature = "venue-lighter")]
 use super::super::lighter::LighterLivePort;
 use super::super::verification::tests::mock_exchange;
 use super::*;
 use crate::exchanges::hyperliquid::{HyperliquidInfo, Network as HlNetwork};
 use crate::runtime::venue_port::{VenueMarketSpec, VenuePort};
 use serde_json::json;
+#[cfg(feature = "venue-lighter")]
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -207,6 +209,7 @@ async fn hl_connect_seeds_nonblocking_funding_and_oracle_with_zero_hotpath_io() 
     assert_eq!(calls.load(Ordering::SeqCst), calls_after_connect);
 }
 
+#[cfg(feature = "venue-lighter")]
 #[tokio::test]
 async fn lighter_funding_rates_parser_converts_8h_to_hourly_filters_venue_and_drops_dupes() {
     let url = mock_exchange(|path, _| match path {
@@ -331,50 +334,53 @@ async fn hl_asset_contexts_omits_perp_dexs_and_lighter_connect_seeds_custom_url(
 
     // LighterLivePort::connect with custom LIGHTER_API_URL seeds funding synchronously AND
     // registers a live background poller (no longer disabled when base_url != default_url).
-    let lighter_url = mock_exchange(|path, _| match path {
-        "/api/v1/funding-rates" => json!({
-            "code": 200,
-            "funding_rates": [{"exchange": "lighter", "market_id": 11, "rate": "0.0008"}]
-        }),
-        _ => json!({"code": 200}),
-    })
-    .await;
-    let spec: VenueMarketSpec = serde_json::from_value(json!({
-        "venue": "lighter",
-        "market": "11",
-        "maker_fee_bps": 0.0,
-        "taker_fee_bps": 0.0
-    }))
-    .unwrap();
-    let mut env = BTreeMap::new();
-    env.insert("LIGHTER_API_URL".to_owned(), lighter_url.clone());
-    env.insert("LIGHTER_ACCOUNT_INDEX".to_owned(), "42".to_owned());
-    let port = LighterLivePort::connect(spec, &env, None, 250, false)
-        .await
-        .unwrap();
-    let now_ms = SystemClock.now_unix_ms();
-    let f = port
-        .try_read_funding_sample(now_ms)
-        .expect("Lighter connect must synchronously seed funding on custom URL");
-    assert!((f.rate_bps_per_period - 1.0).abs() < 1e-9);
-    let key = ("lighter", lighter_url, "core".to_owned());
-    let poller_alive = META_REGISTRY
-        .get()
-        .and_then(|reg| reg.lock().ok())
-        .and_then(|g| {
-            g.get(&key)
-                .and_then(|e| e.poller.as_ref().map(|h| !h.is_finished()))
-        })
-        .unwrap_or(false);
-    assert!(
-        poller_alive,
-        "custom LIGHTER_API_URL must still spawn poller"
-    );
-    if let Some(reg) = META_REGISTRY.get()
-        && let Ok(mut g) = reg.lock()
-        && let Some(entry) = g.remove(&key)
-        && let Some(h) = entry.poller
+    #[cfg(feature = "venue-lighter")]
     {
-        h.abort();
+        let lighter_url = mock_exchange(|path, _| match path {
+            "/api/v1/funding-rates" => json!({
+                "code": 200,
+                "funding_rates": [{"exchange": "lighter", "market_id": 11, "rate": "0.0008"}]
+            }),
+            _ => json!({"code": 200}),
+        })
+        .await;
+        let spec: VenueMarketSpec = serde_json::from_value(json!({
+            "venue": "lighter",
+            "market": "11",
+            "maker_fee_bps": 0.0,
+            "taker_fee_bps": 0.0
+        }))
+        .unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("LIGHTER_API_URL".to_owned(), lighter_url.clone());
+        env.insert("LIGHTER_ACCOUNT_INDEX".to_owned(), "42".to_owned());
+        let port = LighterLivePort::connect(spec, &env, None, 250, false)
+            .await
+            .unwrap();
+        let now_ms = SystemClock.now_unix_ms();
+        let f = port
+            .try_read_funding_sample(now_ms)
+            .expect("Lighter connect must synchronously seed funding on custom URL");
+        assert!((f.rate_bps_per_period - 1.0).abs() < 1e-9);
+        let key = ("lighter", lighter_url, "core".to_owned());
+        let poller_alive = META_REGISTRY
+            .get()
+            .and_then(|reg| reg.lock().ok())
+            .and_then(|g| {
+                g.get(&key)
+                    .and_then(|e| e.poller.as_ref().map(|h| !h.is_finished()))
+            })
+            .unwrap_or(false);
+        assert!(
+            poller_alive,
+            "custom LIGHTER_API_URL must still spawn poller"
+        );
+        if let Some(reg) = META_REGISTRY.get()
+            && let Ok(mut g) = reg.lock()
+            && let Some(entry) = g.remove(&key)
+            && let Some(h) = entry.poller
+        {
+            h.abort();
+        }
     }
 }

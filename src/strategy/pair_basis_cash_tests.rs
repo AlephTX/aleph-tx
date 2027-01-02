@@ -134,7 +134,9 @@ async fn stale_fx_exit_preserves_inventory_actions_and_leaves_usd_unknown() {
         matches!(held, PairStepOutcome::Hold { ref reason } if reason == "voluntary_exit_fx_untrusted"),
         "voluntary exit before max_hold_ms must hold under stale FX, got {held:?}"
     );
-    let t_protect = t + max_hold_ms;
+    // Add +5s slack above max_hold_ms (< 2 * max_hold_ms) so real monotonic exec_ms during entry
+    // under concurrent nextest load cannot leave hold_ms 1ms short of max_hold_ms.
+    let t_protect = t + max_hold_ms + 5_000;
     p.set_book(test_book(t_protect, "100.15", "100.17"));
     h.set_book(test_book(t_protect, "100.00", "100.02"));
     let out = c

@@ -1,20 +1,27 @@
 //! Latest exchange-timestamped USD trades for the two collateral assets.
+use crate::strategy::tail_risk::TailRiskConfig;
+#[cfg(any(test, feature = "legacy-routes"))]
 use crate::strategy::tail_risk::{
-    StablecoinPegSample, TailRiskAction, TailRiskAssessment, TailRiskConfig, VenueMarginSnapshot,
+    StablecoinPegSample, TailRiskAction, TailRiskAssessment, VenueMarginSnapshot,
     evaluate_tail_risk,
 };
-use crate::transport::http_rest::{HttpRestConfig, build_http_client};
+use crate::transport::http_rest::{
+    HttpRestConfig, build_http_client, check_bounded_response_waf_and_json,
+};
 use crate::venues::MIN_CROSS_STABLECOIN_PEG_SOURCES;
 use aleph_domain::Clock;
 use anyhow::{Context, Result};
 use futures::future::join_all;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(any(test, feature = "legacy-routes"))]
+use serde_json::json;
 use std::time::Duration;
 use tokio::sync::watch;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: usize = 1_048_576;
 const MAX_TICKER_SPREAD_BPS: f64 = 25.0;
+#[cfg(any(test, feature = "legacy-routes"))]
 const ASSETS: [&str; 2] = ["USDG", "USDC"];
 
 #[derive(Clone, Copy)]
@@ -268,29 +275,18 @@ impl Market<'_> {
                 .context("OKX cross peg market missing quote leg URL")?;
             let (r1, r2) = tokio::join!(client.get(self.url).send(), client.get(leg2_url).send());
             let b1: Value =
-                crate::exchanges::lighter::rest_guard::check_bounded_response_waf_and_json(
-                    r1?,
-                    self.url,
-                    MAX_BODY_BYTES,
-                )
-                .await?;
+                check_bounded_response_waf_and_json(r1?, self.url, MAX_BODY_BYTES).await?;
             let b2: Value =
-                crate::exchanges::lighter::rest_guard::check_bounded_response_waf_and_json(
-                    r2?,
-                    leg2_url,
-                    MAX_BODY_BYTES,
-                )
-                .await?;
+                check_bounded_response_waf_and_json(r2?, leg2_url, MAX_BODY_BYTES).await?;
             return decode_okx_cross_usd(&b1, &b2).context("missing or invalid OKX cross peg");
         }
 
-        let body: Value =
-            crate::exchanges::lighter::rest_guard::check_bounded_response_waf_and_json(
-                client.get(self.url).send().await?,
-                self.url,
-                MAX_BODY_BYTES,
-            )
-            .await?;
+        let body: Value = check_bounded_response_waf_and_json(
+            client.get(self.url).send().await?,
+            self.url,
+            MAX_BODY_BYTES,
+        )
+        .await?;
         if let Some(trade) = self.decode(&body) {
             return Ok(trade);
         }
@@ -298,24 +294,18 @@ impl Market<'_> {
         if body.as_array().is_some_and(Vec::is_empty)
             && let Some(fallback_url) = self.fallback_url
         {
-            let fallback_body: Value =
-                crate::exchanges::lighter::rest_guard::check_bounded_response_waf_and_json(
-                    client.get(fallback_url).send().await?,
-                    fallback_url,
-                    MAX_BODY_BYTES,
-                )
-                .await?;
+            let fallback_body: Value = check_bounded_response_waf_and_json(
+                client.get(fallback_url).send().await?,
+                fallback_url,
+                MAX_BODY_BYTES,
+            )
+            .await?;
             fallback_trade = self.decode(&fallback_body);
         }
         if let Some(ticker_url) = self.ticker_url
             && let Ok(resp) = client.get(ticker_url).send().await
             && let Ok(ticker_body) =
-                crate::exchanges::lighter::rest_guard::check_bounded_response_waf_and_json::<Value>(
-                    resp,
-                    ticker_url,
-                    MAX_BODY_BYTES,
-                )
-                .await
+                check_bounded_response_waf_and_json::<Value>(resp, ticker_url, MAX_BODY_BYTES).await
             && let Some(ticker_trade) = decode_bitstamp_ticker(&ticker_body)
             && fallback_trade.is_none_or(|prev| ticker_trade.source_ms > prev.source_ms)
         {
@@ -392,6 +382,7 @@ pub(crate) struct PegSnapshot {
 }
 
 impl PegSnapshot {
+    #[cfg(any(test, feature = "legacy-routes"))]
     pub(crate) fn assess(
         &self,
         now_ms: u64,
@@ -438,6 +429,7 @@ impl PegSnapshot {
         Ok(risk)
     }
 
+    #[cfg(any(test, feature = "legacy-routes"))]
     fn fresh_count(&self, asset: &str, now_ms: u64, cfg: &TailRiskConfig) -> usize {
         let mut exchanges = std::collections::BTreeSet::new();
         for (market, slot) in MARKETS.iter().zip(&self.slots) {
@@ -512,6 +504,7 @@ impl PegSnapshot {
         })
     }
 
+    #[cfg(any(test, feature = "legacy-routes"))]
     pub(crate) fn coverage(&self, now_ms: u64, cfg: &TailRiskConfig) -> Value {
         let sources: Vec<_> = MARKETS
             .iter()
@@ -567,6 +560,7 @@ async fn probe_markets<C: Clock>(
     snapshot
 }
 
+#[cfg(any(test, feature = "legacy-routes"))]
 pub(crate) fn start_feed<C: Clock + 'static>(
     enabled: bool,
     max_skew: u64,
@@ -650,6 +644,26 @@ impl PegSnapshot {
 
     pub(crate) fn record_test_unavailable(&mut self, slot: usize, now_ms: u64) {
         self.slots[slot].observe(None, now_ms, TailRiskConfig::default().max_future_skew_ms);
+    }
+
+    #[cfg(feature = "legacy-routes")]
+    pub(crate) fn seed_all_fresh_for_test(&mut self, now_ms: u64, price: f64, id: u64) {
+        for slot in &mut self.slots {
+            slot.observe(
+                Some(Trade {
+                    price,
+                    fair_price: price,
+                    bid_price: price,
+                    ask_price: price,
+                    source_ms: now_ms,
+                    max_source_ms: now_ms,
+                    id,
+                    cross_legs: None,
+                }),
+                now_ms,
+                0,
+            );
+        }
     }
 }
 

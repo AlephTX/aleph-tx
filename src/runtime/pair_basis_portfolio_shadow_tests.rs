@@ -1,12 +1,13 @@
 use super::*;
 use crate::runtime::pair_basis_portfolio::{build_hybrid_book_ports, build_shm_ports};
-use crate::runtime::venue_port::adapters::{
-    HybridBookPort, PublicRestBookPort, SimOrderOutcome, SimVenuePort,
-};
+#[cfg(feature = "venue-bulk")]
+use crate::runtime::venue_port::adapters::{HybridBookPort, PublicRestBookPort};
+use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
 use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
 use aleph_domain::MonotonicNs;
 use aleph_shm::{DEPTH_MAGIC_V12, NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12};
 use rust_decimal::Decimal;
+#[cfg(feature = "venue-bulk")]
 use std::str::FromStr;
 use std::sync::{
     Arc,
@@ -669,45 +670,48 @@ async fn shared_shm_initializer_preserves_overrides_missing_paths_and_single_leg
     assert_eq!(p_hyb.rest_fallbacks(), 0);
 
     // Exercise actual loopback REST fallback on an unpopulated hedge SHM slot and verify counters.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let rest_hits = Arc::new(AtomicU64::new(0));
-    let rest_hits_srv = rest_hits.clone();
-    let srv = tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await;
-            rest_hits_srv.fetch_add(1, Ordering::SeqCst);
-            let body = format!(
-                r#"{{"symbol":"NVDA-USD","updateType":"snapshot","timestamp":{now_ms},"levels":[[{{"px":"100.2","sz":"6.0"}}],[{{"px":"100.4","sz":"5.0"}}]]}}"#
-            );
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        }
-    });
-    let bulk_spec = mk_spec(VenueKind::Bulk, "NVDA-USD", Some("USDC"));
-    let mut bulk_cfg = cfg.clone();
-    bulk_cfg.hedge = bulk_spec.clone();
-    let (_, bulk_h_shm) = build_shm_ports(&bulk_cfg);
-    let bulk_rest =
-        PublicRestBookPort::new_bulk_with_base(bulk_spec.clone(), format!("http://{addr}"))
-            .unwrap();
-    let bulk_h_hyb =
-        HybridBookPort::with_rest(bulk_spec, bulk_h_shm, bulk_rest, cfg.max_book_age_ms);
-    let fb_book = bulk_h_hyb
-        .fetch_book(now_ms)
-        .await
-        .expect("hedge loopback REST fallback");
-    assert_eq!(fb_book.bid_px, Decimal::from_str("100.2").unwrap());
-    assert_eq!(bulk_h_hyb.shm_hits(), 0);
-    assert_eq!(bulk_h_hyb.rest_fallbacks(), 1);
-    assert_eq!(rest_hits.load(Ordering::SeqCst), 1);
-    let _ = srv.await;
+    #[cfg(feature = "venue-bulk")]
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rest_hits = Arc::new(AtomicU64::new(0));
+        let rest_hits_srv = rest_hits.clone();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                rest_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = format!(
+                    r#"{{"symbol":"NVDA-USD","updateType":"snapshot","timestamp":{now_ms},"levels":[[{{"px":"100.2","sz":"6.0"}}],[{{"px":"100.4","sz":"5.0"}}]]}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let bulk_spec = mk_spec(VenueKind::Bulk, "NVDA-USD", Some("USDC"));
+        let mut bulk_cfg = cfg.clone();
+        bulk_cfg.hedge = bulk_spec.clone();
+        let (_, bulk_h_shm) = build_shm_ports(&bulk_cfg);
+        let bulk_rest =
+            PublicRestBookPort::new_bulk_with_base(bulk_spec.clone(), format!("http://{addr}"))
+                .unwrap();
+        let bulk_h_hyb =
+            HybridBookPort::with_rest(bulk_spec, bulk_h_shm, bulk_rest, cfg.max_book_age_ms);
+        let fb_book = bulk_h_hyb
+            .fetch_book(now_ms)
+            .await
+            .expect("hedge loopback REST fallback");
+        assert_eq!(fb_book.bid_px, Decimal::from_str("100.2").unwrap());
+        assert_eq!(bulk_h_hyb.shm_hits(), 0);
+        assert_eq!(bulk_h_hyb.rest_fallbacks(), 1);
+        assert_eq!(rest_hits.load(Ordering::SeqCst), 1);
+        let _ = srv.await;
+    }
 
     let mut bad_hedge = cfg.clone();
     bad_hedge.hedge.market.clear();

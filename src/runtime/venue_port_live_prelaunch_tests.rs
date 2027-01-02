@@ -2,6 +2,7 @@
 //! monotonicity, TTL cache generation fencing, and BULK pre-send & duplicate-position guards.
 
 use super::arcus::ArcusLivePort;
+#[cfg(feature = "venue-bulk")]
 use super::bulk::BulkLivePort;
 use super::hl::HyperliquidLivePort;
 use super::*;
@@ -9,12 +10,13 @@ use crate::exchanges::arcus::{
     Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, Network as ArcusNetwork,
     Order as ArcusOrder, Side as ArcusSide,
 };
+#[cfg(feature = "venue-bulk")]
 use crate::exchanges::bulk::{BulkInfo, BulkNetwork, BulkSigner, BulkTrading, parse_full_account};
 use crate::exchanges::hyperliquid::{
     HyperliquidInfo, LocatedOrder, Network as HlNetwork, OpenOrder, OrderLookup as HlOrderLookup,
     private_ws::HyperliquidPrivateWsEvent,
 };
-use crate::runtime::runners::entropy_lighter::SharedHlPrivateWs;
+use crate::runtime::hl_private_ws::SharedHlPrivateWs;
 use crate::runtime::venue_port::adapters::shm_book_is_fresh;
 use crate::runtime::venue_port::{OrderTimeInForce, VenueOrderStatus};
 use crate::strategy::basis_core::NormalizedLegBook;
@@ -451,17 +453,21 @@ async fn s1_p1_4_p1_5_p1_6_p1_7_p2_9_classifiers_shm_freshness_ws_and_bulk_guard
     assert_eq!(seen.status, "filled");
 
     // S1-P2-9: BULK duplicate position symbols fail closed (case-insensitive).
-    let dup = json!({
-        "margin": {"totalMargin": 100.0, "availableMargin": 80.0},
-        "positions": [
-            {"symbol": "BTC-USD", "size": "0.1"},
-            {"symbol": "btc-usd", "size": "0.2"}
-        ],
-        "openOrders": []
-    });
-    assert!(parse_full_account(&dup).is_err());
+    #[cfg(feature = "venue-bulk")]
+    {
+        let dup = json!({
+            "margin": {"totalMargin": 100.0, "availableMargin": 80.0},
+            "positions": [
+                {"symbol": "BTC-USD", "size": "0.1"},
+                {"symbol": "btc-usd", "size": "0.2"}
+            ],
+            "openOrders": []
+        });
+        assert!(parse_full_account(&dup).is_err());
+    }
 }
 
+#[cfg(feature = "venue-bulk")]
 #[tokio::test]
 async fn s1_p2_9_bulk_local_prepare_failure_rejects_before_journaling_and_caches_account() {
     let signer = BulkSigner::from_seed_bytes([17; 32], BulkNetwork::Testnet);

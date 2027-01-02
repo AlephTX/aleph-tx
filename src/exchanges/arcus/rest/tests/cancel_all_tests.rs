@@ -18,14 +18,17 @@ fn cancel_receipt_must_confirm_business_success() {
         };
         let confirmed = receipt.confirm_cancel().is_ok();
         assert_eq!(confirmed, ok);
-        use crate::strategy::arcus_xyz_basis::{ShutdownDisposition, classify_shutdown};
-        assert_eq!(
-            matches!(
-                classify_shutdown(confirmed, Ok((0, 0)), Ok((Decimal::ZERO, Decimal::ZERO))),
-                ShutdownDisposition::Clean
-            ),
-            ok
-        );
+        #[cfg(feature = "legacy-routes")]
+        {
+            use crate::strategy::arcus_xyz_basis::{ShutdownDisposition, classify_shutdown};
+            assert_eq!(
+                matches!(
+                    classify_shutdown(confirmed, Ok((0, 0)), Ok((Decimal::ZERO, Decimal::ZERO))),
+                    ShutdownDisposition::Clean
+                ),
+                ok
+            );
+        }
     }
 }
 

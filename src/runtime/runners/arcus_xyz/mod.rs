@@ -12,7 +12,7 @@ mod live_exec_seq_recovery;
 mod live_gates;
 mod live_reconcile;
 mod live_shutdown;
-pub(crate) mod pegs;
+pub(crate) use crate::runtime::pegs;
 mod portfolio_config;
 mod portfolio_dispatch;
 mod portfolio_flatten;

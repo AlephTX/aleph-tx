@@ -169,6 +169,7 @@ fn standalone_replays_order_refusals_and_anchor_unspecified_times_at_first_frame
     }
 }
 
+#[cfg(feature = "venue-bulk")]
 fn perp_ndjson_line(
     now_ms: u64,
     symbol: &str,
@@ -209,6 +210,7 @@ fn perp_ndjson_line(
     .to_string()
 }
 
+#[cfg(feature = "venue-bulk")]
 #[test]
 fn cli_basis_portfolio_replay_and_legacy_match_on_sparse_429_recovery() {
     let dir = std::env::temp_dir().join(format!(

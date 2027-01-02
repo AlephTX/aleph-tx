@@ -67,17 +67,7 @@ impl RestWafCircuitBreaker {
 
     /// Detect HTTP 405 or AWS WAF CAPTCHA markers in status codes or bodies/errors.
     pub fn is_waf_or_405(status: Option<u16>, body_or_err: &str) -> bool {
-        if status == Some(405) {
-            return true;
-        }
-        let low = body_or_err.to_ascii_lowercase();
-        low.contains("awswafintegration")
-            || low.contains("captcha.awswaf.com")
-            || low.contains("x-amzn-waf-action")
-            || low.contains("awswaf")
-            || low.contains("http 405")
-            || low.contains("405 method not allowed")
-            || low.contains("status: 405")
+        crate::transport::http_rest::is_waf_or_405(status, body_or_err)
     }
 
     /// Latch the breaker ON once. Returns `true` if this call transitioned from off -> on.
@@ -147,41 +137,17 @@ pub async fn check_response_waf_and_json<T: serde::de::DeserializeOwned>(
 }
 
 /// Decode a public JSON feed with the same WAF checks and a streaming body-size limit.
+#[cfg(test)]
 pub(crate) async fn check_bounded_response_waf_and_json<T: serde::de::DeserializeOwned>(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     url: &str,
     max_bytes: usize,
 ) -> Result<T> {
-    let status = resp.status();
-    let has_waf_header = resp.headers().contains_key("x-amzn-waf-action");
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        ensure!(
-            chunk.len() <= max_bytes.saturating_sub(bytes.len()),
-            "response exceeds {max_bytes} bytes"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    // No stateful breaker or timestamp is needed for a public data-only feed.
-    parse_waf_checked_json(
-        status,
-        has_waf_header,
-        std::str::from_utf8(&bytes)?,
-        url,
-        None,
-        0,
-    )
+    crate::transport::http_rest::check_bounded_response_waf_and_json(resp, url, max_bytes).await
 }
 
 fn truncate_body_excerpt(body: &str, max_bytes: usize) -> String {
-    if body.len() <= max_bytes {
-        return body.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...(truncated {}B)", &body[..end], body.len())
+    crate::transport::http_rest::truncate_body_excerpt(body, max_bytes)
 }
 
 fn parse_waf_checked_json<T: serde::de::DeserializeOwned>(

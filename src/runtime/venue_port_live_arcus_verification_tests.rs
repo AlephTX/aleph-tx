@@ -635,6 +635,7 @@ fn arcus_transmission_failed_maps_to_rejected_while_uncertain_halts() {
 #[tokio::test]
 async fn pair_basis_arcus_tiered_ticks_quantize_wire_price_and_match_strategy_helper() {
     use crate::exchanges::arcus::{Market, TickTier, validate_price_tick};
+    #[cfg(feature = "legacy-routes")]
     use crate::strategy::arcus_xyz_basis::quantize_arcus_limit_price;
     use std::str::FromStr;
 
@@ -725,9 +726,12 @@ async fn pair_basis_arcus_tiered_ticks_quantize_wire_price_and_match_strategy_he
         let raw = Decimal::from_str(raw_str).unwrap();
         let expected = Decimal::from_str(exp_str).unwrap();
         let via_port = port.quantize_limit_price(raw, is_buy).unwrap();
-        let via_strat = quantize_arcus_limit_price(raw, &market, is_buy).unwrap();
         assert_eq!(via_port, expected, "raw={raw_str} buy={is_buy}");
-        assert_eq!(via_strat, expected, "parity raw={raw_str} buy={is_buy}");
+        #[cfg(feature = "legacy-routes")]
+        {
+            let via_strat = quantize_arcus_limit_price(raw, &market, is_buy).unwrap();
+            assert_eq!(via_strat, expected, "parity raw={raw_str} buy={is_buy}");
+        }
         assert!(validate_price_tick(via_port, market.tick_size, &market.tick_tiers).is_ok());
 
         let mut journaled_px = None;

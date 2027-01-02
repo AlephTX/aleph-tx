@@ -1,9 +1,10 @@
 //! Common account locks across pair_basis and arcus_xyz. Independent of journal roots.
+#[cfg(feature = "venue-bulk")]
+use super::account_locks::bulk_account_scope;
+#[cfg(feature = "venue-lighter")]
+use super::account_locks::lighter_account_scope;
 use super::{
-    account_locks::{
-        LockMode, arcus_account_scope, bulk_account_scope, hl_account_scope, lighter_account_scope,
-        lock_specs,
-    },
+    account_locks::{LockMode, arcus_account_scope, hl_account_scope, lock_specs},
     app_harness::ProcessLockGuard,
     venue_port::live::LiveVenuePort,
 };
@@ -48,7 +49,9 @@ pub(crate) fn live_scope(p: &LiveVenuePort) -> String {
             let (address, index) = arc.account_key();
             arcus_scope("mainnet", address, index)
         }
+        #[cfg(feature = "venue-bulk")]
         LiveVenuePort::Bulk(bulk) => bulk_account_scope("mainnet", bulk.account_pubkey()),
+        #[cfg(feature = "venue-lighter")]
         LiveVenuePort::Lighter(lt) => lighter_account_scope(lt.domain_label(), lt.account_index()),
     }
 }

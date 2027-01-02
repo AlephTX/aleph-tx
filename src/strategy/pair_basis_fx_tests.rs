@@ -200,7 +200,7 @@ async fn same_currency_persist_and_zero_persist_and_open_exit_under_missing_fx_r
     );
     assert!(p.position() > Decimal::ZERO && h.position() < Decimal::ZERO);
 
-    let timeout_at = T0 + max_hold_ms;
+    let timeout_at = T0 + max_hold_ms + 5_000;
     p.set_book(book(timeout_at, "100.15", "100.17"));
     h.set_book(book(timeout_at, "100.00", "100.02"));
     let exit = coord

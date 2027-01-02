@@ -16,7 +16,7 @@ use crate::runtime::app_harness::ShutdownLatch;
 use crate::runtime::pair_basis_portfolio::{
     connect_live_pair, lock_journals, read_history, sanitize_id, verify_single_after_shutdown,
 };
-use crate::runtime::runners::arcus_xyz::pegs;
+use crate::runtime::pegs;
 use crate::runtime::venue_port::live::{load_env_files, validate_live_ports_hl_safety};
 use crate::runtime::venue_port::{PairCapabilityAudit, VenuePort};
 use crate::strategy::pair_basis::{

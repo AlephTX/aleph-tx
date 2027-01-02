@@ -242,7 +242,12 @@ def _count_prod_loc_and_path_attrs(src: str) -> tuple[int, int]:
 def _check_raw_error_for_status_in_prod(repo_root: Path, rust_paths: set[str], errors: list[str]) -> None:
     """Enforce ARCH-03 / LBUG-029: disallow raw `.error_for_status(` in lighter/runner prod code."""
     resolved_root = repo_root.resolve()
-    prefixes = ("src/exchanges/lighter/", "src/runtime/runners/")
+    prefixes = (
+        "src/exchanges/lighter/",
+        "src/runtime/runners/",
+        "src/runtime/pegs",
+        "src/runtime/hl_private_ws",
+    )
     for rel in sorted(rust_paths):
         if not rel.startswith(prefixes) or _is_test_only_rust_path(rel):
             continue

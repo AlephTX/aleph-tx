@@ -304,6 +304,70 @@ impl HttpRestTransport {
     }
 }
 
+/// Detect HTTP 405 or AWS WAF CAPTCHA markers in status codes or response bodies/errors.
+pub fn is_waf_or_405(status: Option<u16>, body_or_err: &str) -> bool {
+    if status == Some(405) {
+        return true;
+    }
+    let low = body_or_err.to_ascii_lowercase();
+    low.contains("awswafintegration")
+        || low.contains("captcha.awswaf.com")
+        || low.contains("x-amzn-waf-action")
+        || low.contains("awswaf")
+        || low.contains("http 405")
+        || low.contains("405 method not allowed")
+        || low.contains("status: 405")
+}
+
+/// Truncate a response body excerpt on a valid UTF-8 boundary for safe diagnostics.
+pub fn truncate_body_excerpt(body: &str, max_bytes: usize) -> String {
+    if body.len() <= max_bytes {
+        return body.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...(truncated {}B)", &body[..end], body.len())
+}
+
+/// Decode a public JSON response with AWS WAF / HTTP 405 detection and a streaming body-size cap.
+pub async fn check_bounded_response_waf_and_json<T: serde::de::DeserializeOwned>(
+    mut resp: Response,
+    url: &str,
+    max_bytes: usize,
+) -> Result<T> {
+    let status = resp.status();
+    let has_waf_header = resp.headers().contains_key("x-amzn-waf-action");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= max_bytes.saturating_sub(bytes.len()),
+            "response exceeds {max_bytes} bytes"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = std::str::from_utf8(&bytes)?;
+    if !status.is_success() || has_waf_header {
+        let excerpt = truncate_body_excerpt(body, 256);
+        if has_waf_header {
+            anyhow::bail!(
+                "awswaf challenge (x-amzn-waf-action) HTTP {} from {url}: {excerpt}",
+                status.as_u16()
+            );
+        }
+        anyhow::bail!("HTTP {} from {url}: {excerpt}", status.as_u16());
+    }
+    serde_json::from_str::<T>(body).map_err(|parse_err| {
+        let ctx = if is_waf_or_405(None, body) {
+            format!("awswaf challenge / invalid JSON from {url}")
+        } else {
+            format!("invalid JSON from {url}")
+        };
+        anyhow::Error::new(parse_err).context(ctx)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

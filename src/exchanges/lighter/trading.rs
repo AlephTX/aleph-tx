@@ -26,12 +26,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as TokioMutex;
 
 #[cfg(test)]
+#[cfg(feature = "legacy-routes")]
 mod batch_journal_tests;
 mod nonce_delivery;
 use nonce_delivery::PendingNonce;
 pub(crate) mod pre_send;
 pub(crate) mod recovery;
 #[cfg(test)]
+#[cfg(feature = "legacy-routes")]
 mod serial_journal_trial;
 pub mod ws_ext;
 
@@ -1339,14 +1341,14 @@ impl Exchange for LighterTrading {
         LighterTrading::set_reference_price_band(self, reference_mid, max_deviation_bps);
     }
 
+    #[cfg(feature = "legacy-routes")]
     async fn get_account_stats(
         &self,
     ) -> Result<crate::strategy::inventory_neutral_mm::AccountStats> {
         let mut reader = crate::account_stats_reader::AccountStatsReader::open(
             &crate::shm_path::shm_path("aleph-account-stats")?,
         )?;
-        let snapshot = reader.read();
-        let stats: crate::strategy::inventory_neutral_mm::AccountStats = snapshot.into();
+        let stats: crate::strategy::inventory_neutral_mm::AccountStats = reader.read().into();
         anyhow::ensure!(
             stats.portfolio_value.is_finite()
                 && stats.portfolio_value > 0.0

@@ -351,6 +351,7 @@ impl RotationAttributionAccumulator {
 
     /// Finalize into a deterministic summary sorted by `(incumbent_symbol, challenger_symbol)`,
     /// returning `None` when zero rotations and zero passive preempts occurred.
+    #[cfg(any(test, feature = "legacy-routes"))]
     #[must_use]
     pub(crate) fn finalize(&self, slot_names: &[&str]) -> Option<RotationAttributionSummary> {
         self.finalize_with_unresolved(slot_names, &[])

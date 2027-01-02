@@ -17,6 +17,7 @@ pub(crate) const STOP_HISTORY_PAGES: u32 = 1;
 
 /// Arcus returns newest first, with both microsecond bounds inclusive. Reconcile only
 /// complete windows: ties at a full boundary cannot be resolved by guessing the next time.
+#[cfg(any(test, feature = "legacy-routes"))]
 pub(crate) async fn complete_window<T, F, Fut>(
     window: HistoryWindow,
     fetch: F,

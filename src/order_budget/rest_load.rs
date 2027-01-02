@@ -150,6 +150,7 @@ pub(crate) fn recent_all() -> (u32, u32, u32) {
     observe_all(0, 0, 0)
 }
 
+#[cfg(feature = "venue-bulk")]
 pub(crate) fn bulk_req(weight: u32) {
     let _ = observe_all(0, 0, weight.max(1));
 }

@@ -761,13 +761,9 @@ fn oracle_deadline_ms(oracle: Oracle, now: u64, earliest: u64, max_age: u64) -> 
 }
 
 impl PairConfig {
-    pub(crate) fn usable_reference(
-        &self,
-        reference: Oracle,
-        session: Option<EquitySession>,
-        now: u64,
-    ) -> bool {
-        self.reference_deadline_ms(reference, session, now).is_ok()
+    #[cfg(feature = "venue-bulk")]
+    pub(crate) fn usable_reference(&self, r: Oracle, s: Option<EquitySession>, now: u64) -> bool {
+        self.reference_deadline_ms(r, s, now).is_ok()
     }
 
     fn reference_deadline_ms(
@@ -802,6 +798,7 @@ impl PairConfig {
 
     /// Book-only compilation preserves each settlement asset. It cannot
     /// authorize cross-currency execution or construct a RelativeValue engine.
+    #[cfg(feature = "venue-bulk")]
     pub(crate) fn validate_independent_books(&self, registry: &VenueRegistry) -> Result<()> {
         self.validate_markets(registry, true)
     }

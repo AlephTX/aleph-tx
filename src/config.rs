@@ -3,17 +3,10 @@
 //! Loads from `config.toml` at the project root.
 //! All trading parameters are runtime-configurable — no recompilation needed.
 
-pub const EXCH_HYPERLIQUID: u8 = 1;
-pub const EXCH_LIGHTER: u8 = 2;
-pub const EXCH_EDGEX: u8 = 3;
-pub const EXCH_01: u8 = 4;
-pub const EXCH_BACKPACK: u8 = 5;
-pub const EXCH_BINANCE: u8 = 6;
-pub const EXCH_ARCUS: u8 = 7;
-pub const EXCH_LIGHTER_ROBINHOOD: u8 = 8;
-pub const EXCH_ENTROPY: u8 = 9;
-pub const EXCH_TRADEXYZ: u8 = 10;
-pub const EXCH_EXTENDED: u8 = 11;
+pub use crate::shm_reader::{
+    EXCH_01, EXCH_ARCUS, EXCH_BACKPACK, EXCH_BINANCE, EXCH_EDGEX, EXCH_ENTROPY, EXCH_EXTENDED,
+    EXCH_HYPERLIQUID, EXCH_LIGHTER, EXCH_LIGHTER_ROBINHOOD, EXCH_TRADEXYZ,
+};
 
 pub const SYM_BTC: u16 = 1001;
 pub const SYM_ETH: u16 = 1002;

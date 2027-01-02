@@ -96,6 +96,7 @@ impl DailyLossGuard {
     }
 
     /// Evaluate the live startup observation without creating or updating a checkpoint.
+    #[cfg(any(test, feature = "legacy-routes"))]
     pub(crate) fn check_startup(
         path: &Path,
         limit_pct: f64,

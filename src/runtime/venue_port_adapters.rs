@@ -14,6 +14,7 @@ use super::{
     VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult, VenuePort,
 };
 use crate::exchanges::arcus::{ArcusInfo, Network as ArcusNetwork};
+#[cfg(feature = "venue-bulk")]
 use crate::exchanges::bulk::BulkInfo;
 use crate::exchanges::hyperliquid::{HyperliquidInfo, Network as HlNetwork};
 use crate::shm_book::{
@@ -299,6 +300,7 @@ impl VenuePort for ShmBookPort {
 enum RestBackend {
     Hyperliquid(HyperliquidInfo),
     Arcus(ArcusInfo),
+    #[cfg(feature = "venue-bulk")]
     Bulk(BulkInfo),
     GenericHttp(reqwest::Client),
 }
@@ -317,11 +319,34 @@ impl PublicRestBookPort {
                 RestBackend::Hyperliquid(HyperliquidInfo::new(HlNetwork::Mainnet)?)
             }
             VenueKind::Arcus => RestBackend::Arcus(ArcusInfo::new(ArcusNetwork::Mainnet)?),
+            #[cfg(feature = "venue-bulk")]
             VenueKind::Bulk => RestBackend::Bulk(BulkInfo::new()?),
-            VenueKind::Lighter
-            | VenueKind::LighterRobinhood
-            | VenueKind::Binance
-            | VenueKind::Extended => {
+            #[cfg(not(feature = "venue-bulk"))]
+            VenueKind::Bulk => {
+                bail!(
+                    "venue `bulk` is disabled in this build (compile with `--features venue-bulk`)"
+                )
+            }
+            #[cfg(not(feature = "venue-lighter"))]
+            VenueKind::Lighter | VenueKind::LighterRobinhood => {
+                bail!(
+                    "venue `{}` is disabled in this build (compile with `--features venue-lighter`)",
+                    spec.venue
+                )
+            }
+            #[cfg(feature = "venue-lighter")]
+            VenueKind::Lighter | VenueKind::LighterRobinhood => {
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .user_agent("AlephTX/PairBasis")
+                    .build()?;
+                RestBackend::GenericHttp(client)
+            }
+            VenueKind::Binance | VenueKind::Extended => {
                 let client = reqwest::Client::builder()
                     .no_proxy()
                     .connect_timeout(Duration::from_secs(5))
@@ -337,6 +362,7 @@ impl PublicRestBookPort {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "venue-bulk")]
     pub(crate) fn new_bulk_with_base(spec: VenueMarketSpec, base_url: String) -> Result<Self> {
         spec.validate()?;
         ensure!(spec.venue == VenueKind::Bulk, "expected VenueKind::Bulk");
@@ -346,6 +372,7 @@ impl PublicRestBookPort {
         })
     }
 
+    #[cfg(feature = "venue-lighter")]
     async fn fetch_lighter_rest(
         client: &reqwest::Client,
         base_url: &str,
@@ -494,6 +521,7 @@ impl VenuePort for PublicRestBookPort {
                     source_ms, now_ms, bid.price, bid.size, ask.price, ask.size,
                 )
             }
+            #[cfg(feature = "venue-bulk")]
             RestBackend::Bulk(info) => {
                 let bbo = info.bbo(&self.spec.market).await?;
                 let bid = bbo.bid.context("BULK BBO missing bid")?;
@@ -501,6 +529,7 @@ impl VenuePort for PublicRestBookPort {
                 NormalizedLegBook::from_l1(bbo.timestamp_ms, now_ms, bid.px, bid.sz, ask.px, ask.sz)
             }
             RestBackend::GenericHttp(client) => match self.spec.venue {
+                #[cfg(feature = "venue-lighter")]
                 VenueKind::Lighter => {
                     Self::fetch_lighter_rest(
                         client,
@@ -510,6 +539,7 @@ impl VenuePort for PublicRestBookPort {
                     )
                     .await
                 }
+                #[cfg(feature = "venue-lighter")]
                 VenueKind::LighterRobinhood => {
                     Self::fetch_lighter_rest(
                         client,
@@ -568,6 +598,7 @@ impl HybridBookPort {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "venue-bulk")]
     pub(crate) fn with_rest(
         spec: VenueMarketSpec,
         shm: Option<ShmBookPort>,

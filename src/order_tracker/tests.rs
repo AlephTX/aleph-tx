@@ -44,6 +44,7 @@ impl Exchange for MockExchange {
         unreachable!("execute_batch not used in order_tracker tests")
     }
 
+    #[cfg(feature = "legacy-routes")]
     async fn get_account_stats(
         &self,
     ) -> anyhow::Result<crate::strategy::inventory_neutral_mm::AccountStats> {
@@ -928,6 +929,7 @@ async fn stale_rest_response_cannot_cancel_orders_updated_during_request() {
         async fn execute_batch(&self, _: Vec<BatchAction>) -> anyhow::Result<BatchResult> {
             unreachable!()
         }
+        #[cfg(feature = "legacy-routes")]
         async fn get_account_stats(
             &self,
         ) -> anyhow::Result<crate::strategy::inventory_neutral_mm::AccountStats> {

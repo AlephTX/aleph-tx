@@ -7,6 +7,7 @@
 //! hedge-leg edge degradation and fail-closing if post-cancel terminal state cannot be verified.
 use super::PairBasisCoordinator;
 #[cfg(test)]
+#[cfg(feature = "legacy-routes")]
 pub(crate) use super::exec::entry::compute_passive_post_only_price;
 pub(super) use super::exec::entry::hedge_book_allows_exit;
 pub(crate) use super::exec::entry::{PassivePriceInputs, prepare_passive_leg1_price};

@@ -19,9 +19,11 @@ pub(crate) use exec::{
     MIN_FLATTEN_SLIPPAGE_BPS, ReconcileReadError, ShutdownBudget, SweepFences,
     effective_equity_after_reserve, fresh_monotonic_fence,
 };
+#[cfg(feature = "legacy-routes")]
+pub(crate) use fx::resolve_fx_with_bounds;
 pub(super) use fx::scale_book_prices;
+pub(crate) use fx::scale_book_prices_sided;
 pub use fx::{FxQuote, FxScaleTriple, ResolvedFx};
-pub(crate) use fx::{resolve_fx_with_bounds, scale_book_prices_sided};
 #[path = "pair_basis_ids.rs"]
 pub(crate) mod ids;
 #[path = "pair_basis_leg2_guard.rs"]

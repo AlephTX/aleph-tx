@@ -262,6 +262,7 @@ impl ArcusTrading {
         self.submit(order.0).await
     }
 
+    #[cfg(any(test, feature = "legacy-routes"))]
     pub(crate) async fn submit_limit_traced(
         &self,
         order: PreparedLimit,

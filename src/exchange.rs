@@ -209,6 +209,7 @@ pub trait Exchange: Send + Sync {
     async fn execute_batch(&self, actions: Vec<BatchAction>) -> Result<BatchResult>;
 
     /// Get account stats (balance, position, etc.)
+    #[cfg(feature = "legacy-routes")]
     async fn get_account_stats(
         &self,
     ) -> Result<crate::strategy::inventory_neutral_mm::AccountStats>;
@@ -694,6 +695,7 @@ impl Exchange for ShadowExchange {
         })
     }
 
+    #[cfg(feature = "legacy-routes")]
     async fn get_account_stats(
         &self,
     ) -> Result<crate::strategy::inventory_neutral_mm::AccountStats> {

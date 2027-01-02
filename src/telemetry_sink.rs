@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "legacy-routes")]
 pub(crate) mod basis;
 
 /// Environment variable that enables telemetry export.
@@ -172,7 +173,9 @@ enum Record {
     Order(OrderEventRecord),
     HedgeFill(HedgeFillRecord),
     Snapshot(StrategySnapshot),
+    #[cfg(feature = "legacy-routes")]
     BasisSnapshot(basis::BasisSnapshot),
+    #[cfg(feature = "legacy-routes")]
     BasisFills {
         fills: Vec<basis::fills::BasisFill>,
         _slots: tokio::sync::OwnedSemaphorePermit,
@@ -223,6 +226,7 @@ fn now_ms() -> u64 {
 pub struct TelemetrySink {
     tx: SyncSender<Record>,
     dropped: Arc<AtomicU64>,
+    #[cfg(feature = "legacy-routes")]
     fill_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -257,6 +261,7 @@ impl TelemetrySink {
         Ok(Self {
             tx,
             dropped,
+            #[cfg(feature = "legacy-routes")]
             fill_slots: Arc::new(tokio::sync::Semaphore::new(CHANNEL_CAPACITY)),
         })
     }
@@ -282,6 +287,7 @@ impl TelemetrySink {
             Ok(()) => true,
             Err(TrySendError::Full(record) | TrySendError::Disconnected(record)) => {
                 let count = match record {
+                    #[cfg(feature = "legacy-routes")]
                     Record::BasisFills { fills, .. } => fills.len() as u64,
                     _ => 1,
                 };
@@ -292,6 +298,7 @@ impl TelemetrySink {
     }
 
     // One queue entry per verified order, with a separate bound on queued trade rows.
+    #[cfg(feature = "legacy-routes")]
     fn send_basis_fills(&self, fills: Vec<basis::fills::BasisFill>) -> bool {
         if fills.is_empty() {
             return false;
@@ -390,10 +397,12 @@ fn writer_loop(
                 snapshot,
             )
             .and_then(|()| out.flush()),
+            #[cfg(feature = "legacy-routes")]
             Record::BasisFills { fills, _slots } => fills
                 .into_iter()
                 .try_for_each(|fill| write_line(&mut out, "basis_fill", None, fill))
                 .and_then(|()| out.flush()),
+            #[cfg(feature = "legacy-routes")]
             Record::BasisSnapshot(snapshot) => write_line(
                 &mut out,
                 "basis_snapshot",
@@ -748,6 +757,7 @@ mod tests {
         let sink = TelemetrySink {
             tx,
             dropped: Arc::clone(&dropped),
+            #[cfg(feature = "legacy-routes")]
             fill_slots: Arc::new(tokio::sync::Semaphore::new(CHANNEL_CAPACITY)),
         };
         sink.snapshot(StrategySnapshot {

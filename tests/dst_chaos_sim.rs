@@ -2,6 +2,7 @@
 
 use aleph_exec::dst::{DstConfig, DstReport, run_dst_simulation};
 use std::collections::BTreeSet;
+#[cfg(all(feature = "legacy-routes", feature = "venue-bulk"))]
 use std::process::Command;
 use std::sync::RwLock;
 
@@ -169,6 +170,7 @@ fn dst_forced_rate_limit_429_502_and_ws_storm_recovers_cleanly() {
     assert!(r1.latency_decision_to_ack_count > 0);
 }
 
+#[cfg(all(feature = "legacy-routes", feature = "venue-bulk"))]
 #[test]
 fn cross_venue_dst_sim_cli_emits_deterministic_json_report() {
     let _guard = FORK_FLOCK_GUARD.write().unwrap_or_else(|e| e.into_inner());
@@ -238,27 +240,31 @@ fn dst_cross_day_utc_rollover_dms_daily_loss_and_ws_rollover_chaos() {
         assert_eq!(base.ws_graceful_rollovers, 0);
     }
 
-    let bin = env!("CARGO_BIN_EXE_cross_venue");
-    let out = Command::new(bin)
-        .args([
-            "dst-sim",
-            "--seed",
-            "42",
-            "--steps",
-            "160",
-            "--cross-day-rollover",
-        ])
-        .output()
-        .expect("spawn cross_venue dst-sim --cross-day-rollover");
-    assert!(
-        out.status.success(),
-        "cross_venue dst-sim --cross-day-rollover failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse rollover JSON");
-    assert_eq!(json["passed"], true);
-    assert!(json["utc_day_rollovers"].as_u64().unwrap_or(0) >= 1);
-    assert!(json["dms_blocks"].as_u64().unwrap_or(0) >= 1);
-    assert!(json["daily_loss_blocks"].as_u64().unwrap_or(0) >= 1);
-    assert!(json["ws_graceful_rollovers"].as_u64().unwrap_or(0) >= 1);
+    #[cfg(all(feature = "legacy-routes", feature = "venue-bulk"))]
+    {
+        let bin = env!("CARGO_BIN_EXE_cross_venue");
+        let out = Command::new(bin)
+            .args([
+                "dst-sim",
+                "--seed",
+                "42",
+                "--steps",
+                "160",
+                "--cross-day-rollover",
+            ])
+            .output()
+            .expect("spawn cross_venue dst-sim --cross-day-rollover");
+        assert!(
+            out.status.success(),
+            "cross_venue dst-sim --cross-day-rollover failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse rollover JSON");
+        assert_eq!(json["passed"], true);
+        assert!(json["utc_day_rollovers"].as_u64().unwrap_or(0) >= 1);
+        assert!(json["dms_blocks"].as_u64().unwrap_or(0) >= 1);
+        assert!(json["daily_loss_blocks"].as_u64().unwrap_or(0) >= 1);
+        assert!(json["ws_graceful_rollovers"].as_u64().unwrap_or(0) >= 1);
+    }
 }

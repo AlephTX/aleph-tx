@@ -1,5 +1,5 @@
 use super::{NUM_EXCHANGES, NUM_SYMBOLS, inspect_shm, parse_args, stress_inspect_shm};
-use aleph_tx::config;
+use aleph_tx::shm_reader as config;
 use anyhow::Result;
 
 pub(super) fn run() -> Result<()> {

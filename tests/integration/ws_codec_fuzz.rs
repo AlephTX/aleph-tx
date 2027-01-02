@@ -11,6 +11,7 @@ use aleph_tx::exchanges::hyperliquid::{
     OrderAction, OrderWire, PerpAsset, PerpOrder, ScheduleCancelAction, TimeInForce,
     classify_ws_response as classify_hl_ws_response,
 };
+#[cfg(feature = "venue-lighter")]
 use aleph_tx::exchanges::lighter::ws_codec::{
     LighterWsCodec, LighterWsOp, LighterWsResponseClass, classify_lighter_ws_response,
     classify_lighter_ws_value, lighter_reject_effect,
@@ -170,6 +171,7 @@ fn ref_classify_arcus(raw: &str) -> ArcusWsResponseClass {
     }
 }
 
+#[cfg(feature = "venue-lighter")]
 fn ref_classify_lighter(raw: &str) -> LighterWsResponseClass {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(val) => classify_lighter_ws_value(&val),
@@ -431,6 +433,7 @@ fn fuzz_hyperliquid_ws_codec_seeded() {
     }
 }
 
+#[cfg(feature = "venue-lighter")]
 #[test]
 fn fuzz_lighter_ws_codec_seeded() {
     let single_op = LighterWsOp::send_tx(

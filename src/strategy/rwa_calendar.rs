@@ -39,15 +39,44 @@ pub fn resolve_session_regime(now_ms: u64, mode: SessionCalendarMode) -> Session
     }
 }
 
-/// Resolve Track 03 [`crate::strategy::track_shadow::UtcSession`] with an optional explicit
-/// [`SessionCalendarMode`]. `None` preserves the legacy fixed-UTC classifier bit-for-bit;
-/// `Some(mode)` applies DST- and NYSE holiday/half-day-aware RTH detection.
+/// Canonical UTC trading session classification consistent with
+/// `scripts/research_track03_multivenue_turnover.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UtcSession {
+    UsRth,
+    UsExtended,
+    OvernightAsia,
+    Weekend,
+}
+
+/// Classify Unix epoch milliseconds into canonical UTC session buckets:
+/// - `Weekend`: Saturday / Sunday UTC
+/// - `OvernightAsia`: 00:00 <= UTC < 11:00
+/// - `UsExtended`: 11:00 <= UTC < 13:30 or 20:00 <= UTC < 24:00
+/// - `UsRth`: 13:30 <= UTC < 20:00
+pub fn classify_utc_session(now_ms: u64) -> UtcSession {
+    let days_since_unix = now_ms / 86_400_000;
+    // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6).
+    let weekday = (days_since_unix + 3) % 7;
+    if weekday >= 5 {
+        return UtcSession::Weekend;
+    }
+    let minute_of_day = ((now_ms / 60_000) % 1_440) as u32;
+    if minute_of_day < 660 {
+        UtcSession::OvernightAsia
+    } else if !(810..1_200).contains(&minute_of_day) {
+        UtcSession::UsExtended
+    } else {
+        UtcSession::UsRth
+    }
+}
+
+/// Resolve Track 03 [`UtcSession`] with an optional explicit [`SessionCalendarMode`].
+/// `None` preserves the legacy fixed-UTC classifier bit-for-bit; `Some(mode)` applies
+/// DST- and NYSE holiday/half-day-aware RTH detection.
 #[inline]
-pub fn classify_track03_utc_session(
-    now_ms: u64,
-    mode: Option<SessionCalendarMode>,
-) -> crate::strategy::track_shadow::UtcSession {
-    use crate::strategy::track_shadow::{UtcSession, classify_utc_session};
+pub fn classify_track03_utc_session(now_ms: u64, mode: Option<SessionCalendarMode>) -> UtcSession {
     let legacy = classify_utc_session(now_ms);
     let Some(mode) = mode else {
         return legacy;
@@ -653,7 +682,6 @@ mod tests {
         }
 
         // Track 03 session_calendar_mode preserves legacy UTC when None and applies NYSE holidays/early-closes when Some.
-        use crate::strategy::track_shadow::UtcSession;
         let juneteenth_11et = et_ms(2026, 6, 19, 11, 0);
         assert_eq!(
             classify_track03_utc_session(juneteenth_11et, None),
@@ -680,8 +708,6 @@ mod tests {
 
     #[test]
     fn nyse_rth_open_guard_covers_pre_open_lead_post_blackout_and_skips_holidays() {
-        use crate::strategy::track_shadow::UtcSession;
-
         // Normal winter EST trading day: Tue 2026-12-29 09:30:00 ET = 14:30:00 UTC.
         let open_est = et_ms(2026, 12, 29, 9, 30);
         // Zero lead & zero blackout always disabled.

@@ -1,8 +1,60 @@
 use super::*;
-use crate::strategy::arcus_xyz_basis::{arcus_margin_snapshot, hl_margin_snapshot};
 use aleph_domain::SystemClock;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 
 const NOW: u64 = 1_700_000_000_000;
+
+async fn spawn_mock_json<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+where
+    F: Fn(&str, &str) -> (u16, &'static str, String) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                }
+                let (code, reason, body) = h(path, "");
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = w.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), task)
+}
+
+fn test_margin_snapshot(venue: &str, collateral_asset: &str) -> VenueMarginSnapshot {
+    VenueMarginSnapshot {
+        venue: venue.to_owned(),
+        collateral_asset: collateral_asset.to_owned(),
+        equity_usd: 1000.0,
+        margin_used_usd: 0.0,
+        liquidation_distance_bps: None,
+        adl_level: crate::strategy::tail_risk::AdlRiskLevel::Low,
+    }
+}
 
 fn record(snapshot: &mut PegSnapshot, slot: usize, at: u64, px: f64, id: u64) {
     snapshot.slots[slot].observe(
@@ -23,8 +75,8 @@ fn record(snapshot: &mut PegSnapshot, slot: usize, at: u64, px: f64, id: u64) {
 
 fn assess(snapshot: &PegSnapshot, now_ms: u64) -> TailRiskAssessment {
     let venues = [
-        arcus_margin_snapshot(1000.0, 0.0, None),
-        hl_margin_snapshot(1000.0, 0.0, None),
+        test_margin_snapshot("arcus", "USDG"),
+        test_margin_snapshot("trade_xyz", "USDC"),
     ];
     snapshot
         .assess(now_ms, &venues, &TailRiskConfig::default())
@@ -129,129 +181,9 @@ async fn disabled_legacy_feed_and_preflight_remain_reduce_only() {
 }
 
 #[tokio::test]
-async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappears() {
-    use super::super::live_exec::{DispatchLoopStep, ShutdownSignalProbe, dispatch_live_action};
-    use super::super::live_gates::check_tail_risk_gate;
-    use super::super::live_reconcile::LiveStaticCtx;
-    use super::super::tests::seq::setup_test_env;
-    use crate::runtime::app_harness::ShutdownLatch;
-    use crate::runtime::live_dispatch::default_live_exposure_ledger;
-    use crate::strategy::arcus_xyz_basis::BasisAction;
-    use std::sync::{Arc, Mutex};
-    let root = std::env::temp_dir().join(format!("xyz-peg-check-{}", uuid::Uuid::new_v4()));
-    let (cfg, handles, journal, gateway, mut state, valuation) = setup_test_env(
-        "http://127.0.0.1:1".into(),
-        "http://127.0.0.1:1".into(),
-        &root,
-        100.into(),
-        101.into(),
-        100.into(),
-        101.into(),
-    );
-    let clock = SystemClock;
-    let now = clock.now_unix_ms();
-    let mut snapshot = PegSnapshot::default();
-    for slot in &mut snapshot.slots {
-        slot.observe(
-            Some(Trade {
-                price: 1.0,
-                fair_price: 1.0,
-                bid_price: 1.0,
-                ask_price: 1.0,
-                source_ms: now,
-                max_source_ms: now,
-                id: 42,
-                cross_legs: None,
-            }),
-            now,
-            0,
-        );
-    }
-    let (tx, pegs) = watch::channel(snapshot);
-    let ctx = LiveStaticCtx {
-        pegs,
-        handles: &handles,
-        cfg: &cfg,
-        journal: &journal,
-        exposure_ledger: default_live_exposure_ledger(),
-        telemetry: None,
-        session_start_equity: 1000.0,
-        gateway: &gateway,
-        clock: &clock,
-        shutdown_done: std::sync::atomic::AtomicBool::new(false),
-        defer_shutdown_to_portfolio: None,
-    };
-    let entry = BasisAction::EnterPairIoc {
-        direction_arcus_buy: true,
-        qty: 1.into(),
-        arcus_limit_px: 101.into(),
-        xyz_limit_px: 100.into(),
-        raw_edge_bp: 20.0,
-        req_edge_bp: 5.0,
-        brake_scale: 1.0,
-    };
-    assert!(
-        !check_tail_risk_gate(&ctx, &mut state, &valuation, &entry, now, true, false)
-            .await
-            .unwrap()
-    );
-    tx.send_modify(|snapshot| {
-        snapshot.slots[1].observe(None, now, 0);
-        snapshot.slots[4].observe(None, now, 0);
-    });
-    let probe = ShutdownSignalProbe {
-        latch: &ShutdownLatch::new(),
-        signal_name: &Arc::new(Mutex::new("test")),
-        panic_flag: &std::sync::atomic::AtomicBool::new(false),
-    };
-    let before = std::fs::read(&cfg.journal_path).unwrap();
-    let step = dispatch_live_action(&ctx, &mut state, &valuation, entry, now, true, &probe)
-        .await
-        .unwrap();
-    assert!(matches!(step, DispatchLoopStep::Continue));
-    assert_eq!(std::fs::read(&cfg.journal_path).unwrap(), before);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn legacy_profile_omitting_public_peg_option_deserializes_disabled() {
-    let example = include_str!("../../../../../config.arcus_xyz_basis.example.toml");
-    let legacy = example.replace("live_peg_sources_enabled = false", "");
-    let cfg: crate::strategy::arcus_xyz_basis::ArcusXyzBasisConfig =
-        toml::from_str(&legacy).unwrap();
-    assert!(!cfg.live_peg_sources_enabled);
-}
-
-#[test]
-fn enabling_real_peg_inputs_enforces_the_topology_policy_even_on_direct_canary_start() {
-    let mut cfg = super::super::tests::example_cfg();
-    cfg.dry_run = false;
-    cfg.live_peg_sources_enabled = true;
-    cfg.tail_risk.depeg_reduce_only_bps = 31.0;
-    assert!(
-        cfg.validate_canary_caps()
-            .unwrap_err()
-            .to_string()
-            .contains("depeg_reduce_only_bps")
-    );
-    cfg.tail_risk.depeg_reduce_only_bps = 30.0;
-    cfg.tail_risk.depeg_halt_bps = 76.0;
-    assert!(
-        cfg.validate_canary_caps()
-            .unwrap_err()
-            .to_string()
-            .contains("depeg_halt_bps")
-    );
-}
-
-#[tokio::test]
 async fn public_probe_http_failures_invalid_json_and_oversize_never_supply_votes() {
-    use super::super::tests::seq::spawn_mock_json;
     use aleph_domain::VirtualClock;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let faults = Arc::new(AtomicBool::new(false));
     let enabled = Arc::clone(&faults);
@@ -293,11 +225,7 @@ async fn public_probe_http_failures_invalid_json_and_oversize_never_supply_votes
 
 #[tokio::test]
 async fn bitstamp_minute_first_falls_back_to_hour_only_when_empty() {
-    use super::super::tests::seq::spawn_mock_json;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let hour_hits = Arc::new(AtomicUsize::new(0));
     let minute_empty = Arc::new(AtomicBool::new(false));
     let hour_hits_srv = Arc::clone(&hour_hits);

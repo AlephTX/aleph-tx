@@ -104,9 +104,10 @@ async fn cross_stablecoin_blocks_voluntary_parity_exit_while_keeping_mandatory_e
         orders_after_entry
     );
 
-    // At max_hold_ms (`timed_out == true`), mandatory timeout exit MUST execute on 1:1 parity
-    // fallback even with `fx = None`, leaving `realized_edge_bps == None` and `fx_basis == "missing"`.
-    let t_timeout = t0 + 60_000;
+    // Past max_hold_ms (`timed_out == true`, +5s slack for monotonic entry exec_ms), mandatory
+    // timeout exit MUST execute on 1:1 parity fallback even with `fx = None`, leaving
+    // `realized_edge_bps == None` and `fx_basis == "missing"`.
+    let t_timeout = t0 + 60_000 + 5_000;
     p.set_book(mk_book(t_timeout, "100.23", "100.25"));
     h.set_book(mk_book(t_timeout, "100.18", "100.20"));
     let timed = coord
@@ -458,9 +459,10 @@ async fn implausible_depeg_fx_blocks_voluntary_exits_and_never_aborts_mandatory_
             "{label}: zero voluntary orders allowed"
         );
 
-        // Mandatory timeout at t0 + max_hold_ms with the SAME implausible FX: MUST NOT Err/overflow,
-        // MUST execute flat on 1:1 fallback with `realized_edge_bps == None` & `fx_basis == "missing"`!
-        let t_out = t0 + 60_000;
+        // Mandatory timeout past t0 + max_hold_ms (+5s slack for entry exec_ms) with the SAME
+        // implausible FX: MUST NOT Err/overflow, MUST execute flat on 1:1 fallback with
+        // `realized_edge_bps == None` & `fx_basis == "missing"`!
+        let t_out = t0 + 60_000 + 5_000;
         let mut bad_fx_out = bad_fx;
         bad_fx_out.observed_at_ms = t_out;
         if short_primary {

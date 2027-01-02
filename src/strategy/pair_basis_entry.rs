@@ -13,6 +13,7 @@ use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::ExecutionJournalRecord as Record;
 
 #[cfg(test)]
+#[cfg(feature = "legacy-routes")]
 pub(crate) use exit_guard::compute_passive_post_only_price;
 pub(in super::super) use exit_guard::{DispatchGate, ExitDispatchPlan, ExitGuard};
 pub(crate) use exit_guard::{PassivePriceInputs, prepare_passive_leg1_price};

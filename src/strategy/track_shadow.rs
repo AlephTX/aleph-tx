@@ -2290,38 +2290,7 @@ fn default_track03_account_fee_status() -> String {
     "public_tier0_unverified".to_string()
 }
 
-/// Canonical UTC trading session classification consistent with
-/// `scripts/research_track03_multivenue_turnover.py`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UtcSession {
-    UsRth,
-    UsExtended,
-    OvernightAsia,
-    Weekend,
-}
-
-/// Classify Unix epoch milliseconds into canonical UTC session buckets:
-/// - `Weekend`: Saturday / Sunday UTC
-/// - `OvernightAsia`: 00:00 <= UTC < 11:00
-/// - `UsExtended`: 11:00 <= UTC < 13:30 or 20:00 <= UTC < 24:00
-/// - `UsRth`: 13:30 <= UTC < 20:00
-pub fn classify_utc_session(now_ms: u64) -> UtcSession {
-    let days_since_unix = now_ms / 86_400_000;
-    // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6).
-    let weekday = (days_since_unix + 3) % 7;
-    if weekday >= 5 {
-        return UtcSession::Weekend;
-    }
-    let minute_of_day = ((now_ms / 60_000) % 1_440) as u32;
-    if minute_of_day < 660 {
-        UtcSession::OvernightAsia
-    } else if !(810..1_200).contains(&minute_of_day) {
-        UtcSession::UsExtended
-    } else {
-        UtcSession::UsRth
-    }
-}
+pub use crate::strategy::rwa_calendar::{UtcSession, classify_utc_session};
 
 /// Top-of-book snapshot with L1 sizes and local receipt time for Track 03 shadow replay.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]

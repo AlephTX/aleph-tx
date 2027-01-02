@@ -2,7 +2,9 @@ use super::{
     HlWsCache, LocatedOrder, MAX_HL_CACHED_ORDERS, MAX_HL_SEEN_TIDS, UserFill,
     should_replace_hl_order,
 };
+#[cfg(feature = "legacy-routes")]
 use rust_decimal::Decimal;
+#[cfg(feature = "legacy-routes")]
 use std::collections::HashMap;
 
 impl HlWsCache {
@@ -80,6 +82,7 @@ impl HlWsCache {
                 .is_none_or(|known| known.eq_ignore_ascii_case(cloid))
     }
 
+    #[cfg(feature = "legacy-routes")]
     pub(super) fn complete_fill_time_ms(
         &self,
         cloid: &str,

@@ -25,7 +25,7 @@ use crate::exchanges::hyperliquid::{
     cancel_hl_by_cloid_ws_or_rest_traced, resolve_hl_trading_account, submit_hl_orders_ws_or_rest,
     validate_hex,
 };
-use crate::runtime::runners::entropy_lighter::SharedHlPrivateWs;
+use crate::runtime::hl_private_ws::SharedHlPrivateWs;
 use crate::strategy::basis_core::NormalizedLegBook;
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};

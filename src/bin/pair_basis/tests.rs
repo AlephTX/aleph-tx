@@ -288,3 +288,39 @@ fn help_flags_and_e4_producer_guard_prevent_offline_smoke_failures() {
         );
     }
 }
+
+#[test]
+fn check_modes_fail_closed_on_uncompiled_live_venues() {
+    let portfolio = load_portfolio_config("config.pair_basis.canary_zero_lighter.example.toml")
+        .expect("parse zero-Lighter portfolio example");
+    let expanded = portfolio
+        .expand_and_validate()
+        .expect("validate zero-Lighter portfolio example");
+    assert!(!expanded.is_empty());
+    for (pair_cfg, _) in &expanded {
+        assert!(ensure_compiled_venues_for_pair(pair_cfg).is_ok());
+    }
+
+    let mut cfg = expanded[0].0.clone();
+    cfg.dry_run = false;
+    assert!(ensure_compiled_venues_for_pair(&cfg).is_ok());
+
+    for dry_run in [false, true] {
+        cfg.dry_run = dry_run;
+        cfg.primary.venue = VenueKind::Arcus;
+        cfg.hedge.venue = VenueKind::Lighter;
+        let lighter_res = ensure_compiled_venues_for_pair(&cfg);
+        assert_eq!(lighter_res.is_ok(), cfg!(feature = "venue-lighter"));
+        if let Err(err) = lighter_res {
+            assert!(err.to_string().contains("venue-lighter"), "{err}");
+        }
+
+        cfg.primary.venue = VenueKind::Bulk;
+        cfg.hedge.venue = VenueKind::TradeXyz;
+        let bulk_res = ensure_compiled_venues_for_pair(&cfg);
+        assert_eq!(bulk_res.is_ok(), cfg!(feature = "venue-bulk"));
+        if let Err(err) = bulk_res {
+            assert!(err.to_string().contains("venue-bulk"), "{err}");
+        }
+    }
+}
