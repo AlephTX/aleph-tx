@@ -49,21 +49,34 @@ pub(crate) fn arcus_terminal_reason_matches_intent(
         "MARKET_HALTED" => true,
         // Routine user/DMS cancels apply only to CANCELED non-IOC (resting) orders.
         "USER_CANCELED" | "SCHEDULED_CANCEL" => is_canceled && is_ioc != Some(true),
+        // Official Arcus OpenAPI CancelReason values for IOC cancellations.
+        "IOC_UNFILLED" | "IOC_PARTIALLY_FILLED" => is_canceled && is_ioc != Some(false),
         // Intent-bound terminal outcomes that can appear on either CANCELED or REJECTED.
         "IOC_CANCELED" => (is_canceled || is_rejected) && is_ioc != Some(false),
         "POST_ONLY_WOULD_CROSS" => (is_canceled || is_rejected) && is_post_only != Some(false),
         "REDUCE_ONLY_WOULD_INCREASE" => (is_canceled || is_rejected) && reduce_only != Some(false),
-        // Documented venue/placement terminal rejections and risk-engine cancels (never modify reuse).
-        "SELF_TRADE_PREVENTION"
+        // Canonical Arcus OpenAPI placement RejectionReason values + legacy aliases (never modify reuse).
+        "SELF_TRADE"
+        | "SELF_TRADE_PREVENTION"
+        | "UNDERCOLLATERALIZED"
         | "INSUFFICIENT_MARGIN"
+        | "COULD_NOT_FILL"
         | "INSUFFICIENT_LIQUIDITY"
+        | "FOK_FAILED"
         | "MIN_NOTIONAL"
         | "MAX_POSITION_EXCEEDED"
+        | "POSITION_SIZE_CAP_EXCEEDED"
+        | "OPEN_INTEREST_CAP_EXCEEDED"
+        | "OPEN_ORDER_CAP_EXCEEDED"
+        | "TOO_MANY_CLIENT_IDS"
         | "PRICE_BAND"
+        | "FILL_WILL_EXCEED_TRADING_BOUND"
+        | "PRICE_WILL_EXCEED_MAXIMUM_OUTSIDE_RTH_TRADING_BOUND"
+        | "ORDER_WILL_TAKE_LIQUIDITY_DURING_MARKET_HALT"
         | "MARKET_POST_ONLY"
         | "EXPIRED" => is_canceled || is_rejected,
-        // Reject MODIFY_CANCELED, MODIFY_*, AMEND_*, DUPLICATE_CLIENT_ID, ORDER_NOT_FOUND_FOR_CANCEL,
-        // empty strings, and unknown future qualifiers fail-closed.
+        // Reject MODIFY_CANCELED, MODIFY_*, AMEND_*, DUPLICATE_CLIENT_ID, ORDER_NOT_FOUND*,
+        // TPSL placement errors, empty strings, and unknown future qualifiers fail-closed.
         _ => false,
     }
 }
@@ -670,3 +683,5 @@ pub(super) fn units(value: Decimal, step: Decimal) -> Result<u64> {
 #[cfg(test)]
 #[path = "arcus/core_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod ws_fmea_tests;

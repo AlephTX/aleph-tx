@@ -211,21 +211,26 @@ impl TrackedOrderFills {
         self.non_ioc_execution |=
             !fill.role.eq_ignore_ascii_case("taker") || fill.liquidation.is_some();
         if let Some(effect) = fill.position_effect.as_deref() {
-            // Fail-closed positive whitelist: reject opposite-side, empty, and unknown qualifiers
-            // even when reduce_only is false.
+            // Canonical Arcus AsyncAPI `positionEffect` positive whitelist (8 values):
+            // reject opposite-side, empty, and unknown qualifiers even when reduce_only is false.
             let side_valid = match side {
                 ArcusSide::Buy => {
                     effect.eq_ignore_ascii_case("OPEN_LONG")
+                        || effect.eq_ignore_ascii_case("ADD_LONG")
                         || effect.eq_ignore_ascii_case("CLOSE_SHORT")
+                        || effect.eq_ignore_ascii_case("FLIP_SHORT_TO_LONG")
                 }
                 ArcusSide::Sell => {
                     effect.eq_ignore_ascii_case("OPEN_SHORT")
+                        || effect.eq_ignore_ascii_case("ADD_SHORT")
                         || effect.eq_ignore_ascii_case("CLOSE_LONG")
+                        || effect.eq_ignore_ascii_case("FLIP_LONG_TO_SHORT")
                 }
             };
             if !side_valid {
                 return false;
             }
+            // Only pure closing effects satisfy a reduce_only submission.
             self.inconsistent_close |= !effect.eq_ignore_ascii_case(match side {
                 ArcusSide::Buy => "CLOSE_SHORT",
                 ArcusSide::Sell => "CLOSE_LONG",
