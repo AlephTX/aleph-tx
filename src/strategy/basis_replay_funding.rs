@@ -402,6 +402,7 @@ impl FundingTimelineTracker {
         !self.held_without_funding_clock && self.unverified_count() == 0
     }
 
+    #[cfg(feature = "research-replay")]
     pub(super) fn has_clock_gap(&self) -> bool {
         self.held_without_funding_clock || self.has_passive_clock_gap()
     }

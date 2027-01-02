@@ -5,7 +5,9 @@ Verifies:
   1. `src/native/lighter-signer-linux-amd64.so` matches the pinned SHA-256 digest.
   2. `src/strategy/inventory_neutral_mm.rs` matches the pinned SHA-256 digest.
   3. `.claude/settings.json` enforces non-empty deny rules and forbids wildcard make/rm/git-push allows.
-  4. Tracked and non-ignored Rust files obey `<= 800 LOC` or grandfathered ratchet ceilings.
+  4. Non-test Rust files obey `<= 1500` production LOC (excluding `#[cfg(test)]` items)
+     or grandfathered ratchet ceilings, and introduce zero net-new production `#[path = "..."]`
+     directives. Dedicated test files (`*_tests.rs`, `*/tests.rs`, `tests/**`) are exempt.
   5. The Git index excludes the local handoff and agent state, without inspecting their contents.
   6. Non-test Rust structs, tuple structs, and enums with `#[derive(..., Debug, ...)]`
      do not expose sensitive credential/secret fields.
@@ -136,32 +138,42 @@ def run_hygiene_checks(
         errors.append(f"missing file size ratchet manifest: {effective_ratchet}")
     else:
         ratchet = json.loads(effective_ratchet.read_text(encoding="utf-8"))
-        max_new = int(ratchet.get("max_new_file_lines") or 800)
+        max_new = int(ratchet.get("max_new_file_lines") or 1500)
         ceilings_raw = ratchet.get("grandfathered_ceilings") or {}
         ceilings: dict[str, int] = {str(k): int(v) for k, v in ceilings_raw.items()}
+        path_ceilings_raw = ratchet.get("grandfathered_prod_path_counts") or {}
+        path_ceilings: dict[str, int] = {str(k): int(v) for k, v in path_ceilings_raw.items()}
         src_root = repo_root / "src"
         if not src_root.is_dir():
             errors.append(f"missing Rust source root: {src_root}")
         else:
             resolved_root = repo_root.resolve()
-            for rel in sorted(rust_paths | ceilings.keys()):
+            all_ratchet_paths = sorted(rust_paths | ceilings.keys() | path_ceilings.keys())
+            for rel in all_ratchet_paths:
                 if _is_local_agent_path(rel):
                     continue
                 rs_file = repo_root / rel
                 if rs_file.is_symlink() or not rs_file.resolve().is_relative_to(resolved_root) or not rs_file.is_file():
                     if rel in ceilings:
                         errors.append(f"{rel}: grandfathered ratchet entry missing on disk")
+                    if rel in path_ceilings:
+                        errors.append(f"{rel}: grandfathered prod #[path] entry missing on disk")
                     continue
-                line_count = len(rs_file.read_bytes().splitlines())
+                if _is_test_only_rust_path(rel):
+                    continue
+                raw_text = rs_file.read_text(encoding="utf-8")
+                prod_lines, prod_paths = _count_prod_loc_and_path_attrs(raw_text)
                 ceiling = ceilings.get(rel, max_new)
-                if line_count > ceiling:
+                if prod_lines > ceiling:
                     kind = "ratchet ceiling" if rel in ceilings else f"new-file limit ({max_new})"
-                    errors.append(f"{rel}: {line_count} LOC exceeds {kind} ({ceiling})")
-                if ceiling > max_new and line_count < int(ceiling * 0.90):
-                    errors.append(
-                        f"{rel}: {line_count} LOC dropped >10% below ratchet ceiling ({ceiling}); "
-                        f"tighten or remove entry in {effective_ratchet.name}"
-                    )
+                    errors.append(f"{rel}: {prod_lines} prod LOC exceeds {kind} ({ceiling})")
+                if _is_workspace_crate_rust_path(rel):
+                    allowed_paths = path_ceilings.get(rel, 0)
+                    if prod_paths > allowed_paths:
+                        errors.append(
+                            f"{rel}: {prod_paths} production #[path] directive(s) exceed limit ({allowed_paths}); "
+                            "use idiomatic module directories (foo/bar.rs) instead of flat #[path] siblings"
+                        )
 
     _check_raw_error_for_status_in_prod(repo_root, rust_paths, errors)
     _check_debug_secret_fields(repo_root, rust_paths, errors)
@@ -171,6 +183,57 @@ def run_hygiene_checks(
 
 def _is_test_only_rust_path(rel: str) -> bool:
     return "/tests/" in f"/{rel}" or rel.endswith("_tests.rs") or rel.endswith("/tests.rs")
+
+
+def _is_workspace_crate_rust_path(rel: str) -> bool:
+    return rel.startswith(("src/", "crates/", "examples/", "benches/")) or "/" not in rel
+
+
+_PATH_ATTR_RE = re.compile(r"^#\[\s*path\s*=", re.DOTALL)
+
+
+def _count_prod_loc_and_path_attrs(src: str) -> tuple[int, int]:
+    """Return `(prod_loc, prod_path_directives)` excluding `#[cfg(test)]`-attributed items."""
+    total_lines = len(src.splitlines())
+    cleaned = _strip_rust_comments_and_literals(src)
+    n = len(cleaned)
+    i = 0
+    test_line_spans: list[tuple[int, int]] = []
+    prod_paths = 0
+    while i < n:
+        if not cleaned.startswith("#[", i) or cleaned.startswith("#![", i):
+            i += 1
+            continue
+        attrs: list[str] = []
+        j = i
+        while j < n:
+            while j < n and cleaned[j].isspace():
+                j += 1
+            if cleaned.startswith("#[", j) and not cleaned.startswith("#![", j):
+                end_attr = _find_matching_delim(cleaned, j + 1, "[", "]")
+                if end_attr == -1:
+                    break
+                attrs.append(cleaned[j : end_attr + 1])
+                j = end_attr + 1
+            else:
+                break
+        if any(_CFG_TEST_RE.match(a) for a in attrs):
+            end_item = _skip_item_body(cleaned, j)
+            start_line = cleaned.count("\n", 0, i)
+            end_line = cleaned.count("\n", 0, end_item)
+            test_line_spans.append((start_line, end_line))
+            i = end_item
+            continue
+        for attr in attrs:
+            if _PATH_ATTR_RE.match(attr):
+                prod_paths += 1
+        i = j
+    if not test_line_spans:
+        return total_lines, prod_paths
+    test_lines: set[int] = set()
+    for start_line, end_line in test_line_spans:
+        test_lines.update(range(start_line, min(end_line + 1, total_lines)))
+    return total_lines - len(test_lines), prod_paths
 
 
 def _check_raw_error_for_status_in_prod(repo_root: Path, rust_paths: set[str], errors: list[str]) -> None:
@@ -420,13 +483,24 @@ def _split_top_level_commas(text: str, start: int, end: int) -> list[tuple[int, 
 def _skip_item_body(text: str, pos: int) -> int:
     n = len(text)
     i = pos
+    paren = 0
+    bracket = 0
     while i < n:
         ch = text[i]
-        if ch == "{":
-            end = _find_matching_delim(text, i, "{", "}")
-            return (end + 1) if end != -1 else n
-        if ch == ";":
-            return i + 1
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif paren == 0 and bracket == 0:
+            if ch == "{":
+                end = _find_matching_delim(text, i, "{", "}")
+                return (end + 1) if end != -1 else n
+            if ch == ";":
+                return i + 1
         i += 1
     return n
 

@@ -5,7 +5,8 @@ managed_units=(
   aleph-tx-feeder.service aleph-tx-monitor.service aleph-tx-live.service
   aleph-tx-arcus-xyz.service aleph-tx-pair-basis.service
   aleph-tx-flywheel.service aleph-tx-alert@.service
-  aleph-tx-flywheel.timer aleph-perp-capture-crypto.service
+  aleph-tx-flywheel.timer aleph-tx-telemetry-prune.service
+  aleph-tx-telemetry-prune.timer aleph-perp-capture-crypto.service
   aleph-perp-capture-rwa.service aleph-perp-capture-bulk.service
 )
 trading_units=(
@@ -42,9 +43,19 @@ with open(sys.argv[1]) as f: print(json.load(f)["id"])' "$1/release.json"
 }
 
 matches_snapshot() {
-  "$python_bin" -c 'import json, sys
-with open(sys.argv[1]) as f: m = json.load(f)
-sys.exit((m.get("id"), m.get("source_sha256"), m.get("base_commit")) != tuple(sys.argv[2:]))' "$1/release.json" "$2" "$3" "$4"
+  "$python_bin" -E -S -B -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    m = json.load(f)
+expected = tuple(sys.argv[2:5])
+actual = (m.get("id"), m.get("source_sha256"), m.get("base_commit"))
+if actual != expected:
+    sys.exit(1)
+expected_layout = sys.argv[5] if len(sys.argv) > 5 else ""
+if expected_layout:
+    actual_layout = m.get("release_layout", "current")
+    if actual_layout != expected_layout:
+        sys.exit(1)
+sys.exit(0)' "$1/release.json" "$2" "$3" "$4" "${5:-}"
 }
 
 sha256_gen() {
@@ -72,23 +83,31 @@ sha256_check() {
 
 verify_release_sha256sums() {
   local rel_dir=$1
+  local mode=${2:-}
+  local expected_layout=${3:-}
   local sums_path="$rel_dir/SHA256SUMS"
-  local -a required_bins=(feeder-app perp-capture cross_venue lighter_inventory_mm)
+  local -a required_bins=()
+  local -a legacy_base_bins=(feeder-app perp-capture cross_venue lighter_inventory_mm)
   local -a manifest_bins=(arcus_xyz_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover)
-  local layout=current
-  if [[ "${2:-}" == archive ]]; then
-    # Binary manifests predate pair_basis. A later systemd-SHA256SUMS
-    # backfill alone cannot identify a release as having modern binaries.
-    layout=$("$python_bin" -E -S -B -c '
+  local layout
+  layout=$("$python_bin" -E -S -B -c '
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
 meta = root / "release.json"
 if meta.is_symlink() or not meta.is_file():
     sys.exit("Missing or symlinked release.json")
 data = json.loads(meta.read_text(encoding="utf-8"))
 if not isinstance(data, dict):
     sys.exit("Invalid release.json")
-if "systemd_manifest" in data or "systemd_manifest_version" in data:
+if "release_layout" in data:
+    raw = data["release_layout"]
+    if not isinstance(raw, str) or raw not in {"current", "lean_pair_basis"}:
+        sys.exit(f"Unsupported release_layout in {meta}: {raw!r}")
+    print(raw)
+elif mode != "archive":
+    print("current")
+elif "systemd_manifest" in data or "systemd_manifest_version" in data:
     print("current")
 elif (root / "bin/pair_basis").exists() or (root / "bin/pair_basis").is_symlink():
     print("current")
@@ -96,12 +115,24 @@ elif (root / "bin/lighter_queue_mm").exists() or (root / "bin/lighter_queue_mm")
     print("queue")
 else:
     print("early")
-' "$rel_dir") || return 1
+' "$rel_dir" "$mode") || return 1
+  if [[ -n "$expected_layout" && "$layout" != "$expected_layout" ]]; then
+    printf 'SHA256SUMS verification failed: release layout mismatch in %s (got %s, expected %s)\n' \
+      "$rel_dir" "$layout" "$expected_layout" >&2
+    return 1
   fi
   case "$layout" in
-    current) required_bins+=("${manifest_bins[@]}" pair_basis lighter_queue_mm) ;;
-    queue) required_bins+=("${manifest_bins[@]}" lighter_queue_mm) ;;
+    lean_pair_basis)
+      required_bins=(feeder-app perp-capture pair_basis)
+      ;;
+    current)
+      required_bins=("${legacy_base_bins[@]}" "${manifest_bins[@]}" pair_basis lighter_queue_mm)
+      ;;
+    queue)
+      required_bins=("${legacy_base_bins[@]}" "${manifest_bins[@]}" lighter_queue_mm)
+      ;;
     early)
+      required_bins=("${legacy_base_bins[@]}")
       if [[ -e "$sums_path" || -L "$sums_path" ]]; then
         required_bins+=("${manifest_bins[@]}")
       fi
@@ -769,6 +800,9 @@ apply_planned_unit_archive() {
         continue
       fi
       unit_archive_mutated=1
+      if [[ "$unit" == *.timer ]]; then
+        run_priv systemctl disable --now "$unit" >/dev/null 2>&1 || true
+      fi
       run_priv rm -f "$systemd_dir/$unit" || return 1
     fi
   done

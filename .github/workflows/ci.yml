@@ -27,6 +27,7 @@ jobs:
         with:
           python-version: "3.11"
       - uses: taiki-e/install-action@cargo-deny
+      - uses: taiki-e/install-action@cargo-nextest
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
@@ -42,7 +43,8 @@ jobs:
       - run: cargo deny check licenses bans sources
       - name: Test workspace, DST seed sweep and CLI, Go and research
         run: make test
-      - run: cargo test --workspace --locked --tests
+      - name: Check default-feature workspace compilation (with dev-dependencies unified)
+        run: cargo check --workspace --locked --tests
 
   verify-miri-and-python:
     runs-on: ubuntu-latest
@@ -84,7 +86,7 @@ jobs:
           shared-key: verify-release-v1
       - name: Build portable Linux release and verify RPATH
         run: |
-          make build-release-portable
+          ALEPH_BUILD_GIT_COMMIT=ci-portable make build-release-portable
           dyn_info="$(readelf -d target/release/cross_venue)"
           echo "$dyn_info"
           echo "$dyn_info" | grep -q '\$ORIGIN/../lib'

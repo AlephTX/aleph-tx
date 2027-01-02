@@ -17,6 +17,14 @@ polkit_dir="${ALEPH_POLKIT_DIR:-/etc/polkit-1/rules.d}"
 needrestart_dir="${ALEPH_NEEDRESTART_DIR:-/etc/needrestart/conf.d}"
 status_url="${ALEPH_STATUS_URL:-http://127.0.0.1:8765/api/status}"
 python_bin="${ALEPH_PYTHON_BIN:-/usr/bin/python3}"
+release_layout="${ALEPH_RELEASE_LAYOUT:-current}"
+case "$release_layout" in
+  current|lean_pair_basis) ;;
+  *)
+    printf 'Unsupported ALEPH_RELEASE_LAYOUT=%s (expected current or lean_pair_basis).\n' "$release_layout" >&2
+    exit 1
+    ;;
+esac
 dest="$root/releases/$release"
 
 run_priv() {
@@ -191,6 +199,7 @@ activate_release() {
   host_cpus=$(nproc 2>/dev/null || printf '0')
   if [[ "$host_cpus" -eq 2 ]]; then
     for aff_unit in aleph-tx-arcus-xyz.service aleph-tx-pair-basis.service; do
+      [[ -f "$dest/systemd/$aff_unit" ]] || continue
       local dropin_dir="$systemd_dir/${aff_unit}.d"
       local dropin_file="$dropin_dir/10-2vcpu-affinity.conf"
       if [[ ! -e "$dropin_file" ]]; then
@@ -253,7 +262,7 @@ if [[ -f "$root/.pending_install" ]]; then
       "$pending_install_rel" "$pending_install_rel" "$release" >&2
     exit 1
   fi
-  if [[ ! -d "$dest" || -L "$dest" ]] || ! matches_snapshot "$dest" "$release" "$source_sha" "$commit"; then
+  if [[ ! -d "$dest" || -L "$dest" ]] || ! matches_snapshot "$dest" "$release" "$source_sha" "$commit" "$release_layout"; then
     printf 'Incomplete first install %s does not match source metadata.\n' "$release" >&2
     exit 1
   fi
@@ -290,7 +299,7 @@ if [[ -e "$root/current" || -L "$root/current" ]]; then
   # or staging a new release that depends on this rollback target.
   verify_release_sha256sums "$prev_release" archive || exit 1
   if [[ "$prev_name" == "$release" ]]; then
-    if ! matches_snapshot "$dest" "$release" "$source_sha" "$commit"; then
+    if ! matches_snapshot "$dest" "$release" "$source_sha" "$commit" "$release_layout"; then
       printf 'Release ID already in use for different source metadata.\n' >&2
       exit 1
     fi
@@ -414,7 +423,7 @@ if [[ -e "$dest" || -L "$dest" ]]; then
     printf 'Release ID already in use: %s\n' "$release" >&2
     exit 1
   fi
-  if [[ -e "$dest/release.json" ]] && ! matches_snapshot "$dest" "$release" "$source_sha" "$commit"; then
+  if [[ -e "$dest/release.json" ]] && ! matches_snapshot "$dest" "$release" "$source_sha" "$commit" "$release_layout"; then
     printf 'Failed attempt for this release ID has different source metadata.\n' >&2
     exit 1
   fi
@@ -425,15 +434,20 @@ if [[ -e "$dest" || -L "$dest" ]]; then
 fi
 stage=$(run_priv mktemp -d "$root/releases/.stage-$release.XXXXXXXX")
 run_priv touch "$stage/.staging"
-printf '{"id":"%s","source_sha256":"%s","base_commit":"%s","systemd_manifest":"systemd-SHA256SUMS","systemd_manifest_version":2}\n' "$release" "$source_sha" "$commit" |
+printf '{"id":"%s","source_sha256":"%s","base_commit":"%s","release_layout":"%s","systemd_manifest":"systemd-SHA256SUMS","systemd_manifest_version":2}\n' \
+  "$release" "$source_sha" "$commit" "$release_layout" |
   run_priv tee "$stage/release.json" >/dev/null
 run_priv chmod 0755 "$stage"
 run_priv mv "$stage" "$dest"
 run_priv install -d -m 0755 "$dest/bin" "$dest/lib" "$dest/dashboard" "$dest/examples" "$dest/scripts" "$dest/systemd"
 
-release_bins=(arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm)
-if [[ -f target/release/track01_track02_shadow ]]; then
-  release_bins+=(track01_track02_shadow)
+if [[ "$release_layout" == "lean_pair_basis" ]]; then
+  release_bins=(pair_basis)
+else
+  release_bins=(arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm)
+  if [[ -f target/release/track01_track02_shadow ]]; then
+    release_bins+=(track01_track02_shadow)
+  fi
 fi
 bin_paths=(feeder/feeder-app feeder/perp-capture)
 for bin_name in "${release_bins[@]}"; do
@@ -442,7 +456,7 @@ done
 run_priv install -m 0755 "${bin_paths[@]}" "$dest/bin/"
 run_priv install -m 0644 src/native/lighter-signer-linux-amd64.so "$dest/lib/"
 generate_release_sha256sums "$dest"
-verify_release_sha256sums "$dest"
+verify_release_sha256sums "$dest" "" "$release_layout"
 run_priv install -m 0644 examples/{crypto_funding_paper,equity_basis_paper}.json "$dest/examples/"
 run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,quote_consumption,archive_health,sync_monitor_env,preflight_node}.py "$dest/"
 run_priv install -m 0755 deploy/oasis/rollback.sh "$dest/rollback.sh"
@@ -451,7 +465,15 @@ run_priv install -m 0644 deploy/oasis/release-state.sh "$dest/"
 run_priv install -m 0755 \
   scripts/{capture_timing,archive_public_capture,inventory_public_sources,quant_lakehouse,flywheel_sync,live_attribution,perp_rolling_runner,run_oos_validation_gate,ant_rth_replay,rth_ant_prereg_tool,onboard_exchange_env,verify_venue_readiness,aleph_sealed_eval_gateway,dead_hypothesis_gate,lakehouse_grid,pair_basis_attribution,pair_basis_egress,pair_basis_egress_checks,pair_basis_egress_history,pair_basis_egress_sample,pair_basis_evidence,pair_basis_journal,pair_basis_stop_capacity,pair_basis_stop_capture}.py \
   "$dest/scripts/"
+staged_units=()
 for unit in "${managed_units[@]}"; do
+  if [[ "$release_layout" == "lean_pair_basis" ]] &&
+     [[ "$unit" == "aleph-tx-live.service" || "$unit" == "aleph-tx-arcus-xyz.service" ]]; then
+    continue
+  fi
+  staged_units+=("$unit")
+done
+for unit in "${staged_units[@]}"; do
   run_priv install -m 0644 "deploy/oasis/$unit" "$dest/systemd/"
 done
 generate_systemd_sha256sums "$dest"
@@ -485,12 +507,17 @@ done
 "$python_bin" -E -S -B "$dest/scripts/live_attribution.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/pair_basis_egress.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/preflight_node.py" --help >/dev/null
+"$python_bin" -E -S -B "$dest/telemetry_store.py" --help >/dev/null
 "$dest/bin/perp-capture" -check -duration 5m -binance BTCUSDT -arcus-ws NVDA-USD -arcus-trades -arcus-funding-interval 5m \
   -hyperliquid io:NVDA -hl-fast-book -hl-trades -hl-funding-interval 5m \
   -lighter 110 -lighter-trades -lighter-robinhood 15 -lighter-robinhood-trades -lighter-clock-refresh 4m >/dev/null
 
-# A dry replay checks the deployed executable and native loader before switching releases.
-LD_LIBRARY_PATH="$dest/lib" "$dest/bin/cross_venue" perp-replay "$dest/examples/crypto_funding_paper.json" >/dev/null
+# A dry smoke check verifies the deployed executable and native loader before switching releases.
+if [[ "$release_layout" == "lean_pair_basis" ]]; then
+  LD_LIBRARY_PATH="$dest/lib" "$dest/bin/pair_basis" --help >/dev/null
+else
+  LD_LIBRARY_PATH="$dest/lib" "$dest/bin/cross_venue" perp-replay "$dest/examples/crypto_funding_paper.json" >/dev/null
+fi
 
 if [[ ! -e "$etc_dir/feeder.toml" ]]; then
   run_priv install -m 0644 deploy/oasis/feeder.toml "$etc_dir/feeder.toml"

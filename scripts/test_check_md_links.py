@@ -115,6 +115,43 @@ class TestCheckMdLinks(unittest.TestCase):
             subprocess.run(["git", "-C", str(root), "add", "-f", "design.md"], check=True)
             self.assertEqual(check_md_links(repo_root=root)[0], [])
 
+    def test_archive_docs_skipped_by_default_but_zone1_links_into_archive_are_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "docs" / "archive").mkdir(parents=True)
+            (root / "docs" / "archive" / "old.md").write_text(
+                "# Historical Snapshot\n\n[Deleted script](../../scripts/gone.py)\n",
+                encoding="utf-8",
+            )
+            (root / "README.md").write_text(
+                "[Good archive link](docs/archive/old.md#historical-snapshot)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "README.md", "docs/archive/old.md"], check=True)
+
+            # Default Zone 1 scan skips broken links originating inside docs/archive/.
+            errors, files_checked, _ = check_md_links(repo_root=root)
+            self.assertEqual(errors, [])
+            self.assertEqual(files_checked, 1)
+            self.assertEqual(main(["--root", str(root)]), 0)
+
+            # Opt-in --include-archive catches the broken archive source link.
+            arch_errors, arch_files, _ = check_md_links(repo_root=root, include_archive=True)
+            self.assertEqual(arch_files, 2)
+            self.assertEqual(len(arch_errors), 1)
+            self.assertIn("docs/archive/old.md:3: missing link target '../../scripts/gone.py'", arch_errors[0])
+            self.assertEqual(main(["--root", str(root), "--include-archive"]), 1)
+
+            # Zone 1 link into docs/archive/ with a bad anchor MUST still fail default scan.
+            (root / "README.md").write_text(
+                "[Bad archive anchor](docs/archive/old.md#wrong-heading)\n",
+                encoding="utf-8",
+            )
+            bad_errors, _, _ = check_md_links(repo_root=root)
+            self.assertEqual(len(bad_errors), 1)
+            self.assertIn("broken markdown anchor 'docs/archive/old.md#wrong-heading'", bad_errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ executable depth. The paper runner applies order latency, partial fills,
 hedge recovery and an independent cash and position ledger. Its order
 intents stay inside the simulation.
 
-The separate Python [ANT continuous-inventory research wallet](../scripts/archive/research_ant_inventory.py)
+The archived Python ANT continuous-inventory research wallet (`research_ant_inventory.py`, retired in Git history)
 preserves both venues' inventory across maker quote cycles, reserves pending
 sides independently, and hedges only the net excess using decision-fixed IOC
 limits. Its public queue model is not private execution or recovery evidence.
@@ -1433,7 +1433,7 @@ a nonzero target loses its anchor, the engine ranks the remaining eligible
 symbols again, provided the quorum holds. An insufficient quorum, an
 unavailable held leg, or a backward decision clock yields `None`. The
 caller can distinguish unavailable evidence from an evaluated zero target.
-[Cross-sectional strategy](../src/strategy/cross_sectional.rs)
+*(Historical four-coin cross-sectional strategy `cross_sectional.rs` was falsified and retired; preserved in Git history.)*
 
 ### Multi-day carry checkpoints and settlement evidence
 
@@ -1475,7 +1475,7 @@ needed to score a trading strategy.
 (`cross_venue multiday-carry-v2 FILE`) ·
 [Portfolio request](../src/strategy/multiday_carry_v2.rs)
 (`cross_venue multiday-carry-portfolio FILE`) ·
-[Offline reporting command](../scripts/archive/run_multiday_carry_subtrack.py)
+Offline reporting wrapper (`run_multiday_carry_subtrack.py`, retired in Git history)
 
 ### Recorded maker calibration clocks
 

@@ -846,4 +846,4 @@ scoring. Neither sample reached the net edge calculation.
 
 ## Binance same-process reference capture
 
-The opt-in `-binance ETHUSDT,NVDAUSDT,SNDKUSDT` sources preserve native BBO fields and enable precise wall/monotonic receipt and availability clocks for every source in the same collector. They do not change the live SHM feeder. See [Binance A/B runbook](BINANCE_REFERENCE_AB.md) for independent-book compilation, frozen windows, provenance and resource limits.
+The opt-in `-binance ETHUSDT,NVDAUSDT,SNDKUSDT` sources preserve native BBO fields and enable precise wall/monotonic receipt and availability clocks for every source in the same collector. They do not change the live SHM feeder. See [Binance A/B runbook](archive/ledgers/BINANCE_REFERENCE_AB.md) for independent-book compilation, frozen windows, provenance and resource limits.

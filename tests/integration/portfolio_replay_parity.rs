@@ -731,5 +731,4 @@ fn portfolio_shared_budget_cap_allocator_and_delayed_fills_match_legacy() {
     assert!(sk.total_rate_limit_blocked_entries >= 2);
 }
 
-#[path = "portfolio_replay_parity/cooldown_clock.rs"]
 mod cooldown_clock;

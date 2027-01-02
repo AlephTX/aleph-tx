@@ -1,6 +1,6 @@
 # AlephTX build, verification, and operations entry points. Run `make help`.
 
-.PHONY: help build build-rust build-feeder build-release-portable test test-rust test-go test-miri check fmt-check benchmark clean status
+.PHONY: help build build-rust build-feeder build-release-portable build-release-lean test test-rust test-go test-miri check fmt-check benchmark clean status
 .PHONY: trade check-example-profiles test-doc
 .PHONY: dashboard-install dashboard-build dashboard-check dashboard-dev test-python test-research check-repo-hygiene
 .PHONY: lighter-up lighter-down
@@ -33,7 +33,8 @@ help:
 	@echo ""
 	@echo "$(YELLOW)Build Commands:$(NC)"
 	@echo "  make build          - Compile Rust binaries and Go feeder"
-	@echo "  make build-release-portable - Compile portable release binaries (ALEPH_PORTABLE_RELEASE=1) and check RPATH"
+	@echo "  make build-release-portable - Compile portable release binaries (fat LTO, ALEPH_PORTABLE_RELEASE=1) and check RPATH"
+	@echo "  make build-release-lean     - Compile portable lean pair_basis + Go feeder only (fat LTO) and check RPATH"
 	@echo "  make build-feeder   - Compile Go feeder only"
 	@echo "  make trade          - Check the trading profile offline"
 	@echo "  make trade MODE=shadow - Run zero-credential read-only SHM shadow observer"
@@ -65,7 +66,11 @@ test-doc:
 	cargo test --workspace --locked --features research-replay --doc
 
 test-rust:
-	cargo test --workspace --locked --features research-replay --lib --bins --tests
+	@if command -v cargo-nextest >/dev/null 2>&1; then \
+		cargo nextest run --workspace --locked --features research-replay --lib --bins --tests; \
+	else \
+		cargo test --workspace --locked --features research-replay --lib --bins --tests; \
+	fi
 	RUSTFLAGS="--cfg loom" cargo test --locked --release -p aleph-shm
 
 test-go:
@@ -163,7 +168,11 @@ build-feeder:
 
 build-release-portable: build-feeder
 	@echo "$(BLUE)🔨 Building portable AlephTX release binaries...$(NC)"
-	ALEPH_PORTABLE_RELEASE=1 cargo build --locked --release
+	ALEPH_PORTABLE_RELEASE=1 \
+	ALEPH_BUILD_GIT_COMMIT="$${ALEPH_BUILD_GIT_COMMIT:-$$(git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)}" \
+	CARGO_PROFILE_RELEASE_LTO=fat \
+	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+	cargo build --locked --release
 	@if command -v readelf >/dev/null 2>&1; then \
 		for bin in arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm track01_track02_shadow; do \
 			dyn_info="$$(readelf -d "$(BIN_DIR)/$$bin" 2>/dev/null || true)"; \
@@ -176,6 +185,24 @@ build-release-portable: build-feeder
 		echo "readelf not found; skipping Linux DT_RPATH/DT_RUNPATH check"; \
 	fi
 	@echo "$(GREEN)✅ Portable release binaries ready$(NC)"
+
+build-release-lean: build-feeder
+	@echo "$(BLUE)🔨 Building portable lean pair_basis release binary...$(NC)"
+	ALEPH_PORTABLE_RELEASE=1 \
+	ALEPH_BUILD_GIT_COMMIT="$${ALEPH_BUILD_GIT_COMMIT:-$$(git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)}" \
+	CARGO_PROFILE_RELEASE_LTO=fat \
+	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+	cargo build --locked --release --bin pair_basis
+	@if command -v readelf >/dev/null 2>&1; then \
+		dyn_info="$$(readelf -d "$(BIN_DIR)/pair_basis" 2>/dev/null || true)"; \
+		if echo "$$dyn_info" | grep -qE '/Users/|/home/|/tmp/|/__w/'; then \
+			echo "Non-portable DT_RPATH/DT_RUNPATH detected in $(BIN_DIR)/pair_basis" >&2; \
+			exit 1; \
+		fi; \
+	else \
+		echo "readelf not found; skipping Linux DT_RPATH/DT_RUNPATH check"; \
+	fi
+	@echo "$(GREEN)✅ Portable lean pair_basis binary ready$(NC)"
 
 # Exchange Targets
 ifeq ($(STRATEGY),lighter_inventory_mm)

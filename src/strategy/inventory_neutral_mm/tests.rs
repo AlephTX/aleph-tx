@@ -3362,38 +3362,8 @@ fn utilization_floor_cap_causal_l1_depth_cap_and_cancel_reasons_work() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cross_sectional_one_sided_veto_blocks_adverse_entry_but_preserves_exit_and_expires() {
-    use crate::strategy::cross_sectional::{
-        CrossSectionalConfig, CrossSectionalDirection, CrossSectionalEngine,
-    };
-
-    let cs_cfg = CrossSectionalConfig {
-        symbols: vec![1001, 1002, 1003, 1004],
-        direction: CrossSectionalDirection::FundingCarry,
-        lookback_ms: 86_400_000,
-        max_quote_staleness_ms: 5_000,
-        max_funding_staleness_ms: 7_200_000,
-        rebalance_interval_ms: 28_800_000,
-        legs_per_side: 1,
-        min_active_symbols: None,
-        leg_notional_usd: 50.0,
-        vol_target_pnl_usd: None,
-        min_leg_notional_usd: None,
-        min_spread_return_bps: 1.0,
-        rank_hysteresis_bps: 0.0,
-        max_adverse_funding_bps: None,
-        maker_chase_window_ms: 30_000,
-        ioc_fallback_max_slippage_bps: None,
-    };
-    cs_cfg.validate().unwrap();
-    let mut cs = CrossSectionalEngine::new(cs_cfg).unwrap();
-    let now = 1_700_086_400_000_u64;
-    for &(sym, rate_bps) in &[(1001, -4.0), (1002, -0.5), (1003, 0.5), (1004, 4.5)] {
-        assert!(cs.observe_book(sym, now, now, 100.0, 100.1));
-        assert!(cs.observe_funding(sym, now - 60_000, now - 60_000, rate_bps));
-    }
-    let [veto_bid, veto_ask] = cs.mm_blocked_entry_sides(1004, now, 1);
-    assert!(veto_bid && !veto_ask);
+async fn external_one_sided_veto_blocks_adverse_entry_but_preserves_exit_and_expires() {
+    let (veto_bid, veto_ask) = (true, false);
 
     let (mut strategy, tracker, directory) = wake_test_strategy(250, 50);
     strategy.config.symbol_id = 1004;
@@ -3417,8 +3387,7 @@ async fn cross_sectional_one_sided_veto_blocks_adverse_entry_but_preserves_exit_
     assert!(flat_target.ask_size > 0.0);
 
     // When long (+0.01) on top-carry sym 1001 (`veto_ask = true`), ASK reduces inventory so it MUST remain unblocked!
-    let [bid_v1, ask_v1] = cs.mm_blocked_entry_sides(1001, now, 1);
-    assert!(!bid_v1 && ask_v1);
+    let (bid_v1, ask_v1) = (false, true);
     strategy.set_external_entry_side_veto(bid_v1, ask_v1, Duration::from_secs(5));
     let flat_ask_vetoed = strategy
         .build_quote_target(100.0, 100.1, 100.05, &flat_risk, 0.0)

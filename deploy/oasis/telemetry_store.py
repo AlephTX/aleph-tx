@@ -517,8 +517,9 @@ class TelemetryStore:
         self._truncated_marks: dict[str, tuple[int, int, int]] = {}
         self._unreadable_marks: dict[str, tuple[int, str]] = {}
         self._queue_holds: dict[str, tuple[int, int] | None] = {}
-        self.db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
+        self.db = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout=30000")
         self.db.create_aggregate("decimal_sum", 1, DecimalSum)
         self.db.executescript(SCHEMA)
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(sessions)")}
@@ -1867,6 +1868,31 @@ def prune_telemetry_dir(
     }
 
 
+def read_ingested_offsets_readonly(db_path):
+    """Read committed ingest offsets without acquiring SQLite write locks or mutating schema.
+
+    Honors both `ingest_offsets` and `basis_fill_history` cursors; `prune_telemetry_dir`
+    additionally performs a full record-bounded EOF scan (`_verified_for_prune`) to veto
+    queue-event, truncated, unreadable, or mutated files before unlinking.
+    """
+    path = Path(db_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"telemetry database not found: {path}")
+    conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA query_only=ON")
+        rows = conn.execute(
+            "SELECT i.file,i.inode,min(i.offset,coalesce(h.cursor,i.offset)) AS offset"
+            " FROM ingest_offsets i LEFT JOIN basis_fill_history h"
+            " ON h.session_id=substr(i.file,1,length(i.file)-6)"
+        ).fetchall()
+        return {row["file"]: (int(row["inode"]), int(row["offset"])) for row in rows}
+    finally:
+        conn.close()
+
+
 def _main():
     parser = argparse.ArgumentParser(description="Manage AlephTX strategy telemetry SQLite & JSONL retention.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1878,13 +1904,31 @@ def _main():
     p.add_argument("--db", type=Path, default=None, help="Optional SQLite path to verify ingestion & prune")
     p.add_argument("--retention-days", type=float, default=14.0)
     p.add_argument(
+        "--verify-only-db",
+        action="store_true",
+        help="Read committed SQLite offsets read-only (no ingest, DB prune, or WAL checkpoint)",
+    )
+    p.add_argument(
         "--allow-uningested",
         action="store_true",
         help="Allow deleting un-verified JSONL files without `--db` offset checks",
     )
     args = parser.parse_args()
     if args.command == "prune":
-        if args.db is not None:
+        if args.verify_only_db and args.db is None:
+            raise SystemExit("--verify-only-db requires --db")
+        if args.db is not None and args.verify_only_db:
+            offsets = read_ingested_offsets_readonly(args.db)
+            file_stats = prune_telemetry_dir(
+                args.dir,
+                max_age_days=args.max_age_days,
+                max_total_bytes=int(args.max_mb * 1024 * 1024),
+                active_grace_secs=args.active_grace_secs,
+                ingested_offsets=offsets,
+                require_ingested=True,
+            )
+            db_stats = None
+        elif args.db is not None:
             store = TelemetryStore(args.db, args.dir)
             try:
                 # Flush complete records before file deletion so monitor downtime never drops uningested fills.

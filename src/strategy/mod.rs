@@ -5,7 +5,6 @@ pub mod basis_funding_ranking;
 pub mod basis_maker_hedge;
 pub mod basis_replay;
 pub mod basis_rotation;
-pub mod cross_sectional;
 pub mod cross_venue;
 pub mod cross_venue_router;
 pub mod defense_fsm;

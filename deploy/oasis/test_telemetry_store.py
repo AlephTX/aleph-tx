@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -2674,6 +2677,80 @@ class EquityAttributionTest(unittest.TestCase):
         units = self.store.unit_summaries(now_ms=1_005_000)
         self.assertEqual(units["aleph-tx-pair-basis"]["telemetry_status"], "awaiting_session")
         self.assertIsNone(units["aleph-tx-pair-basis"]["session"])
+
+    def test_prune_cli_verify_only_db_unlinks_ingested_jsonl_without_mutating_sqlite(self):
+        db_path = self.dir / "verify_only.sqlite3"
+        old_file = self.dir / "s_old.jsonl"
+        un_file = self.dir / "s_un.jsonl"
+        queue_file = self.dir / "s_queue.jsonl"
+        partial_file = self.dir / "s_partial.jsonl"
+        old_file.write_text('{"type":"session","ts_ms":1000}\n{"type":"stopped","ts_ms":2000}\n', encoding="utf-8")
+        queue_file.write_text('{"type":"session","ts_ms":1000}\n{"event":"fill","ts_ms":1500}\n', encoding="utf-8")
+        partial_file.write_text('{"type":"session","ts_ms":1000}\n{"type":"stopped","ts_ms":2000}\n', encoding="utf-8")
+        store = TelemetryStore(db_path, self.dir)
+        try:
+            with self.assertLogs(telemetry_store.__name__):
+                store.ingest()
+            # Force legacy EOF cursor on queue_file to prove --verify-only-db still vetoes Queue events.
+            q_stat = queue_file.stat()
+            store.db.execute(
+                "INSERT OR REPLACE INTO ingest_offsets(file, inode, offset) VALUES (?, ?, ?)",
+                (queue_file.name, q_stat.st_ino, q_stat.st_size),
+            )
+            # Cap basis_fill_history cursor below EOF on partial_file to prove cursor guard is honored.
+            store.db.execute(
+                "INSERT OR REPLACE INTO basis_fill_history(session_id, cursor) VALUES (?, ?)",
+                ("s_partial", 1),
+            )
+        finally:
+            store.db.close()
+        # Add an uningested file after DB ingest so --verify-only-db must leave it alone (no store.ingest()).
+        un_file.write_text('{"type":"session","ts_ms":1000}\n', encoding="utf-8")
+        stale_ts = time.time() - 10 * 86_400
+        for path in (old_file, un_file, queue_file, partial_file):
+            os.utime(path, (stale_ts, stale_ts))
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-E",
+                "-S",
+                "-B",
+                str(Path(telemetry_store.__file__).resolve()),
+                "prune",
+                "--dir",
+                str(self.dir),
+                "--db",
+                str(db_path),
+                "--verify-only-db",
+                "--max-age-days",
+                "7",
+                "--max-mb",
+                "200",
+                "--active-grace-secs",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        payload = json.loads(proc.stdout)
+        self.assertIsNone(payload["db"])
+        self.assertEqual(payload["files"]["deleted"], ["s_old.jsonl"])
+        self.assertFalse(old_file.exists())
+        self.assertTrue(un_file.exists())
+        self.assertTrue(queue_file.exists())
+        self.assertTrue(partial_file.exists())
+        for kept in ("s_un.jsonl", "s_queue.jsonl", "s_partial.jsonl"):
+            self.assertIn(kept, payload["files"]["skipped_uningested"])
+
+        # SQLite sessions must remain completely intact (no prune_expired / ingest mutation).
+        verify = TelemetryStore(db_path, self.dir)
+        try:
+            self.assertIsNotNone(verify.session("s_old"))
+            self.assertIsNone(verify.session("s_un"))
+        finally:
+            verify.db.close()
 
 
 if __name__ == "__main__":

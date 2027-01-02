@@ -56,9 +56,6 @@ Run these commands only against reviewed public research directories:
 
 The research scripts require Python 3.11 or newer. `make test-research`
 runs their offline synthetic regressions and is included in `make test`.
-It discovers only `scripts/`; regressions that live under `scripts/archive/`
-need `PYTHONPATH=scripts:scripts/archive python3 -m unittest discover -s
-scripts/archive -p 'test_*.py'`.
 
 ```sh
 python3 scripts/inventory_public_sources.py /path/to/public-research \

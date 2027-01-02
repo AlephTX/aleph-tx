@@ -220,7 +220,7 @@ summary `317d3bf3...`, `3` trade disconnects per leg preserved, `8/8` runs
 `incomplete = null` and `10/10` slots verified across `0.001` vs. `0.0001` lot
 asymmetry).
 [Frozen study](archive/RESEARCH_PROGRESS_2026_11_14.md) ·
-[50 ms holdout results](FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md)
+[50 ms holdout results](archive/plans/FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md)
 
 ### November 14 public incentive and execution rules
 
@@ -370,7 +370,7 @@ a promise of profitable live trading.
 - 主机外的历史 aggTrades 不具备 Oasis receipt time，不能替代此来源；本轮未下载或用于十小时验证。
 - 同机目标流：RH/Core ETH 盘口与公开逐笔，Arcus/BULK BTC/ETH 盘口，Entropy/TradeXYZ NVDA/SNDK 盘口与公开逐笔。Arcus/BULK 逐笔与资金费缺口未因新增 Binance 而解决。
 - 90 秒探测位于 Git 外 `~/aleph-tx-research/binance-reference-probe-20261114`；完整消息 127,842 条。时间字段全局序列、身份和归档校验通过。只有短回放链路验证，没有新十小时收益。
-- [运行协议和可用性规则](BINANCE_REFERENCE_AB.md)。每轮 `capture-plan.json`、`campaign-events.ndjson`、封存 manifest、冻结 policy 和输入 hash 保留在独立 campaign，不进 Git。
+- [运行协议和可用性规则](archive/ledgers/BINANCE_REFERENCE_AB.md)。每轮 `capture-plan.json`、`campaign-events.ndjson`、封存 manifest、冻结 policy 和输入 hash 保留在独立 campaign，不进 Git。
 
 ## November 15 Step 1 & Step 2 Diagnostic and Multi-Venue Reuse
 
@@ -379,7 +379,7 @@ a promise of profitable live trading.
 - **`binance-reference-ab-20261114T152000Z-v2/public.ndjson.gz.partial` (`6.63 h` total / `6.45 h` continuous interior diagnostic)**:
   Stopped by the Oasis disk-reserve guard at `6.63` hours (`26,531,201` records; `capture_sha256 = d3872fd7b224fb0c73001b173fbfbd9de5546612daa3655f9d5174def15af0ae`, `archive_manifest_sha256 = 84eef9e60e4cfd6cb47d54ff81b2e72ddbbd31cc4489598c8ca2923f1d32686c`). Evaluated over its continuous `6.45 h` interior (`1794669600000`–`1794692820000`, `6` verified hourly funding boundaries, `21,504,622` valid `ETHUSDT` BBOs, `785,699` valid `NVDAUSDT` BBOs, `2,452,224` valid `SNDKUSDT` BBOs) under `ceil_available_wall_ns_to_ms` and `25 ms` bucket coalescing (`lighter` input SHA-256 `f1ec10f2a08447e1a9fdd992afc93df62a27e8eea7429b73920eb8b8550cbc28`; `lighter_robinhood` input SHA-256 `5b0915d5cc408701ece77a9025c644b4e977d14c1a4dd6ffd0edf50110a46090`). Because the capture ended before `10.0 h` and recorded `1` Lighter public trade WebSocket reconnect (`trade_feed_gaps = 1`), `maker_replay` withholds `net_liquidation_pnl = None` across all 32 `2x2` factorial runs (`scope = diagnostic_6_43h_continuous_binance_2x2_not_10h_qualification`).
 - **`public-venues-10h-20261113T183044Z/venue-archive` + `arcus-funding-supplement-20261114T025903Z` (`10.25 h` Arcus L2 & Funding Audit)**:
-  Reused without recapture (`archive_manifest_sha256 = 32b9efc3bb97e49060fc0d81d94ee6a8e9c0f97dcb72a45728ab2db0d4633940`) to audit `10.25 h` L2 spreads, depths, `5 s` realized volatility, cross-venue HIP-3 basis (`NVDA-USD`, `SNDK-USD`), and `1,000` hourly funding intervals across `BTC-USD`, `MU-USD`, `NVDA-USD`, `QQQ-USD`, `SNDK-USD`, and `SPY-USD`. Because `known_missing = ["trade_stream", "funding_history"]` in the contemporaneous archive, `trade_fills_simulated = false` and `execution_qualified = false` are preserved. See [FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md](FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md#14-phase-3-step-1--step-2-execution-sensitivity-fee-dilution--multi-venue-audits-2026-11-15).
+  Reused without recapture (`archive_manifest_sha256 = 32b9efc3bb97e49060fc0d81d94ee6a8e9c0f97dcb72a45728ab2db0d4633940`) to audit `10.25 h` L2 spreads, depths, `5 s` realized volatility, cross-venue HIP-3 basis (`NVDA-USD`, `SNDK-USD`), and `1,000` hourly funding intervals across `BTC-USD`, `MU-USD`, `NVDA-USD`, `QQQ-USD`, `SNDK-USD`, and `SPY-USD`. Because `known_missing = ["trade_stream", "funding_history"]` in the contemporaneous archive, `trade_fills_simulated = false` and `execution_qualified = false` are preserved. See [FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md](archive/plans/FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md#14-phase-3-step-1--step-2-execution-sensitivity-fee-dilution--multi-venue-audits-2026-11-15).
 
 ## November 15–16 Tokyo (`asia-northeast1-b`) Rolling 3-Stream `w01` Selection Captures
 

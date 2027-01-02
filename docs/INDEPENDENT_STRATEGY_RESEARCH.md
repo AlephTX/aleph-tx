@@ -6,7 +6,7 @@ RH/Core incentive replay. It preserves the original exit and hedge policy;
 its reused ten-hour sample is historical selection, not a new holdout.
 The [follow-up review](archive/INDEPENDENT_RESEARCH_REVIEW_2026_11_14.md) records the
 measured basis distribution, separate Binance attribution audit, and distinct
-quant, arbitrage and incentive experiment identities. The [50 ms latency-adapted study](FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md) records
+quant, arbitrage and incentive experiment identities. The [50 ms latency-adapted study](archive/plans/FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md) records
 asymmetric quote hysteresis, decoupled fast inventory-reducing TTLs, local
 momentum shock gating, causal EWMA basis reversion, hedge-leg entry-flow gating,
 lot-exact reduce-only dust sweeps, sub-second RTT-probe blip immunity while
@@ -464,4 +464,4 @@ reproducibility hashes in the external campaign inventory:
    median basis vs. `xyz`, but remain `execution_qualified = false` until a live
    Arcus `trade_stream` capture and Rulebook Annex C §8(c) low-churn gates are
    validated. Full tables and SHA-256 digests are recorded in
-   [FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md](FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md#14-phase-3-step-1--step-2-execution-sensitivity-fee-dilution--multi-venue-audits-2026-11-15).
+   [FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md](archive/plans/FIFTY_MS_STRATEGY_RESEARCH_2026_11_14.md#14-phase-3-step-1--step-2-execution-sensitivity-fee-dilution--multi-venue-audits-2026-11-15).

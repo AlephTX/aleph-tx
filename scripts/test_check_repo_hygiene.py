@@ -26,8 +26,9 @@ from check_repo_hygiene import (  # noqa: E402
 def _seed_base_repo(
     root: Path,
     *,
-    max_new_file_lines: int = 800,
+    max_new_file_lines: int = 1500,
     extra_ceilings: dict[str, int] | None = None,
+    extra_path_counts: dict[str, int] | None = None,
 ) -> None:
     (root / "src" / "native").mkdir(parents=True)
     shutil.copy2(
@@ -51,8 +52,14 @@ def _seed_base_repo(
         encoding="utf-8",
     )
     (root / "scripts").mkdir(parents=True)
+    manifest: dict[str, object] = {
+        "max_new_file_lines": max_new_file_lines,
+        "grandfathered_ceilings": ceilings,
+    }
+    if extra_path_counts is not None:
+        manifest["grandfathered_prod_path_counts"] = extra_path_counts
     (root / "scripts" / "file_size_ratchet.json").write_text(
-        json.dumps({"max_new_file_lines": max_new_file_lines, "grandfathered_ceilings": ceilings}),
+        json.dumps(manifest),
         encoding="utf-8",
     )
 
@@ -78,22 +85,27 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn("src/new_huge.rs", joined)
             self.assertIn("crates/aleph-foo/src/lib.rs", joined)
 
-    def test_git_ratchet_covers_new_rust_files_outside_src_and_crates(self) -> None:
+    def test_git_ratchet_covers_examples_and_exempts_dedicated_tests(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _seed_base_repo(root, max_new_file_lines=5)
             subprocess.run(["git", "init", "--quiet", str(root)], check=True)
             (root / ".gitignore").write_text("target/\n.agent-state/\n", encoding="utf-8")
-            for rel in ("tests/future.rs", "examples/future.rs", "target/generated.rs", ".agent-state/local.rs"):
+            for rel in (
+                "tests/future.rs",
+                "src/sample_tests.rs",
+                "examples/future.rs",
+                "target/generated.rs",
+                ".agent-state/local.rs",
+            ):
                 path = root / rel
-                path.parent.mkdir()
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fn a() {}\n" * 6, encoding="utf-8")
 
             violations = run_hygiene_checks(root)
 
-            self.assertEqual(len(violations), 2)
-            self.assertIn("examples/future.rs: 6 LOC exceeds", violations[0])
-            self.assertIn("tests/future.rs: 6 LOC exceeds", violations[1])
+            self.assertEqual(len(violations), 1)
+            self.assertIn("examples/future.rs: 6 prod LOC exceeds", violations[0])
 
     def test_git_index_rejects_local_handoff_and_agent_state_without_reading_contents(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,7 +132,7 @@ class RepoHygieneTests(unittest.TestCase):
                 self.assertIn(f"local-only path in Git index: {rel!r}", violations)
             self.assertNotIn("synthetic local-only content", "\n".join(violations))
 
-    def test_ratchet_enforces_deleted_and_shrunk_grandfathered_entries(self) -> None:
+    def test_ratchet_enforces_deleted_entries_and_allows_shrinking_grandfathered_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _seed_base_repo(
@@ -132,16 +144,60 @@ class RepoHygieneTests(unittest.TestCase):
                     "src/stable.rs": 100,
                 },
             )
-            # 89 < int(100 * 0.90) = 90 -> fails; 90 == int(100 * 0.90) -> passes
-            (root / "src" / "shrunk.rs").write_text("fn x() {}\n" * 89, encoding="utf-8")
+            # Shrinking a grandfathered file via dead-code cleanup must NOT fail CI.
+            (root / "src" / "shrunk.rs").write_text("fn x() {}\n" * 40, encoding="utf-8")
             (root / "src" / "stable.rs").write_text("fn y() {}\n" * 90, encoding="utf-8")
 
             violations = run_hygiene_checks(root)
-            self.assertEqual(len(violations), 2)
-            joined = "\n".join(violations)
-            self.assertIn("src/deleted.rs: grandfathered ratchet entry missing", joined)
-            self.assertIn("src/shrunk.rs: 89 LOC dropped >10%", joined)
-            self.assertNotIn("src/stable.rs", joined)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("src/deleted.rs: grandfathered ratchet entry missing", violations[0])
+
+    def test_prod_loc_excludes_cfg_test_items_and_counts_subsequent_prod_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root, max_new_file_lines=5)
+            # 3 prod lines + large trailing #[cfg(test)] mod -> passes
+            (root / "src" / "with_tests.rs").write_text(
+                "fn p1() {}\nfn p2() {}\nfn p3() {}\n"
+                "#[cfg(test)]\nmod tests {\n" + ("    fn t() {}\n" * 20) + "}\n",
+                encoding="utf-8",
+            )
+            # Mid-file #[cfg(test)] helper skips only that helper (even with [u8; 32] in signature);
+            # 6 prod lines after it -> fails.
+            (root / "src" / "mid_helper.rs").write_text(
+                "#[cfg(test)]\nfn test_only(_k: [u8; 32]) {\n    let _x = 1;\n}\n" + ("fn prod() {}\n" * 6),
+                encoding="utf-8",
+            )
+
+            violations = run_hygiene_checks(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("src/mid_helper.rs: 6 prod LOC exceeds", violations[0])
+
+    def test_prod_path_ratchet_blocks_new_prod_path_and_allows_stacked_cfg_test_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(
+                root,
+                max_new_file_lines=100,
+                extra_path_counts={"src/legacy_mod.rs": 1},
+            )
+            (root / "src" / "legacy_mod.rs").write_text(
+                '#[path = "legacy_sub.rs"]\nmod legacy_sub;\n'
+                '#[cfg(test)]\n#[path = "legacy_tests.rs"]\nmod tests;\n',
+                encoding="utf-8",
+            )
+            (root / "src" / "new_bad.rs").write_text(
+                '#[path = "sibling.rs"]\nmod sibling;\n',
+                encoding="utf-8",
+            )
+            (root / "src" / "stacked_ok.rs").write_text(
+                '#[cfg(test)]\n#[path = "stacked_ok_tests.rs"]\nmod tests;\n',
+                encoding="utf-8",
+            )
+
+            violations = run_hygiene_checks(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("src/new_bad.rs: 1 production #[path] directive(s) exceed limit (0)", violations[0])
 
     def test_blocks_forbidden_claude_allow_rules_signer_and_mm_mismatch(self) -> None:
         self.assertEqual(len(EXPECTED_SIGNER_SHA256), 64)

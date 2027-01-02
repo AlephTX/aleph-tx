@@ -133,7 +133,7 @@ Run `make test` for the Rust, Go, and research suites. Use `make test-python`
 for the monitor and `make dashboard-build` to type-check, lint, test and build
 the [trading console](deploy/oasis/README.md#trading-console). The suites cover
 [deterministic execution faults](tests/dst_chaos_sim.rs),
-[shared-kernel replay parity](tests/same_kernel_golden_parity.rs), and
+[shared-kernel replay parity](tests/integration/same_kernel_golden_parity.rs), and
 [shared-memory layout and publication](feeder/shm/shm_test.go).
 [CI workflow](.github/workflows/ci.yml) · [Build targets](Makefile)
 
@@ -142,7 +142,7 @@ mode. Live operation requires explicit authorization and follows the route's pre
 launch, and shutdown procedures. The native Lighter signer and supervised live
 workflow target x86-64 Linux.
 [Shadow and live modes](docs/LIVE_TRADING.md#start-and-stop) ·
-[Canary readiness](docs/ARCUS_TURNOVER_LIVE_CANARY_READINESS_2026_11_27.md)
+[Canary readiness](docs/archive/plans/ARCUS_TURNOVER_LIVE_CANARY_READINESS_2026_11_27.md)
 
 ## Code map
 

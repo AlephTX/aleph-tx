@@ -24,6 +24,7 @@ from urllib.parse import unquote
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
+ARCHIVE_DOC_PREFIX = "docs/archive/"
 
 URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
@@ -146,11 +147,25 @@ def _indexed_paths(repo_root: Path) -> set[Path] | None:
     return {repo_root / os.fsdecode(item) for item in proc.stdout.split(b"\0") if item}
 
 
+def _is_archive_md(md_path: Path, resolved_root: Path) -> bool:
+    try:
+        rel = md_path.resolve().relative_to(resolved_root).as_posix()
+    except ValueError:
+        return False
+    return rel.startswith(ARCHIVE_DOC_PREFIX)
+
+
 def check_md_links(
     repo_root: Path = REPO_ROOT,
     files: list[Path] | None = None,
+    *,
+    include_archive: bool = False,
 ) -> tuple[list[str], int, int]:
-    """Validate all local file and `#anchor` links across markdown files.
+    """Validate local file and `#anchor` links across active (Zone 1) markdown files.
+
+    Immutable historical documents under `docs/archive/` (Zone 2) are skipped as link
+    sources by default (opt in via `include_archive=True`), while remaining indexed so
+    links from Zone 1 docs into `docs/archive/` are strictly validated.
 
     Returns `(errors, files_checked, links_checked)`.
     """
@@ -164,7 +179,8 @@ def check_md_links(
         md_files = list(files)
     else:
         candidates = indexed if indexed is not None else resolved_root.rglob("*.md")
-        md_files = sorted(path for path in candidates if path.suffix == ".md" and path.is_file())
+        all_md = sorted(path for path in candidates if path.suffix == ".md" and path.is_file())
+        md_files = all_md if include_archive else [p for p in all_md if not _is_archive_md(p, resolved_root)]
     anchor_cache: dict[Path, set[str]] = {}
     errors: list[str] = []
     links_checked = 0
@@ -216,8 +232,16 @@ def main(argv: list[str] | None = None) -> int:
         default=REPO_ROOT,
         help="Repository root directory (default: repo root)",
     )
+    parser.add_argument(
+        "--include-archive",
+        action="store_true",
+        help="Also scan immutable historical documents under docs/archive/ as link sources",
+    )
     args = parser.parse_args(argv)
-    errors, files_checked, links_checked = check_md_links(repo_root=args.root)
+    errors, files_checked, links_checked = check_md_links(
+        repo_root=args.root,
+        include_archive=args.include_archive,
+    )
     if errors:
         for item in errors:
             print(f"MD_LINK_FAIL: {item}", file=sys.stderr)

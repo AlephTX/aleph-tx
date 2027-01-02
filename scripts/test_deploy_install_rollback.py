@@ -2189,6 +2189,145 @@ sys.exit(0)
             self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
             self.assertTrue((p["opt_root"] / "current" / "bin" / "track01_track02_shadow").is_file())
 
+    def test_telemetry_prune_units_install_and_disable_timer_on_rollback(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            ctl_log = Path(tmp) / "systemctl.log"
+            ctl = p["fake_bin"] / "systemctl"
+            _make_exe(
+                ctl,
+                ctl.read_text(encoding="utf-8").replace(
+                    "args = sys.argv[1:]",
+                    f"args = sys.argv[1:]\nwith open({str(ctl_log)!r}, 'a', encoding='utf-8') as _f: "
+                    "_f.write(' '.join(args) + '\\n')",
+                ),
+            )
+
+            # Seed an older verified release (pre-PR-1, no telemetry-prune units in systemd/).
+            r1 = "20270101-47d59d43bfee"
+            res1 = self._install(p, env, r1, sha="a")
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertTrue((p["systemd_dir"] / "aleph-tx-telemetry-prune.service").is_file())
+            self.assertTrue((p["systemd_dir"] / "aleph-tx-telemetry-prune.timer").is_file())
+
+            # Simulate rolling back to an archived release that predated telemetry-prune units.
+            r1_dir = p["opt_root"] / "releases" / r1
+            for prune_u in ("aleph-tx-telemetry-prune.service", "aleph-tx-telemetry-prune.timer"):
+                (r1_dir / "systemd" / prune_u).unlink()
+            # Re-seal r1's systemd-SHA256SUMS without prune units to mimic 20270101-47d59d43bfee.
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'run_priv() { "$@"; }; source "$1"; generate_systemd_sha256sums "$2"',
+                    "_",
+                    str(p["repo"] / "deploy" / "oasis" / "release-state.sh"),
+                    str(r1_dir),
+                ],
+                env=env,
+                check=True,
+            )
+            r2 = "20270102-6abc99890001"
+            res2 = self._install(p, env, r2, sha="b")
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertTrue((p["systemd_dir"] / "aleph-tx-telemetry-prune.timer").is_file())
+
+            ctl_log.write_text("", encoding="utf-8")
+            rb = subprocess.run(
+                ["bash", str(p["opt_root"] / "current" / "rollback.sh"), r1],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb.returncode, 0, rb.stderr)
+            self.assertFalse((p["systemd_dir"] / "aleph-tx-telemetry-prune.service").exists())
+            self.assertFalse((p["systemd_dir"] / "aleph-tx-telemetry-prune.timer").exists())
+            self.assertIn("disable --now aleph-tx-telemetry-prune.timer", ctl_log.read_text(encoding="utf-8"))
+
+    def test_lean_pair_basis_layout_upgrades_and_rolls_back_bidirectionally(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+
+            # Reject unknown ALEPH_RELEASE_LAYOUT fail-closed.
+            bad_env = dict(env)
+            bad_env["ALEPH_RELEASE_LAYOUT"] = "bogus"
+            bad_res = self._install(p, bad_env, "20270102-111111111111", sha="a")
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("Unsupported ALEPH_RELEASE_LAYOUT", bad_res.stderr)
+
+            # Install full legacy `current` release (simulating existing 20270102-92c9915cbc22 without release_layout).
+            r_full = "20270102-92c9915cbc22"
+            res_full = self._install(p, env, r_full, sha="a")
+            self.assertEqual(res_full.returncode, 0, res_full.stderr)
+            full_meta_path = p["opt_root"] / "releases" / r_full / "release.json"
+            full_meta = json.loads(full_meta_path.read_text(encoding="utf-8"))
+            full_meta.pop("release_layout", None)
+            full_meta_path.write_text(json.dumps(full_meta) + "\n", encoding="utf-8")
+            self.assertTrue((p["systemd_dir"] / "aleph-tx-live.service").is_file())
+            self.assertTrue((p["systemd_dir"] / "aleph-tx-arcus-xyz.service").is_file())
+
+            # Remove non-pair_basis binaries from target/release to prove lean build needs only pair_basis.
+            for legacy_bin in (
+                "arcus_xyz_basis",
+                "entropy_lighter_basis",
+                "arcus_lighter_basis",
+                "arcus_rh_turnover",
+                "cross_venue",
+                "lighter_inventory_mm",
+                "lighter_queue_mm",
+            ):
+                (p["repo"] / "target" / "release" / legacy_bin).unlink()
+
+            lean_env = dict(env)
+            lean_env["ALEPH_RELEASE_LAYOUT"] = "lean_pair_basis"
+            r_lean = "20270102-6abc99890002"
+            res_lean = self._install(p, lean_env, r_lean, sha="b")
+            self.assertEqual(res_lean.returncode, 0, res_lean.stderr)
+            lean_dir = p["opt_root"] / "releases" / r_lean
+            self.assertEqual((p["opt_root"] / "current").resolve(), lean_dir.resolve())
+            lean_meta = json.loads((lean_dir / "release.json").read_text(encoding="utf-8"))
+            self.assertEqual(lean_meta["release_layout"], "lean_pair_basis")
+            self.assertEqual(
+                sorted(f.name for f in (lean_dir / "bin").iterdir()),
+                ["feeder-app", "pair_basis", "perp-capture"],
+            )
+            self.assertFalse((p["systemd_dir"] / "aleph-tx-live.service").exists())
+            self.assertFalse((p["systemd_dir"] / "aleph-tx-arcus-xyz.service").exists())
+            self.assertTrue((p["systemd_dir"] / "aleph-tx-pair-basis.service").is_file())
+
+            # Roll back from lean_pair_basis -> legacy current release (no release_layout field).
+            rb_back = subprocess.run(
+                ["bash", str(lean_dir / "rollback.sh"), r_full],
+                env=lean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_back.returncode, 0, rb_back.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r_full)
+            self.assertTrue((p["systemd_dir"] / "aleph-tx-live.service").is_file())
+            self.assertTrue((p["systemd_dir"] / "aleph-tx-arcus-xyz.service").is_file())
+
+            # Roll forward from legacy current -> lean_pair_basis using lean release's rollback.sh.
+            rb_fwd = subprocess.run(
+                ["bash", str(lean_dir / "rollback.sh"), r_lean],
+                env=lean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_fwd.returncode, 0, rb_fwd.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r_lean)
+            self.assertFalse((p["systemd_dir"] / "aleph-tx-live.service").exists())
+            self.assertFalse((p["systemd_dir"] / "aleph-tx-arcus-xyz.service").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

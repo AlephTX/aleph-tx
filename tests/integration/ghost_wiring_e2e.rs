@@ -252,7 +252,7 @@ fn ghost_wiring_track01_alpha_blocks_toxicity_low_vol_z_and_sector_common_moves(
 
     // 3. MakerFirst integration reports quant_alpha_v2 toxicity block counts cleanly.
     let mut pair = serde_json::from_str::<PaperScenario>(include_str!(
-        "../examples/crypto_funding_paper.json"
+        "../../examples/crypto_funding_paper.json"
     ))
     .unwrap()
     .pair;

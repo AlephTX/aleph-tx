@@ -97,15 +97,33 @@ sha2.workspace = true
 # Paused clock for deterministic async timing tests.
 tokio = { version = "1", features = ["full", "test-util"] }
 
-# Auto-discovery covers every other binary under src/bin; this one needs a feature gate.
+# Auto-discovery covers default binaries/examples; offline replay tools stay feature-gated.
 [[bin]]
 name = "maker_replay"
 path = "src/bin/maker_replay.rs"
 required-features = ["research-replay"]
 
+[[bin]]
+name = "passive_hft_replay"
+path = "src/bin/passive_hft_replay.rs"
+required-features = ["research-replay"]
+
+[[example]]
+name = "wp2_exposure"
+path = "examples/wp2_exposure.rs"
+required-features = ["research-replay"]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
-lto = true
-codegen-units = 1
+# Fast parallel thin LTO for local/CI release builds; portable live builds override
+# via CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1.
+lto = "thin"
+codegen-units = 16
 
 [profile.bench]
 lto = true

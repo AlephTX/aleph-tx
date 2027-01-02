@@ -8,7 +8,7 @@ and supervised session require Linux x86-64.
 This runbook covers `lighter_inventory_mm`. The other supervised runners have
 their own procedures: [Arcus × `xyz:` basis](ARCUS_XYZ_BASIS_RUNBOOK.md),
 [Entropy and TradeXYZ × Lighter basis](ENTROPY_LIGHTER_BASIS_RUNBOOK.md) and
-[Arcus turnover canary readiness](ARCUS_TURNOVER_LIVE_CANARY_READINESS_2026_11_27.md).
+[Arcus turnover canary readiness](archive/plans/ARCUS_TURNOVER_LIVE_CANARY_READINESS_2026_11_27.md).
 `arcus_lighter_basis` has no dedicated runbook yet; it uses the same
 `--check` / `--shadow` / `--canary-preflight` / `--canary` / `--flatten-once`
 sequence and the gates in [configuration](CONFIGURATION.md#runner-specific-profiles).

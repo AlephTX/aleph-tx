@@ -5,6 +5,7 @@
 //! [`PerpFrame`] tapes) under `#694` continuous-coverage accounting, marketable-touch IOC
 //! simulation, and deterministic ADL surviving-leg reduction checks.
 
+#[cfg(feature = "research-replay")]
 #[path = "basis_replay_wp2.rs"]
 pub mod wp2;
 
