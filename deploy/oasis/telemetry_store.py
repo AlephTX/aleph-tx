@@ -641,7 +641,7 @@ def _analyze_pair_basis_cycles(rows):
                     "session_id": key[0],
                     "pair_id": key[1],
                     "close_ts_ms": int(r["ts_ms"]),
-                    "net_cash": None if row_incomplete else float(row_net),
+                    "net_cash": None if (row_incomplete or row_net is None) else float(row_net),
                     "trade_cash": (
                         None if (row_incomplete or row_trade is None) else float(row_trade)
                     ),
